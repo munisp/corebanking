@@ -2,7 +2,7 @@ openapi: "3.0.0"
 info:
   title: "orchestrator-service"
   version: "1.0.0"
-  description: "54link orchestrator service"
+  description: "54Bank orchestrator service"
 tags:
   - name: ""
     description: ""

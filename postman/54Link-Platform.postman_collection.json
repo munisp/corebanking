@@ -1,6 +1,6 @@
 {
   "info": {
-    "name": "54link-dev Core Banking Platform",
+    "name": "54Bank Core Banking Platform",
     "description": "Complete API collection for 54link-dev — 59 microservices, 450+ endpoints",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },

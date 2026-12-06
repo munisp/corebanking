@@ -604,7 +604,7 @@ export default function BankManagement() {
             <h1 className="text-3xl font-bold text-white tracking-tight">Tenant Management</h1>
           </div>
           <p className="text-white/70 text-sm font-medium ml-1">
-            Manage all MFBs on the 54link-dev platform
+            Manage all MFBs on the 54Bank platform
           </p>
         </div>
         <Link href="/onboarding">

@@ -205,7 +205,7 @@ export default function AdminDashboard() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-3xl font-bold text-slate-900">Dashboard</h1>
-          <p className="mt-1 text-slate-600">54link-dev Super Admin Console</p>
+          <p className="mt-1 text-slate-600">54Bank Super Admin Console</p>
         </div>
         <div className="flex items-center gap-3 rounded-full bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-700">
           <span className="inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />

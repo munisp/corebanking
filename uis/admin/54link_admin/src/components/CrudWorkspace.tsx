@@ -445,7 +445,7 @@ export default function CrudWorkspace({ config }: CrudWorkspaceProps) {
         <div class="header"><h1>${config.title}</h1><div class="stats">${filteredRecords.length} records | Generated ${new Date().toLocaleString()}</div></div>
         <table><thead><tr>${config.columns.map(c => `<th>${c.label}</th>`).join("")}</tr></thead>
         <tbody>${filteredRecords.map(r => `<tr>${config.columns.map(c => `<td>${String(r[c.key] ?? "—")}</td>`).join("")}</tr>`).join("")}</tbody></table>
-        <div class="footer">54link-dev Core Banking Platform — ${config.title} Export</div>
+        <div class="footer">54Bank Core Banking Platform — ${config.title} Export</div>
         </body></html>`;
       const blob = new Blob([htmlContent], { type: "text/html" });
       const url = URL.createObjectURL(blob);

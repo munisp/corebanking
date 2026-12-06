@@ -59,7 +59,7 @@ export default function AdminWorkspaceLayout({
           <aside className="rounded-[1.8rem] bg-white p-4 shadow-[0_18px_60px_rgba(15,23,42,0.08)] sm:p-5">
             <div className="rounded-[1.4rem] bg-stone-950 px-4 py-4 text-white">
               <p className="text-xs uppercase tracking-[0.24em] text-emerald-200/80">Recovered admin navigation</p>
-              <p className="mt-2 text-lg font-semibold">54link-dev dashboard modules</p>
+              <p className="mt-2 text-lg font-semibold">54Bank dashboard modules</p>
               <p className="mt-2 text-sm leading-6 text-stone-300">
                 Overview, feature governance, security, BankingOps, analytics, and users restored as bank-level admin pages from the extracted archive.
               </p>

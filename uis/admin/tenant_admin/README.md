@@ -72,4 +72,4 @@ export default defineConfig([
 ])
 ```
 # 54-admin-demo
-# 54Link_tenant_admin_web_app
+# 54Bank_tenant_admin_web_app

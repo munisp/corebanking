@@ -226,7 +226,7 @@ export default function CustomerLoans() {
           </Link>
           <div>
             <h1 className="text-xl font-bold">Loans</h1>
-            <p className="text-sm text-white/80">{tenantConfiguration?.whiteLabel?.displayName ?? "54link-dev"} lending desk</p>
+            <p className="text-sm text-white/80">{tenantConfiguration?.whiteLabel?.displayName ?? "54Bank"} lending desk</p>
           </div>
         </div>
 

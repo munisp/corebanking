@@ -173,6 +173,9 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
     conn.commit()
+    # Initialize W16 feature tables
+    from features import init_feature_tables
+    init_feature_tables(conn)
     logger.info("Schema initialized")
 
 
@@ -525,3 +528,6 @@ def delete_record(record_id: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)
+
+# Register W16 feature endpoints (must be after app is defined)
+import features

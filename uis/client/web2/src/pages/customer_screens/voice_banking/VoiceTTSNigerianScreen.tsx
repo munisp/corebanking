@@ -13,7 +13,7 @@ const voices = [
 const sampleTexts = [
   'Your transfer of ₦50,000 to John Doe was successful.',
   'You have a new credit alert of ₦250,000.',
-  'Welcome to 54Link Bank. How may I assist you today?',
+  'Welcome to 54Bank. How may I assist you today?',
 ];
 
 const VoiceTTSNigerianScreen: React.FC = () => {

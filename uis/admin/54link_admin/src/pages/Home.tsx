@@ -1042,7 +1042,7 @@ export default function Home() {
       <section className="border-b border-white/10 bg-[radial-gradient(circle_at_top_left,_rgba(217,119,6,0.22),_transparent_28%),linear-gradient(180deg,#111827_0%,#0c0a09_100%)]">
         <div className="container grid gap-8 px-6 py-12 lg:grid-cols-[1.2fr_0.8fr] lg:py-16">
           <div className="space-y-7">
-            <p className="text-xs uppercase tracking-[0.35em] text-amber-300/80">54link-dev core banking workbench</p>
+            <p className="text-xs uppercase tracking-[0.35em] text-amber-300/80">54Bank core banking workbench</p>
             <div className="space-y-5">
               <h1 className="max-w-4xl font-serif text-4xl leading-tight text-stone-50 sm:text-5xl lg:text-6xl">
                 The original core banking surface now carries <span className="text-amber-300">teller, ERPNext, Islamic banking, trade, disputes, insurance,</span> and ledger control in one operating frame.
@@ -1961,7 +1961,7 @@ export default function Home() {
       <footer className="border-t border-white/10 bg-stone-950/90">
         <div className="container flex flex-col gap-4 px-6 py-8 text-sm text-stone-400 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <h3 className="text-base font-semibold text-stone-200">54link-dev core banking surface</h3>
+            <h3 className="text-base font-semibold text-stone-200">54Bank core banking surface</h3>
             <p className="mt-1 max-w-2xl">Built around customer operations, integrated product workflows, teller and ledger control, ERP visibility, dispute handling, and agricultural finance monitoring.</p>
           </div>
           <a href="#top" className="inline-flex items-center gap-2 text-stone-300 transition hover:text-amber-200">

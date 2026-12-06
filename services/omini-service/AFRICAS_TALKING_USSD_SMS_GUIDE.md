@@ -620,7 +620,7 @@ curl -X POST http://localhost:8103/ussd/callback \
   -d "text=" \
   -d "networkCode=62130"
 
-# Response: "CON Welcome to 54link-dev..."
+# Response: "CON Welcome to 54Bank..."
 ```
 
 ### Test SMS Locally

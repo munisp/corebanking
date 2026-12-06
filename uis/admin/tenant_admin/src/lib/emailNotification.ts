@@ -19,7 +19,7 @@ export function generateAlertEmailHTML(alert: Alert): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>54link-dev Alert Notification</title>
+  <title>54Bank Alert Notification</title>
 </head>
 <body style="margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background-color: #f3f4f6;">
   <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f3f4f6; padding: 40px 20px;">
@@ -29,7 +29,7 @@ export function generateAlertEmailHTML(alert: Alert): string {
           <!-- Header -->
           <tr>
             <td style="background: linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%); padding: 30px; text-align: center;">
-              <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: bold;">54link-dev</h1>
+              <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: bold;">54Bank</h1>
               <p style="margin: 10px 0 0 0; color: #e0e7ff; font-size: 14px;">Alert Notification System</p>
             </td>
           </tr>
@@ -138,10 +138,10 @@ export function generateAlertEmailHTML(alert: Alert): string {
           <tr>
             <td style="background-color: #f9fafb; padding: 30px 40px; text-align: center; border-top: 1px solid #e5e7eb;">
               <p style="margin: 0 0 10px 0; color: #6b7280; font-size: 14px;">
-                This is an automated alert from 54link-dev Admin Dashboard
+                This is an automated alert from 54Bank Admin Dashboard
               </p>
               <p style="margin: 0; color: #9ca3af; font-size: 12px;">
-                © ${new Date().getFullYear()} 54link-dev. All rights reserved.
+                © ${new Date().getFullYear()} 54Bank. All rights reserved.
               </p>
             </td>
           </tr>
@@ -159,7 +159,7 @@ export function generateAlertEmailHTML(alert: Alert): string {
  */
 export function generateAlertEmailText(alert: Alert): string {
   return `
-54link-dev ALERT NOTIFICATION
+54Bank ALERT NOTIFICATION
 ========================
 
 SEVERITY: ${alert.severity.toUpperCase()}
@@ -180,8 +180,8 @@ Detected At: ${alert.timestamp.toLocaleString()}
 View Dashboard: ${window.location.origin}/usage-analytics
 
 ---
-This is an automated alert from 54link-dev Admin Dashboard
-© ${new Date().getFullYear()} 54link-dev. All rights reserved.
+This is an automated alert from 54Bank Admin Dashboard
+© ${new Date().getFullYear()} 54Bank. All rights reserved.
   `.trim();
 }
 

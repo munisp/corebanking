@@ -1,6 +1,6 @@
 {
-  "name": "54link-dev Mobile Banking",
-  "short_name": "54link-dev",
+  "name": "54Bank Mobile Banking",
+  "short_name": "54Bank",
   "description": "Complete mobile banking solution for Nigeria",
   "start_url": "/",
   "display": "standalone",

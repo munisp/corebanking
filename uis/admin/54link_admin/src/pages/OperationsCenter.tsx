@@ -313,7 +313,7 @@ function ProductShell({
         <div className="container grid gap-10 px-6 py-10 lg:grid-cols-[0.27fr_0.73fr] lg:py-12">
           <aside className="rounded-[2rem] border border-white/10 bg-white/5 p-5 backdrop-blur">
             <div className="border-b border-white/10 pb-5">
-              <p className="text-xs uppercase tracking-[0.34em] text-amber-300/75">54link-dev platform</p>
+              <p className="text-xs uppercase tracking-[0.34em] text-amber-300/75">54Bank platform</p>
               <h1 className="mt-4 font-serif text-4xl text-white">A broader product surface for operations, treasury, and specialised banking.</h1>
               <p className="mt-4 text-sm leading-7 text-stone-300">
                 The product shell now exposes restored banking domains through a shared navigation, service-health rail,

@@ -1,4 +1,4 @@
-# 54link-dev Identity Verification UI
+# 54Bank Identity Verification UI
 
 A React-based identity verification interface using liveness detection for KYC/KYB verification.
 

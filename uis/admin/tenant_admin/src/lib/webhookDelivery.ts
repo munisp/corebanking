@@ -31,7 +31,7 @@ export async function deliverToSlack(alert: Alert, webhookUrl: string): Promise<
           ...(alert.threshold ? [{ title: 'Threshold', value: alert.threshold.toLocaleString(), short: true }] : []),
           ...(alert.tenantId ? [{ title: 'Tenant', value: alert.tenantId, short: true }] : []),
         ],
-        footer: '54link-dev Alert System',
+        footer: '54Bank Alert System',
         ts: Math.floor(alert.timestamp.getTime() / 1000),
       }],
     };
@@ -68,7 +68,7 @@ export async function deliverToPagerDuty(alert: Alert, integrationKey: string): 
       payload: {
         summary: alert.title,
         severity,
-        source: '54link-dev Admin Dashboard',
+        source: '54Bank Admin Dashboard',
         component: alert.metric,
         custom_details: {
           message: alert.message,
@@ -161,7 +161,7 @@ export async function deliverToGenericWebhook(alert: Alert, webhookUrl: string):
       threshold: alert.threshold,
       tenant_id: alert.tenantId,
       timestamp: alert.timestamp.toISOString(),
-      source: '54link-dev Admin Dashboard',
+      source: '54Bank Admin Dashboard',
     };
 
     const response = await fetch(webhookUrl, {

@@ -1,4 +1,4 @@
-# Observability Infrastructure — corebanking (wave-9, builder B1)
+# Observability Infrastructure — 54Bank (wave-9, builder B1)
 
 Stack: **OTel Collector** (ingest + middleware scrape + fan-out) → **Tempo** (traces),
 **Prometheus** (metrics, via collector federation), **Loki** (logs), **Grafana OSS**

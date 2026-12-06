@@ -141,6 +141,15 @@ func initTables(db *sql.DB) {
 		}
 	}
 
+	// Initialize new feature tables
+	initMurabahaInstallmentTable(db)
+	initMudarabaTables(db)
+	initMusharakaScheduleTable(db)
+	initIjaraAssetAndScheduleTables(db)
+	initSalamTables(db)
+	initIstisnaTables(db)
+	initSukukTrancheAndCouponTables(db)
+
 	log.Println("Database tables initialized")
 }
 

@@ -761,7 +761,7 @@ export default function Verification() {
         {status === "IDLE" && documentStep === "idle" && (
           <div className="p-8 flex flex-col items-center">
             <h1 className="text-2xl font-bold text-slate-800 mb-2 text-center">
-              54link-dev Identity Verification
+              54Bank Identity Verification
             </h1>
             <p className="text-sm text-slate-500 mb-6 text-center">
               We need to verify your identity to continue
@@ -840,7 +840,7 @@ export default function Verification() {
             </button>
 
             <p className="text-xs text-slate-400 mt-6 text-center">
-              Secure verification powered by 54link-dev
+              Secure verification powered by 54Bank
             </p>
           </div>
         )}

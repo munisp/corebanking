@@ -531,7 +531,7 @@ export function AdminSecurityPage() {
         <div className="grid gap-4 lg:grid-cols-3">
           <article className="rounded-[1.4rem] border border-stone-100 bg-stone-50 p-5">
             <p className="text-xs uppercase tracking-[0.16em] text-stone-400">Issuer</p>
-            <p className="mt-2 text-xl font-semibold text-stone-900">{authContext?.issuer ?? "54link-dev"}</p>
+            <p className="mt-2 text-xl font-semibold text-stone-900">{authContext?.issuer ?? "54Bank"}</p>
             <p className="mt-2 text-sm leading-6 text-stone-500">Role: {authContext?.role ?? "operations"}</p>
           </article>
           <article className="rounded-[1.4rem] border border-stone-100 bg-stone-50 p-5">
@@ -1075,7 +1075,7 @@ export function AdminAnalyticsPage() {
     >
       <SectionCard
         title="Administrative analytics snapshot"
-        description="These indicators translate the extracted dashboard’s analytics intent into the current 54link-dev platform data model."
+        description="These indicators translate the extracted dashboard’s analytics intent into the current 54Bank platform data model."
       >
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           <article className="rounded-[1.4rem] border border-stone-100 bg-stone-50 p-5">
@@ -1175,7 +1175,7 @@ export function AdminUsersPage() {
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           <article className="rounded-[1.4rem] border border-stone-100 bg-stone-50 p-5">
             <p className="text-xs uppercase tracking-[0.16em] text-stone-400">Issuer</p>
-            <p className="mt-2 text-xl font-semibold text-stone-900">{authContext?.issuer ?? "54link-dev"}</p>
+            <p className="mt-2 text-xl font-semibold text-stone-900">{authContext?.issuer ?? "54Bank"}</p>
           </article>
           <article className="rounded-[1.4rem] border border-stone-100 bg-stone-50 p-5">
             <p className="text-xs uppercase tracking-[0.16em] text-stone-400">Role</p>

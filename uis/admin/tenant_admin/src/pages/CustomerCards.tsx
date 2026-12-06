@@ -228,7 +228,7 @@ export default function CustomerCards() {
             <ArrowLeft size={18} />
           </Link>
           <div>
-            <p className="text-xs uppercase tracking-[0.2em] text-white/70">{tenantConfiguration?.whiteLabel?.displayName ?? "54link-dev"}</p>
+            <p className="text-xs uppercase tracking-[0.2em] text-white/70">{tenantConfiguration?.whiteLabel?.displayName ?? "54Bank"}</p>
             <h1 className="text-xl font-bold">My Cards</h1>
             <p className="mt-1 text-xs text-white/80">Review your cards, manage controls, and confirm the active spending posture from one mobile-first screen.</p>
           </div>

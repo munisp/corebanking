@@ -53,7 +53,7 @@ export class AppConfig {
 
   // App Configuration
   // Note: appName is now dynamically loaded from tenant config - see useTenant() hook
-  static readonly appName: string = "54link-dev"; // Deprecated: Use tenant.displayName instead
+  static readonly appName: string = "54Bank"; // Deprecated: Use tenant.displayName instead
   static readonly appVersion: string = "1.0.0";
   static readonly apiTimeout: number = 60; // seconds - increased for better reliability
   static readonly DEFAULT_TENANT_ID: string =

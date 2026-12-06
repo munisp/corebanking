@@ -580,6 +580,56 @@ func registerRoutes(router *gin.Engine) {
 			sukuk.POST("", investInSukuk)
 			sukuk.DELETE("/:id", cancelSukuk)
 			sukuk.PATCH("/:id/status", updateSukukStatus)
+			// Feature 10: Tranche + Coupon Schedule
+			sukuk.POST("/:id/tranches", createSukukTrancheHandler)
+			sukuk.GET("/:id/tranches", getSukukTranchesHandler)
+			sukuk.POST("/:id/coupon-schedule", generateSukukCouponScheduleHandler)
+			sukuk.GET("/:id/coupon-schedule", getSukukCouponScheduleHandler)
+		}
+
+		// Feature 1: Murabaha Installment Schedule
+		murabaha.POST("/:id/schedule", generateMurabahaScheduleHandler)
+		murabaha.GET("/:id/schedule", getMurabahaScheduleHandler)
+
+		// Feature 2: Mudaraba Profit-Sharing
+		mudaraba := api.Group("/mudaraba")
+		{
+			mudaraba.GET("", getAllMudarabaHandler)
+			mudaraba.GET("/:id", getMudarabaByIDHandler)
+			mudaraba.POST("", createMudarabaHandler)
+			mudaraba.POST("/:id/distribute", distributeMudarabaProfitHandler)
+			mudaraba.GET("/:id/distributions", getMudarabaDistributionsHandler)
+		}
+
+		// Feature 3: Musharaka Equity Schedule
+		musharaka.POST("/:id/schedule", generateMusharakaScheduleHandler)
+		musharaka.GET("/:id/schedule", getMusharakaScheduleHandler)
+
+		// Feature 4: Ijara Asset Registry + Rental Schedule
+		ijara.POST("/:id/rental-schedule", generateIjaraRentalScheduleHandler)
+		ijara.GET("/:id/rental-schedule", getIjaraRentalScheduleHandler)
+		api.POST("/ijara/assets", createIjaraAssetHandler)
+		api.GET("/ijara/assets", getAllIjaraAssetsHandler)
+
+		// Feature 5: Salam Forward Contracts
+		salam := api.Group("/salam")
+		{
+			salam.GET("", getAllSalamHandler)
+			salam.GET("/:id", getSalamByIDHandler)
+			salam.POST("", createSalamHandler)
+			salam.POST("/:id/deliver", recordSalamDeliveryHandler)
+			salam.GET("/:id/deliveries", getSalamDeliveriesHandler)
+		}
+
+		// Feature 6: Istisna Manufacturing
+		istisna := api.Group("/istisna")
+		{
+			istisna.GET("", getAllIstisnaHandler)
+			istisna.GET("/:id", getIstisnaByIDHandler)
+			istisna.POST("", createIstisnaHandler)
+			istisna.POST("/:id/milestones", createIstisnaMilestonesHandler)
+			istisna.PATCH("/:id/milestones/:milestoneId/pay", payIstisnaMilestoneHandler)
+			istisna.GET("/:id/milestones", getIstisnaMilestonesHandler)
 		}
 
 		// Common Endpoints

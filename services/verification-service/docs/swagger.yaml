@@ -2,7 +2,7 @@ openapi: "3.0.0"
 info:
   title: "54link-verification-service"
   version: "1.0.0"
-  description: "54Link verification service"
+  description: "54Bank verification service"
 tags:
   - name: ""
     description: ""

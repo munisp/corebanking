@@ -99,7 +99,7 @@ export default function AlertSettings() {
               {
                 color: "#f59e0b",
                 text: testPayload.message,
-                footer: "54link-dev Alert System",
+                footer: "54Bank Alert System",
                 ts: Math.floor(new Date().getTime() / 1000),
               },
             ],
