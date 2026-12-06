@@ -12,6 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -113,7 +114,7 @@ func newRateLimiter() *RateLimiter {
 	return &RateLimiter{max: 200, window: time.Minute}
 }
 
-func (rl *RateLimiter) Allow(ip string) bool {
+func (rl *RateLimiter) Allow(ip string) (bool, error) {
 	return rateLimitAllow(fmt.Sprintf("ratelimit:%s:%s", serviceName, ip), rl.max, rl.window)
 }
 
@@ -150,18 +151,63 @@ var rateLimitIncrScript = redis.NewScript(`local c = redis.call('INCR', KEYS[1])
 if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 return c`)
 
-func rateLimitAllow(key string, max int, window time.Duration) bool {
+func rateLimitAllow(key string, max int, window time.Duration) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	count, err := rateLimitIncrScript.Run(ctx, getRedisClient(), []string{key}, int64(window/time.Millisecond)).Int64()
 	if err != nil {
-		// FAIL OPEN: rate limiting is not a revocation control — on redis
-		// outage the request proceeds (logged) rather than taking the
-		// service down with the cache layer.
-		log.Printf("[%s] rate-limiter redis error, failing open: %v", serviceName, err)
+		return false, err
+	}
+	return count <= int64(max), nil
+}
+
+func getClientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		return strings.TrimSpace(parts[0])
+	}
+	if xri := r.Header.Get("X-Real-IP"); xri != "" {
+		return xri
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return host
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		return true
 	}
-	return count <= int64(max)
+	return false
+}
+
+func rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/healthz" || p == "/readyz" || p == "/livez" || p == "/metrics" || p == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ip := getClientIP(r)
+		allowed, err := rateLimitAllow(fmt.Sprintf("ratelimit:%s:%s", serviceName, ip), rateLimiter.max, rateLimiter.window)
+		if err != nil {
+			if isMutatingMethod(r.Method) {
+				log.Printf("[%s] rate-limiter redis error, failing closed on mutating endpoint %s %s: %v", serviceName, r.Method, p, err)
+				http.Error(w, `{"error":"rate_limiter_unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			// For read endpoints, log but fail-open so reads stay available.
+			log.Printf("[%s] rate-limiter redis error, failing open on read endpoint %s %s: %v", serviceName, r.Method, p, err)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !allowed {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, `{"error":"rate_limit_exceeded"}`, http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- EventBus ---
@@ -1120,7 +1166,7 @@ func main() {
 	mux.Handle("/v1/periods/unlock", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleUnlockPeriod)))
 	mux.Handle("/v1/periods", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleListPeriodLocks)))
 
-	handler := otelkit.HTTPMiddleware(panicRecoveryMiddleware(securityMiddleware(mux)))
+	handler := otelkit.HTTPMiddleware(panicRecoveryMiddleware(securityMiddleware(rateLimitMiddleware(mux))))
 
 	srv := &http.Server{
 		Addr:              ":" + port,

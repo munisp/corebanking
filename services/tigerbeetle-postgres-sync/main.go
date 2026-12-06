@@ -528,10 +528,22 @@ func syncStatus(w http.ResponseWriter, r *http.Request) {
 	var acctCursorTs, xferCursorTs int64
 	var acctCursorCount, xferCursorCount int64
 
-	_ = app.db.QueryRow(`SELECT COUNT(*) FROM tb_accounts_mirror`).Scan(&acctTotal)
-	_ = app.db.QueryRow(`SELECT COUNT(*) FROM tb_transfers_mirror`).Scan(&xferTotal)
-	_ = app.db.QueryRow(`SELECT last_sync_at, last_timestamp, row_count FROM sync_cursor WHERE entity_type = 'accounts'`).Scan(&acctLast, &acctCursorTs, &acctCursorCount)
-	_ = app.db.QueryRow(`SELECT last_sync_at, last_timestamp, row_count FROM sync_cursor WHERE entity_type = 'transfers'`).Scan(&xferLast, &xferCursorTs, &xferCursorCount)
+	if err := app.db.QueryRow(`SELECT COUNT(*) FROM tb_accounts_mirror`).Scan(&acctTotal); err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database query failed"})
+		return
+	}
+	if err := app.db.QueryRow(`SELECT COUNT(*) FROM tb_transfers_mirror`).Scan(&xferTotal); err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database query failed"})
+		return
+	}
+	if err := app.db.QueryRow(`SELECT last_sync_at, last_timestamp, row_count FROM sync_cursor WHERE entity_type = 'accounts'`).Scan(&acctLast, &acctCursorTs, &acctCursorCount); err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database query failed"})
+		return
+	}
+	if err := app.db.QueryRow(`SELECT last_sync_at, last_timestamp, row_count FROM sync_cursor WHERE entity_type = 'transfers'`).Scan(&xferLast, &xferCursorTs, &xferCursorCount); err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database query failed"})
+		return
+	}
 
 	app.mu.RLock()
 	lastErrStr := ""

@@ -53,6 +53,8 @@ struct EclCalcRequest {
     remaining_years: f64,
     #[serde(default)]
     exposure_id: Option<String>,
+    #[serde(default)]
+    period: Option<String>, // accounting/reporting period e.g. "2024-03"
 }
 
 struct AppState {
@@ -261,6 +263,7 @@ async fn insert_provision_outbox(
     stage: u8,
     ecl_kobo: i64,
     payload: serde_json::Value,
+    period: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     let (s1, s2, s3) = match stage {
@@ -275,7 +278,7 @@ async fn insert_provision_outbox(
             VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0)"#,
     )
     .bind(tenant_id)
-    .bind(None::<String>)
+    .bind(period)
     .bind(s1)
     .bind(s2)
     .bind(s3)
@@ -534,7 +537,9 @@ async fn calculate_ecl(req: actix_web::HttpRequest, body: web::Json<EclCalcReque
         "lgd": calc_req.lgd,
         "remainingYears": calc_req.remaining_years,
     });
-    if let Err(e) = insert_provision_outbox(db, tenant_id, &exposure_id, calc_req.stage, ecl_kobo, payload).await {
+    let period_fallback = sqlx::types::chrono::Utc::now().format("%Y-%m").to_string();
+    let period = calc_req.period.as_deref().unwrap_or(period_fallback.as_str());
+    if let Err(e) = insert_provision_outbox(db, tenant_id, &exposure_id, calc_req.stage, ecl_kobo, payload, Some(period)).await {
         eprintln!("[ifrs9-engine-rs] outbox insert failed (fail-closed): {}", e);
         return source_unavailable("provision outbox write failed; computation NOT recorded");
     }
