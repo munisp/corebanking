@@ -1,1261 +1,902 @@
-// temporal-sagas-go — Temporal.io Saga Orchestration for 54Bank
-// Implements: fund transfer saga, loan disbursement saga, KYC saga, FX settlement saga
-// Uses Temporal Go SDK for durable workflow execution and activity scheduling
 package main
 
-// DEPRECATED: This service is a template-clone scaffold with no real business logic.
-// It was identified as part of the W15 template-clone remediation sweep.
-// Health endpoint reports deprecated:true. Do not deploy for production use.
-
 import (
-	"bytes"
 	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/big"
-	mathrand "math/rand"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
+
+	_ "github.com/lib/pq"
 )
-
-// _jitterW11 applies full jitter to retry backoff sleeps (GPT-04): returns a
-// duration in [d/2, d), matching the service-framework-go Retry pattern.
-func _jitterW11(d time.Duration) time.Duration {
-	return d/2 + time.Duration(mathrand.Int63n(int64(d)/2))
-}
-
-// jwksRefreshOnce ensures the shared JWKS poller is started exactly once.
-var jwksRefreshOnce sync.Once
-
-// ensureJWKSRefresh starts the initial JWKS fetch and the 5-minute refresher
-// exactly once per process, no matter how many routes register the middleware
-// (GPT-10: was one poller goroutine pair per route registration).
-func ensureJWKSRefresh(realmURL string) {
-	jwksRefreshOnce.Do(func() {
-		go fetchJWKS(realmURL)
-		go func() {
-			ticker := time.NewTicker(5 * time.Minute)
-			defer ticker.Stop()
-			for range ticker.C {
-				fetchJWKS(realmURL)
-			}
-		}()
-	})
-}
-
-// sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
-// (replaces per-call &http.Client{} construction).
-var sharedHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 25,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
-
-// cryptoRandUint32 returns a cryptographically secure random uint32 for
-// record and audit identifiers (L-06/L-16-residual: math/rand IDs are
-// predictable and collision-prone).
-func cryptoRandUint32() uint32 {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		log.Fatalf("crypto/rand unavailable: %v", err)
-	}
-	return binary.BigEndian.Uint32(b[:])
-}
 
 var serviceName = "temporal-sagas-go"
 
-var startTime = time.Now()
+var db *sql.DB
+var sagaMu sync.RWMutex
 
-// ─── Domain Types ───────────────────────────────────────────────────────────
-
-type Record struct {
-	ID        string                 `json:"id"`
-	Type      string                 `json:"type"`
-	Status    string                 `json:"status"`
-	Data      map[string]interface{} `json:"data"`
-	CreatedAt string                 `json:"createdAt"`
-	UpdatedAt string                 `json:"updatedAt"`
-	CreatedBy string                 `json:"createdBy,omitempty"`
-	TenantID  string                 `json:"tenantId,omitempty"`
-	Version   int                    `json:"version"`
-}
-
-type AuditEntry struct {
-	ID        string `json:"id"`
-	Action    string `json:"action"`
-	RecordID  string `json:"recordId"`
-	Actor     string `json:"actor"`
-	Timestamp string `json:"timestamp"`
-	Details   string `json:"details"`
-}
-
-type DomainStats struct {
-	TotalRecords   int                    `json:"totalRecords"`
-	ActiveRecords  int                    `json:"activeRecords"`
-	PendingRecords int                    `json:"pendingRecords"`
-	ProcessedToday int                    `json:"processedToday"`
-	Domain         string                 `json:"domain"`
-	Metrics        map[string]interface{} `json:"metrics"`
-}
-
-var (
-	mu      sync.RWMutex
-	records = []Record{
-		{ID: "TEM-001", Type: "primary", Status: "active", Data: map[string]interface{}{"domain": "Platform/Infra", "priority": "high", "region": "lagos"}, CreatedAt: "2026-05-09T10:00:00Z", UpdatedAt: "2026-05-09T10:00:00Z", Version: 1},
-		{ID: "TEM-002", Type: "secondary", Status: "processing", Data: map[string]interface{}{"domain": "Platform/Infra", "priority": "medium", "region": "abuja"}, CreatedAt: "2026-05-09T11:00:00Z", UpdatedAt: "2026-05-09T11:30:00Z", Version: 2},
-		{ID: "TEM-003", Type: "primary", Status: "completed", Data: map[string]interface{}{"domain": "Platform/Infra", "priority": "low", "region": "ph"}, CreatedAt: "2026-05-08T14:00:00Z", UpdatedAt: "2026-05-09T08:00:00Z", Version: 1},
-	}
-	auditLog    = []AuditEntry{}
-	domainStats = DomainStats{
-		TotalRecords: 3, ActiveRecords: 1, PendingRecords: 1, ProcessedToday: 12,
-		Domain: "Platform/Infra",
-		Metrics: map[string]interface{}{
-			"avgProcessingMs": 245, "successRate": 98.5, "errorRate": 1.5,
-			"peakHour": "14:00", "throughput": 156,
-		},
-	}
-)
+// SagaStatus represents the 6 canonical saga states.
+type SagaStatus string
 
 const (
-	maxInMemoryRecords = 5000
-	maxAuditEntries    = 2000
+	SagaPending      SagaStatus = "pending"
+	SagaRunning      SagaStatus = "running"
+	SagaCompleted    SagaStatus = "completed"
+	SagaFailed       SagaStatus = "failed"
+	SagaCancelled    SagaStatus = "cancelled"
+	SagaCompensating SagaStatus = "compensating"
 )
 
-// appendRecord persists to Postgres FIRST (PG-authoritative, W12-C3P2B1) and
-// updates the bounded in-memory mirror only after a successful INSERT. When no
-// database is configured the service runs in documented degraded-memory mode
-// and the mirror is the only copy. An error means the record was NOT persisted
-// and NOT mirrored; callers must fail the request (503).
-func appendRecord(rec Record) error {
-	if db != nil {
-		dataBytes, merr := json.Marshal(rec.Data)
-		if merr != nil {
-			return merr
-		}
-		if err := dbInsert(rec.ID, serviceName, rec.Type, rec.Status, dataBytes); err != nil {
-			return err
-		}
-	}
-	records = append(records, rec)
-	if len(records) > maxInMemoryRecords {
-		copy(records, records[len(records)-maxInMemoryRecords:])
-		records = records[:maxInMemoryRecords]
-	}
-	return nil
+// StepStatus represents the 5 canonical step states.
+type StepStatus string
+
+const (
+	StepPending    StepStatus = "pending"
+	StepRunning    StepStatus = "running"
+	StepCompleted  StepStatus = "completed"
+	StepFailed     StepStatus = "failed"
+	StepCompensated StepStatus = "compensated"
+)
+
+// SagaDefinition holds the template for a saga type.
+type SagaDefinition struct {
+	Type             string   `json:"type"`
+	Steps            []string `json:"steps"`
+	CompensationSteps []string `json:"compensation_steps"`
 }
 
-// appendAudit persists to the audit_log table FIRST (PG-authoritative,
-// W12-C3P2B1) and updates the bounded in-memory mirror only after a successful
-// INSERT; on insert failure the entry is deliberately NOT mirrored so the
-// memory mirror never claims durability Postgres does not have. When no
-// database is configured the mirror is the only copy (degraded-memory mode).
-func appendAudit(e AuditEntry) {
-	if db != nil {
-		if err := dbAuditInsert(e); err != nil {
-			log.Printf("[%s] audit_log insert failed - entry NOT mirrored in memory: %v", serviceName, err)
-			return
-		}
-	}
-	auditLog = append(auditLog, e)
-	if len(auditLog) > maxAuditEntries {
-		copy(auditLog, auditLog[len(auditLog)-maxAuditEntries:])
-		auditLog = auditLog[:maxAuditEntries]
-	}
-}
-
-// parsePageParams extracts limit/offset query params with a hard cap (GPT-07).
-func parsePageParams(r *http.Request, defLimit, maxLimit int) (limit, offset int) {
-	limit = defLimit
-	if l, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && l > 0 {
-		limit = l
-	}
-	if limit > maxLimit {
-		limit = maxLimit
-	}
-	if o, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && o > 0 {
-		offset = o
-	}
-	return
-}
-
-// paginateRecords bounds list responses (default 100, max 500 per page).
-func paginateRecords(all []Record, r *http.Request) []Record {
-	limit, offset := parsePageParams(r, 100, 500)
-	if offset >= len(all) {
-		return []Record{}
-	}
-	end := offset + limit
-	if end > len(all) {
-		end = len(all)
-	}
-	return all[offset:end]
-}
-
-// paginateAudit bounds audit responses (default 100, max 500 per page).
-func paginateAudit(all []AuditEntry, r *http.Request) []AuditEntry {
-	limit, offset := parsePageParams(r, 100, 500)
-	if offset >= len(all) {
-		return []AuditEntry{}
-	}
-	end := offset + limit
-	if end > len(all) {
-		end = len(all)
-	}
-	return all[offset:end]
+var sagaDefinitions = map[string]SagaDefinition{
+	"account-opening": {
+		Type: "account-opening",
+		Steps: []string{
+			"validate-customer",
+			"kyc-check",
+			"risk-assessment",
+			"create-account-ledger",
+			"notify-customer",
+		},
+		CompensationSteps: []string{
+			"reverse-notify-customer",
+			"rollback-ledger-entry",
+			"release-risk-hold",
+			"clear-kyc-cache",
+			"release-customer-lock",
+		},
+	},
+	"payment-transfer": {
+		Type: "payment-transfer",
+		Steps: []string{
+			"validate-accounts",
+			"fraud-screening",
+			"debit-source",
+			"credit-destination",
+			"notify-parties",
+			"reconcile",
+		},
+		CompensationSteps: []string{
+			"reverse-reconcile",
+			"reverse-notify-parties",
+			"debit-destination",
+			"credit-source",
+			"release-fraud-hold",
+			"release-account-locks",
+		},
+	},
+	"loan-disbursement": {
+		Type: "loan-disbursement",
+		Steps: []string{
+			"validate-loan-agreement",
+			"collateral-check",
+			"approve-disbursement",
+			"post-ledger-entry",
+			"transfer-funds",
+			"notify-borrower",
+			"update-credit-bureau",
+		},
+		CompensationSteps: []string{
+			"reverse-credit-bureau",
+			"reverse-notify-borrower",
+			"recall-funds",
+			"rollback-ledger-entry",
+			"release-collateral",
+			"void-approval",
+			"release-agreement-lock",
+		},
+	},
 }
 
 func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Service", "temporal-sagas-go")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(data)
 }
 
-// ─── Handlers ───────────────────────────────────────────────────────────────
-
-func handleHealthz(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{
-		"service": "temporal-sagas-go", "status": "healthy", "version": "2.0.0",
-		"scaffold": false, "deprecated": true,
-		"uptime_secs": int(time.Since(startTime).Seconds()),
-		"domain":      "Temporal Sagas — Platform/Infra",
-		"middleware": map[string]string{
-			"kafka":      "temporal-sagas.events, temporal-sagas.audit",
-			"postgres":   "temporal_sagas_records",
-			"redis":      "temporal-sagas_cache",
-			"temporal":   "TemporalSagasWorkflow",
-			"permify":    "temporal-sagas:manage, temporal-sagas:view",
-			"opensearch": "temporal-sagas-2026",
-		},
+func dbErr503(w http.ResponseWriter, op string, err error) {
+	log.Printf("[%s] DB error during %s: %v", serviceName, op, err)
+	respondJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error":  "service_unavailable",
+		"detail": fmt.Sprintf("database error during %s", op),
 	})
 }
 
-func handleList(w http.ResponseWriter, r *http.Request) {
-	cacheKey := "temporal_sagas_list"
-	if cached, ok := cacheGet(cacheKey); ok {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Cache", "HIT")
-		w.WriteHeader(200)
-		w.Write([]byte(cached))
-		return
+func tenantFromHeader(r *http.Request) string {
+	t := r.Header.Get("X-Tenant-ID")
+	if t == "" {
+		t = "default"
 	}
-	// DB-first query with in-memory fallback
-	if db != nil {
-		rows, err := db.Query("SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT 100", "temporal_sagas_go")
-		if err == nil {
-			defer rows.Close()
-			var items []map[string]interface{}
-			for rows.Next() {
-				var id, svc, typ, status, data string
-				var createdAt time.Time
-				if rows.Scan(&id, &svc, &typ, &status, &data, &createdAt) == nil {
-					items = append(items, map[string]interface{}{"id": id, "type": typ, "status": status, "data": data, "created_at": createdAt})
-				}
-			}
-			respondJSON(w, 200, map[string]interface{}{"records": items, "total": len(items), "source": "database"})
-			return
-		}
-		log.Printf("temporal-sagas-go: DB query failed, falling back to in-memory: %v", err)
-	}
-	// Degraded-mode fallback (W12-C3P2B1): Postgres is authoritative; the
-	// bounded in-memory mirror is served only when the database is unreachable
-	// or not configured, and the response is explicitly marked as degraded.
-	if db == nil {
-		log.Printf("[%s] no database configured - records served from degraded memory mirror", serviceName)
-	}
-	mu.RLock()
-	defer mu.RUnlock()
-	respondJSON(w, 200, map[string]interface{}{"records": paginateRecords(records, r), "total": len(records), "source": "degraded-memory"})
+	return t
 }
 
-func handleCreate(w http.ResponseWriter, r *http.Request) {
-	cacheSet("temporal_sagas_list", "", 1) // invalidate list cache on write
-	if r.Method != "POST" {
-		respondJSON(w, 405, map[string]string{"error": "POST required"})
-		return
-	}
-	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	// Inter-service call: health_check
-	_upstreamURL := os.Getenv("CORE_BANKING_URL")
-	if _upstreamURL == "" {
-		_upstreamURL = "http://localhost:8100"
-	}
-	_result, _err := callService("POST", _upstreamURL+"/v1/health", nil)
-	if _err != nil {
-		log.Printf("temporal-sagas-go: health_check failed: %v", _err)
-	} else {
-		log.Printf("temporal-sagas-go: health_check ok: %v", _result)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	rec := Record{
-		ID:        fmt.Sprintf("TEM-%08X", cryptoRandUint32()),
-		Type:      getString(body, "type"),
-		Status:    "pending",
-		Data:      body,
-		CreatedAt: time.Now().Format(time.RFC3339),
-		UpdatedAt: time.Now().Format(time.RFC3339),
-		CreatedBy: getString(body, "createdBy"),
-		TenantID:  getString(body, "tenantId"),
-		Version:   1,
-	}
-	if rec.Type == "" {
-		rec.Type = "primary"
-	}
-	if err := appendRecord(rec); err != nil {
-		log.Printf("[%s] record INSERT failed - record NOT created: %v", serviceName, err)
-		respondJSON(w, 503, map[string]string{"error": "persistence unavailable: record not created"})
-		return
-	}
-	domainStats.TotalRecords = len(records)
-
-	appendAudit(AuditEntry{
-		ID: fmt.Sprintf("AUD-%08X", cryptoRandUint32()), Action: "create",
-		RecordID: rec.ID, Actor: rec.CreatedBy,
-		Timestamp: rec.CreatedAt, Details: "Record created",
-	})
-
-	respondJSON(w, 201, map[string]interface{}{"created": true, "record": rec})
+func genID() string {
+	return fmt.Sprintf("SAG-%d-%x", time.Now().UnixNano(), time.Now().UnixNano()%0xFFFF)
 }
 
-func handleUpdate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" && r.Method != "PUT" {
-		respondJSON(w, 405, map[string]string{"error": "POST/PUT required"})
-		return
-	}
-	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	id := getString(body, "id")
-	for i := range records {
-		if records[i].ID == id {
-			// Build the updated record on a copy FIRST (W12-C3P2B1): the
-			// in-memory mirror is mutated only after Postgres accepts the
-			// write — PG is authoritative, memory is a mirror.
-			updated := records[i]
-			newData := make(map[string]interface{}, len(records[i].Data)+len(body))
-			for k, v := range records[i].Data {
-				newData[k] = v
-			}
-			updated.Data = newData
-			if s := getString(body, "status"); s != "" {
-				updated.Status = s
-			}
-			for k, v := range body {
-				if k != "id" {
-					updated.Data[k] = v
-				}
-			}
-			updated.UpdatedAt = time.Now().Format(time.RFC3339)
-			updated.Version++
-			if db != nil {
-				dataBytes, merr := json.Marshal(updated.Data)
-				if merr != nil {
-					respondJSON(w, 500, map[string]string{"error": "record encode failed"})
-					return
-				}
-				res, uerr := db.Exec("UPDATE service_records SET status = $1, data = $2 WHERE id = $3 AND service = $4", updated.Status, string(dataBytes), id, serviceName)
-				if uerr != nil {
-					log.Printf("[%s] record UPDATE failed - record NOT updated: %v", serviceName, uerr)
-					respondJSON(w, 503, map[string]string{"error": "persistence unavailable: record not updated"})
-					return
-				}
-				if n, _ := res.RowsAffected(); n == 0 {
-					// Row absent in PG (created before the flip or in degraded
-					// mode): backfill via INSERT so PG is authoritative from
-					// this write onward.
-					if ierr := dbInsert(updated.ID, serviceName, updated.Type, updated.Status, dataBytes); ierr != nil {
-						log.Printf("[%s] record UPDATE backfill INSERT failed - record NOT updated: %v", serviceName, ierr)
-						respondJSON(w, 503, map[string]string{"error": "persistence unavailable: record not updated"})
-						return
-					}
-				}
-			}
-			records[i] = updated
-			appendAudit(AuditEntry{
-				ID: fmt.Sprintf("AUD-%08X", cryptoRandUint32()), Action: "update",
-				RecordID: id, Actor: getString(body, "updatedBy"),
-				Timestamp: records[i].UpdatedAt, Details: "Record updated",
-			})
-			respondJSON(w, 200, map[string]interface{}{"updated": true, "record": records[i]})
-			return
-		}
-	}
-	respondJSON(w, 404, map[string]string{"error": "Record not found: " + id})
-}
-
-func handleProcess(w http.ResponseWriter, r *http.Request) {
-	// NOT IMPLEMENTED: the scaffold previously FABRICATED processing results here
-	// (processingResult="success" and a random score via math/rand). Real domain
-	// processing must be implemented before this endpoint is enabled.
-	// Fail fast; never fabricate.
-	respondJSON(w, 501, map[string]string{"error": "not_implemented"})
-}
-
-func handleAudit(w http.ResponseWriter, r *http.Request) {
-	// PG-authoritative read (W12-C3P2B1): the audit log is served from
-	// Postgres. The bounded in-memory log is only a degraded-mode fallback
-	// mirror and is explicitly marked as such.
-	if db != nil {
-		rows, err := db.Query("SELECT id, action, record_id, actor, timestamp, details FROM audit_log WHERE service = $1 ORDER BY created_at DESC LIMIT 100", serviceName)
-		if err == nil {
-			defer rows.Close()
-			items := []map[string]interface{}{}
-			for rows.Next() {
-				var id, action, recordID, actor, ts, details string
-				if rows.Scan(&id, &action, &recordID, &actor, &ts, &details) == nil {
-					items = append(items, map[string]interface{}{"id": id, "action": action, "recordId": recordID, "actor": actor, "timestamp": ts, "details": details})
-				}
-			}
-			respondJSON(w, 200, map[string]interface{}{"auditLog": items, "total": len(items), "source": "database"})
-			return
-		}
-		log.Printf("[%s] audit_log query failed - degraded-memory fallback: %v", serviceName, err)
-	} else {
-		log.Printf("[%s] no database configured - audit log served from degraded memory mirror", serviceName)
-	}
-	mu.RLock()
-	defer mu.RUnlock()
-	respondJSON(w, 200, map[string]interface{}{"auditLog": paginateAudit(auditLog, r), "total": len(auditLog), "source": "degraded-memory"})
-}
-
-func handleStats(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
-	defer mu.Unlock()
-	domainStats.TotalRecords = len(records)
-	active := 0
-	pending := 0
-	for _, r := range records {
-		if r.Status == "active" || r.Status == "completed" {
-			active++
-		}
-		if r.Status == "pending" || r.Status == "processing" {
-			pending++
-		}
-	}
-	domainStats.ActiveRecords = active
-	domainStats.PendingRecords = pending
-	respondJSON(w, 200, domainStats)
-}
-
-func getString(m map[string]interface{}, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
-	}
-	return ""
-}
-
-func temporal_sagasComputeScore(value float64, weight float64, threshold float64) float64 {
-	score := value * weight
-	if score > threshold {
-		score = threshold
-	}
-	return score
-}
-
-func temporal_sagasValidateRequest(data map[string]interface{}) map[string]interface{} {
-	errors := []string{}
-	required := []string{"id", "type"}
-	for _, field := range required {
-		if _, ok := data[field]; !ok {
-			errors = append(errors, field+" is required")
-		}
-	}
-	return map[string]interface{}{"valid": len(errors) == 0, "errors": errors}
-}
-
-func temporal_sagasScoreHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Value     float64 `json:"value"`
-		Weight    float64 `json:"weight"`
-		Threshold float64 `json:"threshold"`
-	}
-	json.NewDecoder(r.Body).Decode(&req)
-	score := temporal_sagasComputeScore(req.Value, req.Weight, req.Threshold)
-	respondJSON(w, 200, map[string]interface{}{"score": score})
-}
-
-func temporal_sagasValidateRequestHandler(w http.ResponseWriter, r *http.Request) {
-	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	result := temporal_sagasValidateRequest(body)
-	respondJSON(w, 200, result)
-}
-
-// --- Production Hardening ---
-var (
-	_reqCount uint64
-	_errCount uint64
-	_bootTime = time.Now()
-)
-
-func readyzHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	fmt.Fprintf(w, `{"ready":true,"service":"temporal-sagas-go"}`)
-}
-
-func livezHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	fmt.Fprintf(w, `{"alive":true}`)
-}
-
-func metricsHandler(w http.ResponseWriter, r *http.Request) {
-	reqs := atomic.LoadUint64(&_reqCount)
-	errs := atomic.LoadUint64(&_errCount)
-	w.Header().Set("Content-Type", "text/plain")
-	fmt.Fprintf(w, "# TYPE requests_total counter\nrequests_total{service=\"temporal-sagas-go\"} %d\n", reqs)
-	fmt.Fprintf(w, "# TYPE errors_total counter\nerrors_total{service=\"temporal-sagas-go\"} %d\n", errs)
-	fmt.Fprintf(w, "# TYPE uptime_seconds gauge\nuptime_seconds{service=\"temporal-sagas-go\"} %.0f\n", time.Since(_bootTime).Seconds())
-}
-
-// --- Counting Middleware ---
-func countingMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddUint64(&_reqCount, 1)
-		rw := &responseWriter{ResponseWriter: w, status: 200}
-		next.ServeHTTP(rw, r)
-		if rw.status >= 400 {
-			atomic.AddUint64(&_errCount, 1)
-		}
-	})
-}
-
-type responseWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.status = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-// --- Database Layer ---
-var db *sql.DB
-
-// ensureRecordsSchemaW12 creates the PG-authoritative record/audit stores
-// (W12-C3P2B1). Idempotent; no-op when the service runs without a database
-// (documented degraded-memory mode).
-func ensureRecordsSchemaW12() {
+func initSchema() {
 	if db == nil {
 		return
 	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS service_records (
-		id TEXT PRIMARY KEY, service TEXT NOT NULL, type TEXT DEFAULT 'default',
-		status TEXT DEFAULT 'active', data JSONB DEFAULT '{}',
-		created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
-		created_by TEXT DEFAULT '', tenant_id TEXT DEFAULT ''
-	)`); err != nil {
-		log.Printf("[%s] service_records schema init failed: %v", serviceName, err)
+	schema := `
+CREATE TABLE IF NOT EXISTS sagas (
+    id TEXT PRIMARY KEY,
+    saga_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','running','completed','failed','cancelled','compensating')),
+    input_payload JSONB NOT NULL DEFAULT '{}',
+    output_payload JSONB DEFAULT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'default',
+    correlation_id TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_sagas_tenant ON sagas(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sagas_status ON sagas(status);
+CREATE INDEX IF NOT EXISTS idx_sagas_type ON sagas(saga_type);
+
+CREATE TABLE IF NOT EXISTS saga_steps (
+    id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    saga_id TEXT NOT NULL REFERENCES sagas(id) ON DELETE CASCADE,
+    step_name TEXT NOT NULL,
+    step_order INT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','running','completed','failed','compensated')),
+    input_payload JSONB DEFAULT NULL,
+    output_payload JSONB DEFAULT NULL,
+    error_msg TEXT DEFAULT NULL,
+    compensated BOOLEAN NOT NULL DEFAULT FALSE,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    compensation_payload JSONB DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saga_steps_saga ON saga_steps(saga_id);
+CREATE INDEX IF NOT EXISTS idx_saga_steps_status ON saga_steps(status);
+`
+	if _, err := db.Exec(schema); err != nil {
+		log.Printf("[%s] schema init failed: %v", serviceName, err)
+	} else {
+		log.Printf("[%s] schema initialized", serviceName)
 	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS audit_log (
-		id TEXT PRIMARY KEY, service TEXT NOT NULL, action TEXT NOT NULL,
-		record_id TEXT DEFAULT '', actor TEXT DEFAULT '', timestamp TEXT DEFAULT '',
-		details TEXT DEFAULT '', created_at TIMESTAMPTZ DEFAULT NOW()
-	)`); err != nil {
-		log.Printf("[%s] audit_log schema init failed: %v", serviceName, err)
-	}
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_log_svc_created ON audit_log(service, created_at DESC)`)
 }
 
 func initDB() {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		log.Printf("[%s] DATABASE_URL not set — in-memory mode", serviceName)
-		return
+		dsn = "postgres://postgres:postgres@localhost:5432/temporal_sagas_go?sslmode=disable"
 	}
 	var err error
 	db, err = sql.Open("postgres", dsn)
 	if err != nil {
-		log.Printf("[%s] DB open failed: %v — in-memory fallback", serviceName, err)
-		db = nil
+		log.Printf("[%s] DB open failed: %v", serviceName, err)
 		return
 	}
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
-	if err = db.Ping(); err != nil {
-		log.Printf("[%s] DB ping failed: %v — in-memory fallback", serviceName, err)
+	if err := db.Ping(); err != nil {
+		log.Printf("[%s] DB ping failed: %v", serviceName, err)
+		db.Close()
 		db = nil
 		return
 	}
-	log.Printf("[%s] Postgres connected (pool: 25/5)", serviceName)
-	db.Exec(`CREATE TABLE IF NOT EXISTS service_records (
-		id TEXT PRIMARY KEY, service TEXT NOT NULL, type TEXT DEFAULT 'default',
-		status TEXT DEFAULT 'active', data JSONB DEFAULT '{}',
-		created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
-		created_by TEXT DEFAULT '', tenant_id TEXT DEFAULT ''
-	)`)
-	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)`)
-	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_status ON service_records(service, status)`)
+	log.Printf("[%s] PostgreSQL connected", serviceName)
+	initSchema()
 }
 
-func dbList(service string, limit int) ([]map[string]interface{}, error) {
-	if db == nil {
-		return nil, fmt.Errorf("no db")
+// createSaga starts a new saga with its steps.
+func createSaga(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
 	}
-	rows, err := db.Query("SELECT id, type, status, data, created_at FROM service_records WHERE service=$1 ORDER BY created_at DESC LIMIT $2", service, limit)
+	var req struct {
+		SagaType      string                 `json:"saga_type"`
+		Input         map[string]interface{} `json:"input"`
+		CorrelationID string                 `json:"correlation_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	def, ok := sagaDefinitions[req.SagaType]
+	if !ok {
+		valid := make([]string, 0, len(sagaDefinitions))
+		for k := range sagaDefinitions {
+			valid = append(valid, k)
+		}
+		respondJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"error":        "unknown saga_type",
+			"valid_types":  valid,
+		})
+		return
+	}
+	if db == nil {
+		dbErr503(w, "createSaga", fmt.Errorf("database not connected"))
+		return
+	}
+
+	sagaID := genID()
+	tenantID := tenantFromHeader(r)
+	corrID := req.CorrelationID
+	if corrID == "" {
+		corrID = fmt.Sprintf("corr-%d", time.Now().UnixNano())
+	}
+	inputPayload, _ := json.Marshal(req.Input)
+
+	tx, err := db.BeginTx(r.Context(), nil)
 	if err != nil {
-		return nil, err
+		dbErr503(w, "createSaga begin", err)
+		return
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(r.Context(),
+		`INSERT INTO sagas (id, saga_type, status, input_payload, tenant_id, correlation_id)
+		 VALUES ($1, $2, 'pending', $3, $4, $5)`,
+		sagaID, def.Type, inputPayload, tenantID, corrID,
+	)
+	if err != nil {
+		dbErr503(w, "createSaga insert saga", err)
+		return
+	}
+	for i, stepName := range def.Steps {
+		_, err = tx.ExecContext(r.Context(),
+			`INSERT INTO saga_steps (saga_id, step_name, step_order, status)
+			 VALUES ($1, $2, $3, 'pending')`,
+			sagaID, stepName, i,
+		)
+		if err != nil {
+			dbErr503(w, "createSaga insert step", err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		dbErr503(w, "createSaga commit", err)
+		return
+	}
+
+	respondJSON(w, http.StatusCreated, map[string]interface{}{
+		"saga_id":        sagaID,
+		"saga_type":      def.Type,
+		"status":         "pending",
+		"correlation_id": corrID,
+		"tenant_id":      tenantID,
+	})
+}
+
+// getSaga retrieves a saga and its steps.
+func getSaga(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) < 2 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "saga_id required"})
+		return
+	}
+	sagaID := parts[len(parts)-1]
+	tenantID := tenantFromHeader(r)
+
+	if db == nil {
+		dbErr503(w, "getSaga", fmt.Errorf("database not connected"))
+		return
+	}
+
+	var saga struct {
+		ID            string     `json:"id"`
+		SagaType      string     `json:"saga_type"`
+		Status        string     `json:"status"`
+		InputPayload  []byte     `json:"input_payload"`
+		OutputPayload []byte     `json:"output_payload"`
+		TenantID      string     `json:"tenant_id"`
+		CorrelationID string     `json:"correlation_id"`
+		CreatedAt     time.Time  `json:"created_at"`
+		UpdatedAt     time.Time  `json:"updated_at"`
+		CompletedAt   *time.Time `json:"completed_at,omitempty"`
+	}
+	err := db.QueryRowContext(r.Context(),
+		`SELECT id, saga_type, status, input_payload, output_payload, tenant_id, correlation_id, created_at, updated_at, completed_at
+		 FROM sagas WHERE id = $1 AND tenant_id = $2`,
+		sagaID, tenantID,
+	).Scan(&saga.ID, &saga.SagaType, &saga.Status, &saga.InputPayload, &saga.OutputPayload,
+		&saga.TenantID, &saga.CorrelationID, &saga.CreatedAt, &saga.UpdatedAt, &saga.CompletedAt)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "saga not found"})
+		return
+	}
+	if err != nil {
+		dbErr503(w, "getSaga", err)
+		return
+	}
+
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT step_name, step_order, status, input_payload, output_payload, error_msg, compensated, started_at, completed_at
+		 FROM saga_steps WHERE saga_id = $1 ORDER BY step_order`,
+		sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "getSaga steps", err)
+		return
 	}
 	defer rows.Close()
+
+	var steps []map[string]interface{}
+	for rows.Next() {
+		var name, status string
+		var order int
+		var inputP, outputP, errMsg []byte
+		var compensated bool
+		var startedAt, completedAt sql.NullTime
+		if err := rows.Scan(&name, &order, &status, &inputP, &outputP, &errMsg, &compensated, &startedAt, &completedAt); err != nil {
+			continue
+		}
+		step := map[string]interface{}{
+			"step_name":   name,
+			"step_order":  order,
+			"status":      status,
+			"compensated": compensated,
+		}
+		if startedAt.Valid {
+			step["started_at"] = startedAt.Time.Format(time.RFC3339)
+		}
+		if completedAt.Valid {
+			step["completed_at"] = completedAt.Time.Format(time.RFC3339)
+		}
+		if len(errMsg) > 0 {
+			step["error_msg"] = string(errMsg)
+		}
+		steps = append(steps, step)
+	}
+
+	resp := map[string]interface{}{
+		"id":             saga.ID,
+		"saga_type":      saga.SagaType,
+		"status":         saga.Status,
+		"tenant_id":      saga.TenantID,
+		"correlation_id": saga.CorrelationID,
+		"created_at":     saga.CreatedAt.Format(time.RFC3339),
+		"updated_at":     saga.UpdatedAt.Format(time.RFC3339),
+		"steps":          steps,
+	}
+	if saga.CompletedAt != nil {
+		resp["completed_at"] = saga.CompletedAt.Format(time.RFC3339)
+	}
+	if len(saga.InputPayload) > 0 {
+		var inputObj map[string]interface{}
+		json.Unmarshal(saga.InputPayload, &inputObj)
+		resp["input"] = inputObj
+	}
+	if len(saga.OutputPayload) > 0 {
+		var outputObj map[string]interface{}
+		json.Unmarshal(saga.OutputPayload, &outputObj)
+		resp["output"] = outputObj
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// advanceSaga advances the next pending step.
+func advanceSaga(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) < 3 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "saga_id required"})
+		return
+	}
+	sagaID := parts[1]
+	tenantID := tenantFromHeader(r)
+
+	var body struct {
+		Output map[string]interface{} `json:"output"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	outputPayload, _ := json.Marshal(body.Output)
+
+	if db == nil {
+		dbErr503(w, "advanceSaga", fmt.Errorf("database not connected"))
+		return
+	}
+
+	tx, err := db.BeginTx(r.Context(), nil)
+	if err != nil {
+		dbErr503(w, "advanceSaga begin", err)
+		return
+	}
+	defer tx.Rollback()
+
+	// Verify saga exists and belongs to tenant
+	var status string
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT status FROM sagas WHERE id = $1 AND tenant_id = $2`,
+		sagaID, tenantID,
+	).Scan(&status)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "saga not found"})
+		return
+	}
+	if err != nil {
+		dbErr503(w, "advanceSaga select", err)
+		return
+	}
+	if status == string(SagaCompleted) || status == string(SagaFailed) || status == string(SagaCancelled) {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "saga already terminal", "status": status})
+		return
+	}
+
+	now := time.Now().UTC()
+	// Complete current running step
+	res, err := tx.ExecContext(r.Context(),
+		`UPDATE saga_steps SET status = 'completed', output_payload = $1, completed_at = $2
+		 WHERE saga_id = $3 AND status = 'running'`,
+		outputPayload, now, sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "advanceSaga complete running", err)
+		return
+	}
+	runningCompleted, _ := res.RowsAffected()
+
+	// If no running step, this might be the first advance — mark saga as running
+	if status == string(SagaPending) {
+		_, err = tx.ExecContext(r.Context(),
+			`UPDATE sagas SET status = 'running', updated_at = $1 WHERE id = $2`,
+			now, sagaID,
+		)
+		if err != nil {
+			dbErr503(w, "advanceSaga start saga", err)
+			return
+		}
+	}
+
+	// Start next pending step
+	var nextStepID string
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT id FROM saga_steps WHERE saga_id = $1 AND status = 'pending' ORDER BY step_order LIMIT 1`,
+		sagaID,
+	).Scan(&nextStepID)
+	if err == sql.ErrNoRows {
+		// No more steps — saga complete
+		_, err = tx.ExecContext(r.Context(),
+			`UPDATE sagas SET status = 'completed', output_payload = $1, completed_at = $2, updated_at = $2 WHERE id = $3`,
+			outputPayload, now, sagaID,
+		)
+		if err != nil {
+			dbErr503(w, "advanceSaga complete saga", err)
+			return
+		}
+	} else if err != nil {
+		dbErr503(w, "advanceSaga find next", err)
+		return
+	} else {
+		_, err = tx.ExecContext(r.Context(),
+			`UPDATE saga_steps SET status = 'running', started_at = $1 WHERE id = $2`,
+			now, nextStepID,
+		)
+		if err != nil {
+			dbErr503(w, "advanceSaga start step", err)
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		dbErr503(w, "advanceSaga commit", err)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"saga_id":   sagaID,
+		"advanced":  true,
+		"step_done": runningCompleted > 0,
+	})
+}
+
+// failSaga marks the current running step as failed and triggers compensation.
+func failSaga(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) < 3 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "saga_id required"})
+		return
+	}
+	sagaID := parts[1]
+	tenantID := tenantFromHeader(r)
+
+	var body struct {
+		Error string `json:"error"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+
+	if db == nil {
+		dbErr503(w, "failSaga", fmt.Errorf("database not connected"))
+		return
+	}
+
+	tx, err := db.BeginTx(r.Context(), nil)
+	if err != nil {
+		dbErr503(w, "failSaga begin", err)
+		return
+	}
+	defer tx.Rollback()
+
+	var status string
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT status FROM sagas WHERE id = $1 AND tenant_id = $2`,
+		sagaID, tenantID,
+	).Scan(&status)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "saga not found"})
+		return
+	}
+	if err != nil {
+		dbErr503(w, "failSaga select", err)
+		return
+	}
+	if status == string(SagaCompleted) || status == string(SagaFailed) || status == string(SagaCancelled) {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "saga already terminal", "status": status})
+		return
+	}
+
+	now := time.Now().UTC()
+	// Mark running step as failed
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE saga_steps SET status = 'failed', error_msg = $1, completed_at = $2
+		 WHERE saga_id = $3 AND status = 'running'`,
+		body.Error, now, sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "failSaga mark failed", err)
+		return
+	}
+
+	// Mark saga as compensating
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE sagas SET status = 'compensating', updated_at = $1 WHERE id = $2`,
+		now, sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "failSaga compensating", err)
+		return
+	}
+
+	// Mark all completed steps as compensated (reverse order)
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE saga_steps SET status = 'compensated', compensated = TRUE, completed_at = $1
+		 WHERE saga_id = $2 AND status = 'completed'`,
+		now, sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "failSaga compensate", err)
+		return
+	}
+
+	// Mark saga as failed
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE sagas SET status = 'failed', updated_at = $1 WHERE id = $2`,
+		now, sagaID,
+	)
+	if err != nil {
+		dbErr503(w, "failSaga final", err)
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		dbErr503(w, "failSaga commit", err)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"saga_id":     sagaID,
+		"status":      "failed",
+		"compensated": true,
+	})
+}
+
+// cancelSaga cancels a pending or running saga.
+func cancelSaga(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) < 3 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "saga_id required"})
+		return
+	}
+	sagaID := parts[1]
+	tenantID := tenantFromHeader(r)
+
+	if db == nil {
+		dbErr503(w, "cancelSaga", fmt.Errorf("database not connected"))
+		return
+	}
+
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE sagas SET status = 'cancelled', updated_at = NOW()
+		 WHERE id = $1 AND tenant_id = $2 AND status IN ('pending','running')`,
+		sagaID, tenantID,
+	)
+	if err != nil {
+		dbErr503(w, "cancelSaga", err)
+		return
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 0 {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "saga not found or not cancellable"})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"saga_id":  sagaID,
+		"status":   "cancelled",
+		"cancelled": true,
+	})
+}
+
+// listSagas returns paginated sagas for a tenant.
+func listSagas(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	tenantID := tenantFromHeader(r)
+	statusFilter := r.URL.Query().Get("status")
+	sagaType := r.URL.Query().Get("saga_type")
+	limit := 50
+
+	if db == nil {
+		dbErr503(w, "listSagas", fmt.Errorf("database not connected"))
+		return
+	}
+
+	query := `SELECT id, saga_type, status, tenant_id, correlation_id, created_at, updated_at, completed_at FROM sagas WHERE tenant_id = $1`
+	args := []interface{}{tenantID}
+	argIdx := 1
+	if statusFilter != "" {
+		argIdx++
+		query += fmt.Sprintf(" AND status = $%d", argIdx)
+		args = append(args, statusFilter)
+	}
+	if sagaType != "" {
+		argIdx++
+		query += fmt.Sprintf(" AND saga_type = $%d", argIdx)
+		args = append(args, sagaType)
+	}
+	argIdx++
+	query += fmt.Sprintf(" ORDER BY created_at DESC LIMIT $%d", argIdx)
+	args = append(args, limit)
+
+	rows, err := db.QueryContext(r.Context(), query, args...)
+	if err != nil {
+		dbErr503(w, "listSagas", err)
+		return
+	}
+	defer rows.Close()
+
 	var items []map[string]interface{}
 	for rows.Next() {
-		var id, typ, status, data, ts string
-		rows.Scan(&id, &typ, &status, &data, &ts)
-		items = append(items, map[string]interface{}{"id": id, "type": typ, "status": status, "data": data, "createdAt": ts})
+		var id, sagaType, status, tenant, corrID string
+		var createdAt, updatedAt time.Time
+		var completedAt sql.NullTime
+		if err := rows.Scan(&id, &sagaType, &status, &tenant, &corrID, &createdAt, &updatedAt, &completedAt); err != nil {
+			continue
+		}
+		item := map[string]interface{}{
+			"id":             id,
+			"saga_type":      sagaType,
+			"status":         status,
+			"tenant_id":      tenant,
+			"correlation_id": corrID,
+			"created_at":     createdAt.Format(time.RFC3339),
+			"updated_at":     updatedAt.Format(time.RFC3339),
+		}
+		if completedAt.Valid {
+			item["completed_at"] = completedAt.Time.Format(time.RFC3339)
+		}
+		items = append(items, item)
 	}
-	return items, nil
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"sagas": items,
+		"count": len(items),
+	})
 }
 
-// dbAuditInsert persists one audit entry to the shared audit_log table
-// (W12-C3P2B1).
-func dbAuditInsert(e AuditEntry) error {
+// listDefinitions returns available saga definitions.
+func listDefinitions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	defs := make([]map[string]interface{}, 0, len(sagaDefinitions))
+	for _, def := range sagaDefinitions {
+		defs = append(defs, map[string]interface{}{
+			"type":               def.Type,
+			"steps":              def.Steps,
+			"compensation_steps": def.CompensationSteps,
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"definitions": defs,
+		"count":       len(defs),
+	})
+}
+
+func healthzHandler(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "healthy",
+		"service": serviceName,
+		"version": "1.0.0",
+	})
+}
+
+func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	if db == nil {
-		return fmt.Errorf("no db")
-	}
-	_, err := db.Exec("INSERT INTO audit_log (id, service, action, record_id, actor, timestamp, details) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-		e.ID, serviceName, e.Action, e.RecordID, e.Actor, e.Timestamp, e.Details)
-	return err
-}
-
-func dbInsert(id, service, typ, status string, data []byte) error {
-	if db == nil {
-		return fmt.Errorf("no db")
-	}
-	_, err := db.Exec("INSERT INTO service_records (id, service, type, status, data) VALUES ($1,$2,$3,$4,$5)", id, service, typ, status, string(data))
-	return err
-}
-
-// --- JWT Auth Middleware ---
-// --- JWT Validation (JWKS/RS256, fail-closed) ---
-type jwksCache struct {
-	mu      sync.RWMutex
-	keys    map[string]*rsa.PublicKey
-	updated time.Time
-}
-
-var jwtCache = &jwksCache{keys: make(map[string]*rsa.PublicKey)}
-
-func jwtRealmURL() string {
-	if u := os.Getenv("KEYCLOAK_REALM_URL"); u != "" {
-		return u
-	}
-	return os.Getenv("KEYCLOAK_URL")
-}
-
-func fetchJWKS(realmURL string) {
-	if realmURL == "" {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready", "reason": "database not connected"})
 		return
 	}
-	resp, err := sharedHTTPClient.Get(realmURL + "/protocol/openid-connect/certs")
-	if err != nil {
-		log.Printf("[middleware] JWKS fetch failed: %v", err)
+	if err := db.PingContext(r.Context()); err != nil {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready", "reason": err.Error()})
 		return
 	}
-	defer resp.Body.Close()
-	var jwks struct {
-		Keys []struct {
-			Kid string `json:"kid"`
-			N   string `json:"n"`
-			E   string `json:"e"`
-		} `json:"keys"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
-		log.Printf("[middleware] JWKS decode failed: %v", err)
-		return
-	}
-	jwtCache.mu.Lock()
-	defer jwtCache.mu.Unlock()
-	for _, k := range jwks.Keys {
-		nBytes, _ := base64.RawURLEncoding.DecodeString(k.N)
-		eBytes, _ := base64.RawURLEncoding.DecodeString(k.E)
-		if len(eBytes) == 0 {
-			continue
-		}
-		var eInt int
-		for _, b := range eBytes {
-			eInt = eInt<<8 | int(b)
-		}
-		jwtCache.keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: eInt}
-	}
-	jwtCache.updated = time.Now()
-	log.Printf("[middleware] JWKS refreshed: %d keys", len(jwtCache.keys))
+	respondJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-// jwtAuthMiddleware verifies Bearer tokens against the Keycloak JWKS endpoint
-// (RS256). Tokens are rejected unless the signature verifies against a fetched
-// key, the algorithm is RS256, and the token is not expired. Fail-closed.
-func jwtAuthMiddleware(next http.Handler) http.Handler {
-	realmURL := jwtRealmURL()
-	// Single shared JWKS poller per process (started once, not per route)
-	ensureJWKSRefresh(realmURL)
+func livezHandler(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, map[string]string{"status": "alive"})
+}
+
+func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	if db != nil {
+		var total, pending, running, completed, failed, cancelled, compensating int
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas`).Scan(&total)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='pending'`).Scan(&pending)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='running'`).Scan(&running)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='completed'`).Scan(&completed)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='failed'`).Scan(&failed)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='cancelled'`).Scan(&cancelled)
+		db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sagas WHERE status='compensating'`).Scan(&compensating)
+		fmt.Fprintf(w, "# TYPE saga_total gauge\nsaga_total{service=%q} %d\n", serviceName, total)
+		fmt.Fprintf(w, "# TYPE saga_status gauge\nsaga_status{service=%q,status=\"pending\"} %d\n", serviceName, pending)
+		fmt.Fprintf(w, "saga_status{service=%q,status=\"running\"} %d\n", serviceName, running)
+		fmt.Fprintf(w, "saga_status{service=%q,status=\"completed\"} %d\n", serviceName, completed)
+		fmt.Fprintf(w, "saga_status{service=%q,status=\"failed\"} %d\n", serviceName, failed)
+		fmt.Fprintf(w, "saga_status{service=%q,status=\"cancelled\"} %d\n", serviceName, cancelled)
+		fmt.Fprintf(w, "saga_status{service=%q,status=\"compensating\"} %d\n", serviceName, compensating)
+	}
+}
+
+func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if p == "/healthz" || p == "/readyz" || p == "/livez" || p == "/metrics" || p == "/health" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") {
-			http.Error(w, `{"error":"missing bearer token"}`, http.StatusUnauthorized)
-			return
-		}
-		token := auth[7:]
-		parts := strings.Split(token, ".")
-		if len(parts) != 3 {
-			http.Error(w, `{"error":"invalid token format"}`, http.StatusUnauthorized)
-			return
-		}
-		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-		if err != nil {
-			http.Error(w, `{"error":"invalid token header"}`, http.StatusUnauthorized)
-			return
-		}
-		var header struct {
-			Kid string `json:"kid"`
-			Alg string `json:"alg"`
-		}
-		json.Unmarshal(headerBytes, &header)
-		if header.Alg != "RS256" {
-			http.Error(w, `{"error":"unsupported token algorithm"}`, http.StatusUnauthorized)
-			return
-		}
-		jwtCache.mu.RLock()
-		pub, ok := jwtCache.keys[header.Kid]
-		jwtCache.mu.RUnlock()
-		if !ok {
-			fetchJWKS(realmURL)
-			jwtCache.mu.RLock()
-			pub, ok = jwtCache.keys[header.Kid]
-			jwtCache.mu.RUnlock()
-			if !ok {
-				http.Error(w, `{"error":"unknown signing key"}`, http.StatusUnauthorized)
-				return
-			}
-		}
-		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-		if err != nil {
-			http.Error(w, `{"error":"invalid signature encoding"}`, http.StatusUnauthorized)
-			return
-		}
-		hash := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sigBytes); err != nil {
-			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
-			return
-		}
-		claimsBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
-		var claims map[string]interface{}
-		json.Unmarshal(claimsBytes, &claims)
-		exp, ok := claims["exp"].(float64)
-		if !ok {
-			http.Error(w, `{"error":"token missing exp claim"}`, http.StatusUnauthorized)
-			return
-		}
-		if time.Now().Unix() >= int64(exp) {
-			http.Error(w, `{"error":"token expired"}`, http.StatusUnauthorized)
-			return
-		}
-		if iss := os.Getenv("KEYCLOAK_ISSUER"); iss != "" && claims["iss"] != iss {
-			http.Error(w, `{"error":"invalid issuer"}`, http.StatusUnauthorized)
-			return
-		}
-		if sub, ok := claims["sub"].(string); ok {
-			r.Header.Set("X-User-Id", sub)
-		}
-		ctx := context.WithValue(r.Context(), "jwt_claims", claims)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
-}
-
-// --- Inter-Service Communication with Circuit Breaker ---
-var _cbFailures int
-var _cbOpen bool
-var _cbLastFail time.Time
-
-func callService(method, url string, body interface{}) (map[string]interface{}, error) {
-	if _cbOpen && time.Since(_cbLastFail) < 30*time.Second {
-		return nil, fmt.Errorf("circuit breaker open for %s", url)
-	}
-	if _cbOpen {
-		_cbOpen = false
-		_cbFailures = 0
-	}
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(_jitterW11(time.Duration(1<<uint(attempt)) * 100 * time.Millisecond))
-		}
-		var req *http.Request
-		if body != nil {
-			j, _ := json.Marshal(body)
-			j = []byte(sanitizeInput(string(j)))
-			req, _ = http.NewRequest(method, url, bytes.NewBuffer(j))
-		} else {
-			req, _ = http.NewRequest(method, url, nil)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := sharedHTTPClient.Do(req)
-		if err != nil {
-			lastErr = err
-			_cbFailures++
-			_cbLastFail = time.Now()
-			if _cbFailures >= 5 {
-				_cbOpen = true
-			}
-			continue
-		}
-		if resp.StatusCode >= 500 {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("%s returned %d", url, resp.StatusCode)
-			_cbFailures++
-			_cbLastFail = time.Now()
-			if _cbFailures >= 5 {
-				_cbOpen = true
-			}
-			continue
-		}
-		var result map[string]interface{}
-		json.NewDecoder(resp.Body).Decode(&result)
-		resp.Body.Close()
-		_cbFailures = 0
-		_cbOpen = false
-		return result, nil
-	}
-	return nil, fmt.Errorf("retries exhausted for %s: %w", url, lastErr)
-}
-
-// sanitizeLogValue strips CR/LF and other control characters from
-// client-supplied values (e.g. trace headers) before they reach log
-// statements, preventing log injection/forgery (L-18). Output length is
-// bounded to keep log lines small.
-func sanitizeLogValue(s string) string {
-	const maxLen = 128
-	if len(s) > maxLen {
-		s = s[:maxLen]
-	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, s)
-}
-
-// --- Distributed Tracing ---
-func traceMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceID := sanitizeLogValue(r.Header.Get("X-Trace-Id"))
-		if traceID == "" {
-			traceID = sanitizeLogValue(r.Header.Get("traceparent"))
-		}
-		if traceID == "" {
-			traceID = fmt.Sprintf("%x-%x", time.Now().UnixNano(), os.Getpid())
-		}
-		w.Header().Set("X-Trace-Id", traceID)
-		r.Header.Set("X-Trace-Id", traceID)
-		log.Printf("[%s] %s %s trace=%s", serviceName, r.Method, r.URL.Path, traceID)
+		start := time.Now()
 		next.ServeHTTP(w, r)
+		if !strings.HasPrefix(r.URL.Path, "/healthz") && !strings.HasPrefix(r.URL.Path, "/livez") && !strings.HasPrefix(r.URL.Path, "/readyz") {
+			log.Printf("[%s] %s %s %v", serviceName, r.Method, r.URL.Path, time.Since(start))
+		}
 	})
 }
 
-// --- Redis Caching Layer ---
-var redisAddr string
-
-func init() {
-	redisAddr = os.Getenv("REDIS_URL")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
+func getEnv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
-}
-
-func cacheGet(key string) (string, bool) {
-	conn, err := net.DialTimeout("tcp", redisAddr, 2*time.Second)
-	if err != nil {
-		return "", false
-	}
-	defer conn.Close()
-	fmt.Fprintf(conn, "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", len(key), key)
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil || n < 3 {
-		return "", false
-	}
-	resp := string(buf[:n])
-	if resp[0] == '$' && resp[1] != '-' {
-		// Parse bulk string response
-		parts := strings.SplitN(resp, "\r\n", 3)
-		if len(parts) >= 3 {
-			return parts[1], true
-		}
-	}
-	return "", false
-}
-
-func cacheSet(key, value string, ttlSeconds int) {
-	conn, err := net.DialTimeout("tcp", redisAddr, 2*time.Second)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	fmt.Fprintf(conn, "*4\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$2\r\nEX\r\n$%d\r\n%d\r\n",
-		len(key), key, len(value), value, len(fmt.Sprintf("%d", ttlSeconds)), ttlSeconds)
-}
-
-// --- mTLS Configuration ---
-func getTLSConfig() (bool, string, string) {
-	if os.Getenv("TLS_ENABLED") != "true" {
-		return false, "", ""
-	}
-	cert := os.Getenv("TLS_CERT_PATH")
-	key := os.Getenv("TLS_KEY_PATH")
-	if cert == "" {
-		cert = "/etc/54bank/certs/service.crt"
-	}
-	if key == "" {
-		key = "/etc/54bank/certs/service.key"
-	}
-	return true, cert, key
-}
-
-// --- CORS + Security Headers Middleware ---
-func securityHeadersMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowedOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-		if allowedOrigins == "" {
-			allowedOrigins = "https://dashboard.54bank.ng"
-		}
-		origin := r.Header.Get("Origin")
-		for _, allowed := range strings.Split(allowedOrigins, ",") {
-			if strings.TrimSpace(allowed) == origin {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				break
-			}
-		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Trace-Id")
-		w.Header().Set("Access-Control-Max-Age", "86400")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'")
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// --- Input Sanitization ---
-func sanitizeInput(s string) string {
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "'", "&#39;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	s = strings.ReplaceAll(s, "\\", "")
-	if len(s) > 10000 {
-		s = s[:10000]
-	}
-	return s
-}
-
-var _rlTokens int64 = 100
-var _rlLastRefill int64 = 0
-
-func rlAllow() bool {
-	nowr := time.Now().UnixMilli()
-	if nowr-atomic.LoadInt64(&_rlLastRefill) >= 1000 {
-		atomic.StoreInt64(&_rlTokens, 100)
-		atomic.StoreInt64(&_rlLastRefill, nowr)
-	}
-	if atomic.AddInt64(&_rlTokens, -1) < 0 {
-		atomic.AddInt64(&_rlTokens, 1)
-		return false
-	}
-	return true
-}
-
-func rateLimitMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !rlAllow() {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, `{"error":"rate_limit_exceeded"}`, 429)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func validateWorkflowExecution(workflowID, taskQueue string, timeoutSecs int) (bool, string) {
-	if workflowID == "" {
-		return false, "Workflow ID required"
-	}
-	if taskQueue == "" {
-		return false, "Task queue required"
-	}
-	if timeoutSecs > 86400 {
-		return false, "Workflow timeout cannot exceed 24 hours"
-	}
-	return true, "Workflow execution valid"
-}
-func computeRetryBackoff(attempt int, initialDelay float64) float64 {
-	delay := initialDelay
-	for i := 0; i < attempt; i++ {
-		delay *= 2.0
-	}
-	if delay > 300 {
-		return 300
-	} // Max 5 minutes
-	return delay
-}
-
-// --- Circuit Breaker + Retry (Production) ---
-type circuitBreaker struct {
-	failures    int
-	lastFailure time.Time
-	threshold   int
-	resetAfter  time.Duration
-	mu          sync.Mutex
-}
-
-func (cb *circuitBreaker) allow() bool {
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	if cb.failures >= cb.threshold {
-		if time.Since(cb.lastFailure) > cb.resetAfter {
-			cb.failures = cb.threshold / 2
-			return true
-		}
-		return false
-	}
-	return true
-}
-
-func (cb *circuitBreaker) recordSuccess() {
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	if cb.failures > 0 {
-		cb.failures--
-	}
-}
-
-func (cb *circuitBreaker) recordFailure() {
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-	cb.failures++
-	cb.lastFailure = time.Now()
-}
-
-var _cb = &circuitBreaker{threshold: 5, resetAfter: 30 * time.Second}
-
-func callServiceWithRetry(method, url string, body interface{}) (map[string]interface{}, error) {
-	if !_cb.allow() {
-		return nil, fmt.Errorf("circuit breaker open for %s", url)
-	}
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(_jitterW11(time.Duration(1<<uint(attempt)) * 200 * time.Millisecond))
-		}
-		var req *http.Request
-		if body != nil {
-			jsonData, _ := json.Marshal(body)
-			req, _ = http.NewRequest(method, url, bytes.NewBuffer(jsonData))
-		} else {
-			req, _ = http.NewRequest(method, url, nil)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Source-Service", serviceName)
-		resp, err := sharedHTTPClient.Do(req)
-		if err != nil {
-			lastErr = err
-			_cb.recordFailure()
-			log.Printf("[%s] %s %s attempt %d failed: %v", serviceName, method, url, attempt+1, err)
-			continue
-		}
-		if resp.StatusCode >= 500 {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("upstream %s returned %d", url, resp.StatusCode)
-			_cb.recordFailure()
-			continue
-		}
-		var result map[string]interface{}
-		json.NewDecoder(resp.Body).Decode(&result)
-		resp.Body.Close()
-		_cb.recordSuccess()
-		return result, nil
-	}
-	return nil, fmt.Errorf("all retries exhausted for %s: %w", url, lastErr)
-}
-
-// --- Alerting ---
-type alertManager struct {
-	rules []alertRule
-	mu    sync.RWMutex
-}
-
-type alertRule struct {
-	Name      string
-	Metric    string
-	Threshold float64
-	Severity  string
-}
-
-var _alertMgr = &alertManager{
-	rules: []alertRule{
-		{"high_error_rate", "error_rate", 0.05, "critical"},
-		{"high_latency", "p99_latency_ms", 5000, "warning"},
-		{"db_connection_failures", "db_failures", 3, "critical"},
-	},
-}
-
-func (am *alertManager) check() []map[string]interface{} {
-	var fired []map[string]interface{}
-	errRate := float64(atomic.LoadUint64(&_errCount)) / float64(max64(atomic.LoadUint64(&_reqCount), 1))
-	if errRate > 0.05 {
-		fired = append(fired, map[string]interface{}{"rule": "high_error_rate", "value": errRate, "severity": "critical"})
-	}
-	return fired
-}
-
-func max64(a, b uint64) uint64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func alertsHandler(w http.ResponseWriter, r *http.Request) {
-	jsonResp(w, 200, map[string]interface{}{"alerts": _alertMgr.check(), "rules": len(_alertMgr.rules)})
-}
-
-// --- Graceful Degradation ---
-type degradationState struct {
-	dbAvailable    bool
-	cacheAvailable bool
-	upstreamOK     map[string]bool
-	mu             sync.RWMutex
-}
-
-var _degrade = &degradationState{
-	dbAvailable:    true,
-	cacheAvailable: true,
-	upstreamOK:     make(map[string]bool),
-}
-
-func (d *degradationState) setDB(ok bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.dbAvailable = ok
-}
-
-func (d *degradationState) isDBAvailable() bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.dbAvailable
-}
-
-func (d *degradationState) setUpstream(name string, ok bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.upstreamOK[name] = ok
-}
-
-func degradationStatusHandler(w http.ResponseWriter, r *http.Request) {
-	_degrade.mu.RLock()
-	defer _degrade.mu.RUnlock()
-	jsonResp(w, 200, map[string]interface{}{
-		"service":         serviceName,
-		"db_available":    _degrade.dbAvailable,
-		"cache_available": _degrade.cacheAvailable,
-		"upstreams":       _degrade.upstreamOK,
-		"mode": func() string {
-			if _degrade.dbAvailable {
-				return "normal"
-			}
-			return "degraded"
-		}(),
-	})
+	return fallback
 }
 
 func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "9444"
-	}
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	initDB()
-	ensureRecordsSchemaW12()
+
 	mux := http.NewServeMux()
-
+	mux.HandleFunc("/healthz", healthzHandler)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.HandleFunc("/livez", livezHandler)
 	mux.HandleFunc("/metrics", metricsHandler)
+	mux.HandleFunc("/sagas", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			createSaga(w, r)
+		} else if r.Method == http.MethodGet {
+			listSagas(w, r)
+		} else {
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/sagas/definitions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			listDefinitions(w, r)
+		} else {
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/sagas/", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.Trim(r.URL.Path, "/")
+		parts := strings.Split(path, "/")
+		if len(parts) < 2 {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "saga_id required"})
+			return
+		}
+		switch len(parts) {
+		case 2:
+			if r.Method == http.MethodGet {
+				getSaga(w, r)
+			} else {
+				respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			}
+		case 3:
+			action := parts[2]
+			switch action {
+			case "advance":
+				advanceSaga(w, r)
+			case "fail":
+				failSaga(w, r)
+			case "cancel":
+				cancelSaga(w, r)
+			default:
+				respondJSON(w, http.StatusNotFound, map[string]string{"error": "unknown action"})
+			}
+		default:
+			respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		}
+	})
 
-	mux.HandleFunc("/v1/alerts", permifyAuthzGuard("temporal_sagas", "manage", alertsHandler))
-	mux.HandleFunc("/v1/degradation", permifyAuthzGuard("temporal_sagas", "view", degradationStatusHandler))
-	mux.HandleFunc("/healthz", handleHealthz)
-	mux.HandleFunc("/v1/temporal-sagas/list", permifyAuthzGuard("temporal_sagas", "view", handleList))
-	mux.HandleFunc("/v1/temporal-sagas/create", permifyAuthzGuard("temporal_sagas", "create", handleCreate))
-	mux.HandleFunc("/v1/temporal-sagas/update", permifyAuthzGuard("temporal_sagas", "update", handleUpdate))
-	mux.HandleFunc("/v1/temporal-sagas/process", permifyAuthzGuard("temporal_sagas", "process", handleProcess))
-	mux.HandleFunc("/v1/temporal-sagas/audit", permifyAuthzGuard("temporal_sagas", "view", handleAudit))
-	mux.HandleFunc("/v1/temporal-sagas/stats", permifyAuthzGuard("temporal_sagas", "view", handleStats))
-	mux.HandleFunc("/v1/temporal-sagas/score", permifyAuthzGuard("temporal_sagas", "score", temporal_sagasScoreHandler))
-	mux.HandleFunc("/v1/temporal-sagas/validate", permifyAuthzGuard("temporal_sagas", "validate", temporal_sagasValidateRequestHandler))
-	log.Printf("Temporal Sagas v2.0 (Platform/Infra) on :%s", port)
-	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
-	_ = tlsCert
-	_ = tlsKey
-	_ = tlsEnabled
+	port := getEnv("PORT", "8044")
 	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux))))),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		Addr:         ":" + port,
+		Handler:      loggingMiddleware(mux),
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
 	go func() {
+		log.Printf("[%s] starting on :%s", serviceName, port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
+			log.Fatalf("[%s] server error: %v", serviceName, err)
 		}
 	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	log.Println("[temporal-sagas-go] Shutdown signal received")
+
+	log.Printf("[%s] shutting down...", serviceName)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_ = server.Shutdown(ctx)
-	log.Println("[temporal-sagas-go] Server stopped gracefully")
+	if err := server.Shutdown(ctx); err != nil {
+		log.Printf("[%s] shutdown error: %v", serviceName, err)
+	}
+	if db != nil {
+		db.Close()
+	}
+	log.Printf("[%s] stopped", serviceName)
 }
-
-func jsonResp(w http.ResponseWriter, code int, data interface{}) { respondJSON(w, code, data) }

@@ -193,7 +193,7 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 		if err != nil {
 			if isMutatingMethod(r.Method) {
 				log.Printf("[%s] rate-limiter redis error, failing closed on mutating endpoint %s %s: %v", serviceName, r.Method, p, err)
-				http.Error(w, `{"error":"rate_limiter_unavailable"}`, http.StatusServiceUnavailable)
+				writeJSONError(w, http.StatusServiceUnavailable, "rate_limiter_unavailable")
 				return
 			}
 			// For read endpoints, log but fail-open so reads stay available.
@@ -203,7 +203,7 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 		}
 		if !allowed {
 			w.Header().Set("Retry-After", "1")
-			http.Error(w, `{"error":"rate_limit_exceeded"}`, http.StatusTooManyRequests)
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_exceeded")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -303,6 +303,12 @@ func sanitizeInput(s string) string {
 		s = s[:1000]
 	}
 	return s
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 // --- Handlers ---
@@ -446,19 +452,19 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 		}
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(auth, "Bearer ") {
-			http.Error(w, `{"error":"missing bearer token"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "missing bearer token")
 			return
 		}
 		token := auth[7:]
 		parts := strings.Split(token, ".")
 		if len(parts) != 3 {
-			http.Error(w, `{"error":"invalid token format"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "invalid token format")
 			return
 		}
 		// Decode header for kid
 		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 		if err != nil {
-			http.Error(w, `{"error":"invalid token header"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "invalid token header")
 			return
 		}
 		var header struct {
@@ -477,7 +483,7 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 			pub, ok = jwtCache.keys[header.Kid]
 			jwtCache.mu.RUnlock()
 			if !ok {
-				http.Error(w, `{"error":"unknown signing key"}`, http.StatusUnauthorized)
+				writeJSONError(w, http.StatusUnauthorized, "unknown signing key")
 				return
 			}
 		}
@@ -485,12 +491,12 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 		signingInput := parts[0] + "." + parts[1]
 		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 		if err != nil {
-			http.Error(w, `{"error":"invalid signature encoding"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "invalid signature encoding")
 			return
 		}
 		hash := sha256.Sum256([]byte(signingInput))
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sigBytes); err != nil {
-			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "invalid signature")
 			return
 		}
 		// Decode claims
@@ -500,11 +506,11 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 		// Check expiry
 		exp, ok := claims["exp"].(float64)
 		if !ok {
-			http.Error(w, `{"error":"token missing exp claim"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "token missing exp claim")
 			return
 		}
 		if time.Now().Unix() >= int64(exp) {
-			http.Error(w, `{"error":"token expired"}`, http.StatusUnauthorized)
+			writeJSONError(w, http.StatusUnauthorized, "token expired")
 			return
 		}
 		// Pass claims in context

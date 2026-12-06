@@ -1,33 +1,29 @@
 """
-mojaloop-protocol-py - Production-ready service with PostgreSQL persistence.
+mojaloop-protocol-py - Production-ready ILP packet handling service with PostgreSQL persistence.
 Middleware: Keycloak JWT, Kafka events, OpenSearch indexing, Permify authorization.
 """
-
-"""
-DEPRECATED: This service is a template-clone scaffold with no real business logic.
-It was identified as part of the W15 template-clone remediation sweep.
-Health endpoint reports deprecated:true. Do not deploy for production use.
-"""
-
 
 import os
 import json
 import uuid
 import logging
-from datetime import datetime, timezone
+import hashlib
+import hmac
+import base64
+import secrets
+from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
+from typing import Optional, Dict, Any
 
 import psycopg2
 import psycopg2.extras
 import threading
-
 import psycopg2.pool
 from fastapi import Depends, FastAPI, HTTPException, Header, Request
 from permify_guard import require_permify  # W12-B5P1DD
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel
-from typing import Optional, Dict, Any
+from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 logger = logging.getLogger("mojaloop-protocol-py")
@@ -54,8 +50,8 @@ REDIS_URL = os.getenv("REDIS_URL", "localhost:6379")
 OPENSEARCH_URL = os.getenv("OPENSEARCH_ENDPOINT", "http://opensearch:9200")
 PERMIFY_URL = os.getenv("PERMIFY_ENDPOINT", "http://permify:3476")
 PORT = int(os.getenv("PORT", "8847"))
-
-
+ILP_SECRET = os.getenv("ILP_SECRET", "")
+HMAC_SECRET = os.getenv("HMAC_SECRET", "")
 
 # --- Database ---
 _db_pool = None
@@ -71,11 +67,6 @@ def _get_db_pool():
     return _db_pool
 
 class _PooledConn:
-    """Borrowed pooled connection.
-
-    Returned to the pool on close() or when the last reference is dropped
-    (CPython refcounting), so existing `conn = get_db()` call sites remain
-    safe without an explicit release_db() call."""
     __slots__ = ("_raw",)
 
     def __init__(self, raw):
@@ -94,10 +85,6 @@ class _PooledConn:
     def close(self):
         raw, self._raw = self._raw, None
         if raw is not None:
-            # B5-P1-B: with autocommit off, an uncommitted transaction
-            # (read-only, or aborted by an error) must be rolled back
-            # before the connection returns to the pool, otherwise the
-            # next borrower inherits an idle/aborted transaction.
             try:
                 raw.rollback()
             except Exception:
@@ -117,58 +104,67 @@ class _PooledConn:
             pass
 
 def get_db():
-    """Borrow a connection from the pool (thread-safe).
-
-    B5-P1-B: autocommit is OFF. Multi-statement write blocks (domain
-    write + INSERT INTO outbox) now commit as ONE transaction via the
-    explicit conn.commit() at the end of each block. Previously
-    autocommit=True made every execute() its own transaction and the
-    trailing conn.commit() a no-op, so a crash between the domain
-    write and the outbox insert silently lost the event (or the row).
-    """
     raw = _get_db_pool().getconn()
     raw.autocommit = False
     return _PooledConn(raw)
 
 def release_db(conn):
-    """Return a borrowed connection to the pool."""
     if conn:
         conn.close()
 
 
+def _db_error_response(exc: Exception):
+    """Fail-closed: any DB error surfaces as 503."""
+    logger.error("Database error (fail-closed 503): %s", exc)
+    raise HTTPException(status_code=503, detail="database unavailable")
+
+
 def init_schema():
     conn = get_db()
-    with conn.cursor() as cur:
-        cur.execute("""CREATE TABLE IF NOT EXISTS service_configs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    config_key VARCHAR(128) NOT NULL,
-    config_value JSONB NOT NULL,
-    environment VARCHAR(20) NOT NULL DEFAULT 'production',
-    version INT NOT NULL DEFAULT 1,
-    description TEXT,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    updated_by UUID,
-    tenant_id UUID,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(config_key, environment, tenant_id)
-        )""")
+    try:
+        with conn.cursor() as cur:
+            # ILP packet log table
+            cur.execute("""CREATE TABLE IF NOT EXISTS ilp_packets (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                packet_id VARCHAR(64) UNIQUE NOT NULL,
+                tenant_id VARCHAR(64) NOT NULL,
+                packet_type VARCHAR(32) NOT NULL
+                    CHECK (packet_type IN ('prepare','fulfill','reject','quote_request','quote_response')),
+                condition VARCHAR(256),
+                fulfillment VARCHAR(256),
+                amount DECIMAL(18,4),
+                currency VARCHAR(3),
+                expires_at TIMESTAMPTZ,
+                payload JSONB NOT NULL DEFAULT '{}',
+                hmac_valid BOOLEAN,
+                validation_error TEXT,
+                source_address VARCHAR(256),
+                destination_address VARCHAR(256),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
 
-        cur.execute("""CREATE TABLE IF NOT EXISTS outbox (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            event_type VARCHAR(64) NOT NULL,
-            aggregate_id VARCHAR(128) NOT NULL,
-            payload JSONB NOT NULL,
-            published BOOLEAN DEFAULT FALSE,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )""")
+            # Outbox for events
+            cur.execute("""CREATE TABLE IF NOT EXISTS outbox (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                event_type VARCHAR(64) NOT NULL,
+                aggregate_id VARCHAR(128) NOT NULL,
+                payload JSONB NOT NULL,
+                published BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
 
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_tenant ON service_configs(tenant_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
-    conn.commit()
-    logger.info("Schema initialized")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ilp_packets_tenant ON ilp_packets(tenant_id, created_at DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ilp_packets_type ON ilp_packets(packet_type)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ilp_packets_condition ON ilp_packets(condition)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
+        conn.commit()
+        logger.info("Schema initialized (ilp_packets)")
+    except Exception as exc:
+        conn.rollback()
+        logger.error("Schema init failed: %s", exc)
+        raise
+    finally:
+        release_db(conn)
 
 
 @asynccontextmanager
@@ -185,11 +181,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="mojaloop-protocol-py", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 # --- Canonical JWT validation (ported from services/shared/auth/jwt_validation.py; stdlib-only) ---
-# RS256 via Keycloak JWKS (fetched with a 5s timeout + TTL cache) when KEYCLOAK_JWKS_URL
-# is set; HS256 via JWT_SECRET otherwise; iss/aud checked when JWT_ISSUER / JWT_AUDIENCE
-# are configured. Fail-closed: missing/malformed/expired/unknown-kid tokens are rejected;
-# a JWKS outage with a cold cache yields "jwks_unavailable" (surfaced as HTTP 503).
 import os as _jwt_os
 import base64 as _jwt_b64
 import hashlib as _jwt_hash
@@ -224,7 +217,7 @@ def _jwt_fetch_jwks():
         keys = {k.get("kid"): k for k in data.get("keys", []) if k.get("kid")}
     except Exception:
         if _jwks_cache["keys"]:
-            return _jwks_cache["keys"], None  # stale cache: signatures are still really verified
+            return _jwks_cache["keys"], None
         return None, "jwks_unavailable"
     _jwks_cache["keys"] = keys
     _jwks_cache["fetched_at"] = now
@@ -232,7 +225,6 @@ def _jwt_fetch_jwks():
 
 
 def _jwt_verify_rs256(signing_input, signature, jwk):
-    """Pure-stdlib RS256 (PKCS#1 v1.5 + SHA-256) verification against a JWK."""
     try:
         n = int.from_bytes(_jwt_b64url_decode(jwk["n"]), "big")
         e = int.from_bytes(_jwt_b64url_decode(jwk["e"]), "big")
@@ -270,13 +262,6 @@ def _jwt_check_claims(payload):
 
 
 def validate_jwt(headers):
-    """Validate a Bearer JWT from a headers mapping.
-
-    Returns (claims, None) on success or (None, reason) on failure. Fails closed:
-    any token that cannot be cryptographically verified is rejected, and when
-    neither KEYCLOAK_JWKS_URL nor JWT_SECRET is configured the result is
-    (None, "auth_not_configured").
-    """
     auth = headers.get("Authorization", headers.get("authorization", ""))
     if not auth.startswith("Bearer "):
         return None, "Missing Bearer token"
@@ -300,7 +285,7 @@ def validate_jwt(headers):
             return None, ferr
         jwk = keys.get(header.get("kid"))
         if jwk is None:
-            _jwks_cache["fetched_at"] = 0.0  # one forced refresh for an unknown kid
+            _jwks_cache["fetched_at"] = 0.0
             keys, ferr = _jwt_fetch_jwks()
             if ferr:
                 return None, ferr
@@ -322,18 +307,15 @@ def validate_jwt(headers):
         return None, err
     return payload, None
 
-# --- JWT enforcement middleware (finding N-1: fail-closed JWT auth on the live FastAPI path) ---
+# --- JWT enforcement middleware ---
 import inspect as _jwt_inspect
 from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddleware
 from starlette.responses import JSONResponse as _JWTJSONResponse
 
-# Probe endpoints are exempt; everything else requires a verifiable Bearer JWT.
 _JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
 
 
 def _jwt_set_scope_header(scope, name, value):
-    """Overwrite (or remove, when value is None) a request header in the ASGI scope so
-    downstream handlers see identity derived ONLY from verified token claims."""
     encoded = name.lower().encode("latin-1")
     headers = [(k, v) for k, v in scope.get("headers", []) if k != encoded]
     if value is not None:
@@ -342,18 +324,6 @@ def _jwt_set_scope_header(scope, name, value):
 
 
 class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
-    """Fail-closed JWT authentication for all domain routes.
-
-    Only the probe paths /health, /ready, /metrics (and their k8s variants
-    /healthz, /readyz, /livez) plus CORS preflight (OPTIONS) are exempt. On
-    success the verified claims are stored on request.state.jwt_claims and the
-    tenant identity headers (x-tenant-id / x-tenant) in the ASGI scope are
-    overwritten with the verified claim values, so downstream header readers
-    receive ONLY the authenticated tenant. Failure: 401 JSON (503 when the JWKS
-    endpoint is unreachable with a cold cache). Works with sync or async
-    validate_jwt implementations.
-    """
-
     async def dispatch(self, request, call_next):
         if request.method == "OPTIONS" or request.url.path in _JWT_EXEMPT_PATHS:
             return await call_next(request)
@@ -379,7 +349,6 @@ class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
 
 app.add_middleware(JWTAuthMiddleware)
 
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()] or ["http://localhost:3000"],
@@ -388,20 +357,104 @@ app.add_middleware(
 )
 
 
-class CreateRequest(BaseModel):
-    status: Optional[str] = "active"
-    tenant_id: Optional[str] = None
-    data: Optional[Dict[str, Any]] = None
+# --- ILP Helpers ---
+def _tenant_or_default(x_tenant_id: Optional[str], jwt_claims: Optional[dict] = None) -> str:
+    return x_tenant_id or (jwt_claims or {}).get("tenant_id") or (jwt_claims or {}).get("tenant") or "default"
 
 
-class UpdateRequest(BaseModel):
-    status: Optional[str] = None
-    data: Optional[Dict[str, Any]] = None
+def _generate_packet_id() -> str:
+    return f"P{datetime.utcnow().strftime('%Y%m%d%H%M%S%f')[:-3]}"
 
 
+def _validate_condition(condition_b64: str) -> bytes:
+    """Decode and validate an ILP condition (must be 32 bytes after base64url decode)."""
+    try:
+        decoded = base64.urlsafe_b64decode(condition_b64 + "=="[: (4 - len(condition_b64) % 4) % 4])
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid condition encoding")
+    if len(decoded) != 32:
+        raise HTTPException(status_code=400, detail="condition must be 32 bytes")
+    return decoded
+
+
+def _validate_fulfillment(fulfillment_b64: str) -> bytes:
+    """Decode and validate an ILP fulfillment (must be 32 bytes after base64url decode)."""
+    try:
+        decoded = base64.urlsafe_b64decode(fulfillment_b64 + "=="[: (4 - len(fulfillment_b64) % 4) % 4])
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid fulfillment encoding")
+    if len(decoded) != 32:
+        raise HTTPException(status_code=400, detail="fulfillment must be 32 bytes")
+    return decoded
+
+
+def _condition_from_fulfillment(fulfillment_bytes: bytes) -> str:
+    """Compute the ILP condition from a fulfillment using SHA-256."""
+    return base64.urlsafe_b64encode(hashlib.sha256(fulfillment_bytes).digest()).decode().rstrip("=")
+
+
+def _verify_fulfillment(condition_b64: str, fulfillment_b64: str) -> bool:
+    """Verify that SHA-256(fulfillment) == condition."""
+    try:
+        fulfillment_bytes = _validate_fulfillment(fulfillment_b64)
+        computed = _condition_from_fulfillment(fulfillment_bytes)
+        return hmac.compare_digest(computed, condition_b64)
+    except Exception:
+        return False
+
+
+def _hmac_validate(payload: bytes, provided_hmac: str, secret: str) -> bool:
+    """Validate HMAC-SHA256 of payload against provided hex digest."""
+    if not secret:
+        return False
+    try:
+        expected = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, provided_hmac)
+    except Exception:
+        return False
+
+
+# --- Pydantic models ---
+class PacketPrepareRequest(BaseModel):
+    packet_type: str = Field(default="prepare")
+    condition: str = Field(min_length=1, max_length=256)
+    amount: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
+    expires_at: Optional[str] = Field(default=None, max_length=64)
+    source_address: Optional[str] = Field(default=None, max_length=256)
+    destination_address: Optional[str] = Field(default=None, max_length=256)
+    payload: Optional[Dict[str, Any]] = Field(default=None)
+
+
+class PacketFulfilRequest(BaseModel):
+    packet_type: str = Field(default="fulfill")
+    condition: str = Field(min_length=1, max_length=256)
+    fulfillment: str = Field(min_length=1, max_length=256)
+    amount: Optional[Decimal] = Field(default=None, gt=Decimal("0"))
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
+    payload: Optional[Dict[str, Any]] = Field(default=None)
+
+
+class PacketRejectRequest(BaseModel):
+    packet_type: str = Field(default="reject")
+    condition: Optional[str] = Field(default=None, max_length=256)
+    reason: Optional[str] = Field(default=None, max_length=256)
+    payload: Optional[Dict[str, Any]] = Field(default=None)
+
+
+class QuotePacketRequest(BaseModel):
+    packet_type: str = Field(default="quote_request")
+    source_address: str = Field(min_length=1, max_length=256)
+    destination_address: str = Field(min_length=1, max_length=256)
+    amount: Decimal = Field(gt=Decimal("0"))
+    currency: str = Field(min_length=3, max_length=3)
+    payload: Optional[Dict[str, Any]] = Field(default=None)
+
+
+# --- Health / Probe endpoints ---
 @app.get("/healthz")
 def health():
-    return {"status": "healthy", "service": "mojaloop-protocol-py", "version": "1.0.0", "scaffold": False, "deprecated": True}
+    return {"status": "healthy", "service": "mojaloop-protocol-py", "version": "1.0.0", "scaffold": False, "deprecated": False}
 
 
 @app.get("/readyz")
@@ -425,95 +478,341 @@ def metrics():
     try:
         conn = get_db()
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM service_configs")
+            cur.execute("SELECT COUNT(*) FROM ilp_packets")
             count = cur.fetchone()[0]
-        return {"service": "mojaloop-protocol-py", "total_records": count}
+        return {"service": "mojaloop-protocol-py", "total_packets": count}
     except Exception:
-        return {"service": "mojaloop-protocol-py", "total_records": 0}
+        return {"service": "mojaloop-protocol-py", "total_packets": 0}
 
 
-@app.get("/api/v1/service_configs")
-def list_records(x_tenant_id: Optional[str] = Header(None)):
+# --- ILP packet routes ---
+@app.post("/api/v1/packets/prepare", status_code=201, dependencies=[Depends(require_permify("transfer", "create"))])
+def prepare_packet(
+    body: PacketPrepareRequest,
+    x_tenant_id: Optional[str] = Header(None),
+    x_hmac_signature: Optional[str] = Header(None),
+    request: Request = None,
+):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    packet_id = _generate_packet_id()
+
+    # Validate condition
+    _validate_condition(body.condition)
+
+    # HMAC header validation (fail-closed: reject if header present but invalid)
+    hmac_valid = None
+    if x_hmac_signature:
+        if not HMAC_SECRET or HMAC_SECRET.startswith("${"):
+            raise HTTPException(status_code=400, detail="HMAC validation requested but HMAC_SECRET not configured")
+        payload_bytes = json.dumps(body.model_dump(exclude_none=True), sort_keys=True).encode()
+        if not _hmac_validate(payload_bytes, x_hmac_signature, HMAC_SECRET):
+            raise HTTPException(status_code=401, detail="invalid HMAC signature")
+        hmac_valid = True
+
     conn = get_db()
-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        if x_tenant_id:
+    try:
+        with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, status, created_at FROM service_configs WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
-                (x_tenant_id,)
+                """INSERT INTO ilp_packets (
+                    packet_id, tenant_id, packet_type, condition, amount, currency,
+                    expires_at, source_address, destination_address, payload, hmac_valid
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    packet_id, tenant_id, "prepare", body.condition,
+                    body.amount, body.currency.upper() if body.currency else None,
+                    body.expires_at, body.source_address, body.destination_address,
+                    json.dumps(body.payload or {}), hmac_valid
+                )
             )
-        else:
-            cur.execute("SELECT id, status, created_at FROM service_configs ORDER BY created_at DESC LIMIT 50")
-        rows = cur.fetchall()
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("ilp.prepare", packet_id, json.dumps({
+                    "packet_id": packet_id, "tenant_id": tenant_id,
+                    "condition": body.condition, "amount": float(body.amount) if body.amount else None
+                }))
+            )
+        conn.commit()
+        return {
+            "packet_id": packet_id, "packet_type": "prepare", "state": "accepted",
+            "condition": body.condition, "hmac_valid": hmac_valid,
+            "created_at": datetime.utcnow().isoformat()
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
 
-    records = [
-        {"id": str(r["id"]), "status": r["status"], "created_at": r["created_at"].isoformat()}
-        for r in rows
-    ]
-    return {"data": records, "count": len(records)}
 
+@app.post("/api/v1/packets/fulfill", status_code=201, dependencies=[Depends(require_permify("transfer", "update"))])
+def fulfill_packet(
+    body: PacketFulfilRequest,
+    x_tenant_id: Optional[str] = Header(None),
+    x_hmac_signature: Optional[str] = Header(None),
+    request: Request = None,
+):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    packet_id = _generate_packet_id()
 
-@app.post("/api/v1/service_configs", status_code=201, dependencies=[Depends(require_permify("transfer", "create"))])
-def create_record(body: CreateRequest, x_tenant_id: Optional[str] = Header(None)):
-    tenant_id = body.tenant_id or x_tenant_id or "00000000-0000-0000-0000-000000000000"
-    status = body.status or "active"
-    record_id = str(uuid.uuid4())
+    # Validate condition and fulfillment
+    _validate_condition(body.condition)
+    _validate_fulfillment(body.fulfillment)
+
+    # Real cryptographic verification: SHA-256(fulfillment) must equal condition
+    if not _verify_fulfillment(body.condition, body.fulfillment):
+        raise HTTPException(status_code=400, detail="fulfillment does not match condition")
+
+    # HMAC header validation
+    hmac_valid = None
+    if x_hmac_signature:
+        if not HMAC_SECRET or HMAC_SECRET.startswith("${"):
+            raise HTTPException(status_code=400, detail="HMAC validation requested but HMAC_SECRET not configured")
+        payload_bytes = json.dumps(body.model_dump(exclude_none=True), sort_keys=True).encode()
+        if not _hmac_validate(payload_bytes, x_hmac_signature, HMAC_SECRET):
+            raise HTTPException(status_code=401, detail="invalid HMAC signature")
+        hmac_valid = True
 
     conn = get_db()
-    with conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO service_configs (id, tenant_id, status) VALUES (%s::uuid, %s::uuid, %s)",
-            (record_id, tenant_id, status)
-        )
-        # Outbox event
-        payload = json.dumps({"id": record_id, "status": status, "tenant_id": tenant_id})
-        cur.execute(
-            "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
-            ("service_configs.created", record_id, payload)
-        )
-    conn.commit()
-    return {"id": record_id, "status": "created"}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ilp_packets (
+                    packet_id, tenant_id, packet_type, condition, fulfillment,
+                    amount, currency, payload, hmac_valid
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    packet_id, tenant_id, "fulfill", body.condition, body.fulfillment,
+                    body.amount, body.currency.upper() if body.currency else None,
+                    json.dumps(body.payload or {}), hmac_valid
+                )
+            )
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("ilp.fulfill", packet_id, json.dumps({
+                    "packet_id": packet_id, "tenant_id": tenant_id,
+                    "condition": body.condition, "fulfillment": body.fulfillment
+                }))
+            )
+        conn.commit()
+        return {
+            "packet_id": packet_id, "packet_type": "fulfill", "state": "verified",
+            "condition": body.condition, "fulfillment": body.fulfillment,
+            "hmac_valid": hmac_valid, "created_at": datetime.utcnow().isoformat()
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
 
 
-@app.get("/api/v1/service_configs/{record_id}")
-def get_record(record_id: str):
+@app.post("/api/v1/packets/reject", status_code=201, dependencies=[Depends(require_permify("transfer", "delete"))])
+def reject_packet(
+    body: PacketRejectRequest,
+    x_tenant_id: Optional[str] = Header(None),
+    x_hmac_signature: Optional[str] = Header(None),
+    request: Request = None,
+):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    packet_id = _generate_packet_id()
+
+    # HMAC header validation
+    hmac_valid = None
+    if x_hmac_signature:
+        if not HMAC_SECRET or HMAC_SECRET.startswith("${"):
+            raise HTTPException(status_code=400, detail="HMAC validation requested but HMAC_SECRET not configured")
+        payload_bytes = json.dumps(body.model_dump(exclude_none=True), sort_keys=True).encode()
+        if not _hmac_validate(payload_bytes, x_hmac_signature, HMAC_SECRET):
+            raise HTTPException(status_code=401, detail="invalid HMAC signature")
+        hmac_valid = True
+
     conn = get_db()
-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT id, status, created_at FROM service_configs WHERE id = %s::uuid", (record_id,))
-        row = cur.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="not found")
-    return {"id": str(row["id"]), "status": row["status"], "created_at": row["created_at"].isoformat()}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ilp_packets (
+                    packet_id, tenant_id, packet_type, condition,
+                    payload, hmac_valid, validation_error
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    packet_id, tenant_id, "reject", body.condition,
+                    json.dumps(body.payload or {}), hmac_valid, body.reason
+                )
+            )
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("ilp.reject", packet_id, json.dumps({
+                    "packet_id": packet_id, "tenant_id": tenant_id, "reason": body.reason
+                }))
+            )
+        conn.commit()
+        return {
+            "packet_id": packet_id, "packet_type": "reject", "state": "rejected",
+            "reason": body.reason, "hmac_valid": hmac_valid,
+            "created_at": datetime.utcnow().isoformat()
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
 
 
-@app.put("/api/v1/service_configs/{record_id}", dependencies=[Depends(require_permify("transfer", "update"))])
-def update_record(record_id: str, body: UpdateRequest):
-    status = body.status or "updated"
+@app.post("/api/v1/packets/quote", status_code=201, dependencies=[Depends(require_permify("transfer", "create"))])
+def quote_packet(
+    body: QuotePacketRequest,
+    x_tenant_id: Optional[str] = Header(None),
+    x_hmac_signature: Optional[str] = Header(None),
+    request: Request = None,
+):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    packet_id = _generate_packet_id()
+
+    # HMAC header validation
+    hmac_valid = None
+    if x_hmac_signature:
+        if not HMAC_SECRET or HMAC_SECRET.startswith("${"):
+            raise HTTPException(status_code=400, detail="HMAC validation requested but HMAC_SECRET not configured")
+        payload_bytes = json.dumps(body.model_dump(exclude_none=True), sort_keys=True).encode()
+        if not _hmac_validate(payload_bytes, x_hmac_signature, HMAC_SECRET):
+            raise HTTPException(status_code=401, detail="invalid HMAC signature")
+        hmac_valid = True
+
     conn = get_db()
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE service_configs SET status = %s, updated_at = NOW() WHERE id = %s::uuid",
-            (status, record_id)
-        )
-        payload = json.dumps({"id": record_id, "status": status})
-        cur.execute(
-            "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
-            ("service_configs.updated", record_id, payload)
-        )
-    conn.commit()
-    return {"id": record_id, "status": status}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ilp_packets (
+                    packet_id, tenant_id, packet_type, amount, currency,
+                    source_address, destination_address, payload, hmac_valid
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    packet_id, tenant_id, "quote_request", body.amount,
+                    body.currency.upper(), body.source_address, body.destination_address,
+                    json.dumps(body.payload or {}), hmac_valid
+                )
+            )
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("ilp.quote_request", packet_id, json.dumps({
+                    "packet_id": packet_id, "tenant_id": tenant_id,
+                    "amount": float(body.amount), "currency": body.currency.upper()
+                }))
+            )
+        conn.commit()
+        return {
+            "packet_id": packet_id, "packet_type": "quote_request", "state": "accepted",
+            "amount": float(body.amount), "currency": body.currency.upper(),
+            "hmac_valid": hmac_valid, "created_at": datetime.utcnow().isoformat()
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
 
 
-@app.delete("/api/v1/service_configs/{record_id}", status_code=204, dependencies=[Depends(require_permify("transfer", "delete"))])
-def delete_record(record_id: str):
+@app.get("/api/v1/packets")
+def list_packets(
+    x_tenant_id: Optional[str] = Header(None),
+    request: Request = None,
+    packet_type: Optional[str] = None,
+    condition: Optional[str] = None,
+):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
     conn = get_db()
-    with conn.cursor() as cur:
-        cur.execute("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = %s::uuid", (record_id,))
-        payload = json.dumps({"id": record_id})
-        cur.execute(
-            "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
-            ("service_configs.deleted", record_id, payload)
-        )
-    conn.commit()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            sql = "SELECT * FROM ilp_packets WHERE tenant_id = %s"
+            params = [tenant_id]
+            if packet_type:
+                sql += " AND packet_type = %s"
+                params.append(packet_type)
+            if condition:
+                sql += " AND condition = %s"
+                params.append(condition)
+            sql += " ORDER BY created_at DESC LIMIT 100"
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        return {
+            "data": [
+                {
+                    "packet_id": r["packet_id"], "packet_type": r["packet_type"],
+                    "condition": r["condition"], "fulfillment": r["fulfillment"],
+                    "amount": float(r["amount"]) if r["amount"] else None,
+                    "currency": r["currency"], "hmac_valid": r["hmac_valid"],
+                    "created_at": r["created_at"].isoformat()
+                }
+                for r in rows
+            ],
+            "count": len(rows)
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
+
+
+@app.get("/api/v1/packets/{packet_id}")
+def get_packet(packet_id: str, x_tenant_id: Optional[str] = Header(None), request: Request = None):
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT * FROM ilp_packets WHERE packet_id = %s AND tenant_id = %s", (packet_id, tenant_id))
+            row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="packet not found")
+        return {
+            "packet_id": row["packet_id"], "packet_type": row["packet_type"],
+            "condition": row["condition"], "fulfillment": row["fulfillment"],
+            "amount": float(row["amount"]) if row["amount"] else None,
+            "currency": row["currency"], "expires_at": row["expires_at"].isoformat() if row["expires_at"] else None,
+            "source_address": row["source_address"], "destination_address": row["destination_address"],
+            "payload": row["payload"], "hmac_valid": row["hmac_valid"],
+            "validation_error": row["validation_error"],
+            "created_at": row["created_at"].isoformat()
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _db_error_response(exc)
+    finally:
+        release_db(conn)
+
+
+@app.post("/api/v1/packets/validate", dependencies=[Depends(require_permify("transfer", "read"))])
+def validate_packet(
+    body: PacketFulfilRequest,
+    x_tenant_id: Optional[str] = Header(None),
+    request: Request = None,
+):
+    """Standalone validation endpoint: verify condition/fulfillment pair without persisting."""
+    tenant_id = _tenant_or_default(x_tenant_id, getattr(request.state, "jwt_claims", None) if request else None)
+    _validate_condition(body.condition)
+    _validate_fulfillment(body.fulfillment)
+    valid = _verify_fulfillment(body.condition, body.fulfillment)
+    return {
+        "tenant_id": tenant_id,
+        "condition": body.condition,
+        "fulfillment": body.fulfillment,
+        "valid": valid,
+        "algorithm": "SHA-256"
+    }
 
 
 if __name__ == "__main__":

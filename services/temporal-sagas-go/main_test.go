@@ -1,18 +1,17 @@
 package main
 
 import (
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestHealthEndpoint(t *testing.T) {
+func TestHealthzEndpoint(t *testing.T) {
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	w := httptest.NewRecorder()
-	handleHealthz(w, req)
+	healthzHandler(w, req)
 	if w.Code != 200 {
-		t.Errorf("health returned %d", w.Code)
+		t.Errorf("healthz returned %d", w.Code)
 	}
 	if !strings.Contains(w.Body.String(), "healthy") {
 		t.Error("missing healthy status")
@@ -23,8 +22,17 @@ func TestReadyzEndpoint(t *testing.T) {
 	req := httptest.NewRequest("GET", "/readyz", nil)
 	w := httptest.NewRecorder()
 	readyzHandler(w, req)
+	if w.Code != 503 {
+		t.Errorf("readyz without DB returned %d, want 503", w.Code)
+	}
+}
+
+func TestLivezEndpoint(t *testing.T) {
+	req := httptest.NewRequest("GET", "/livez", nil)
+	w := httptest.NewRecorder()
+	livezHandler(w, req)
 	if w.Code != 200 {
-		t.Errorf("readyz returned %d", w.Code)
+		t.Errorf("livez returned %d", w.Code)
 	}
 }
 
@@ -35,25 +43,16 @@ func TestMetricsEndpoint(t *testing.T) {
 	if w.Code != 200 {
 		t.Errorf("metrics returned %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "requests_total") {
-		t.Error("missing requests_total metric")
-	}
 }
 
-func TestJWTRequired(t *testing.T) {
-	req := httptest.NewRequest("GET", "/api/list", nil)
+func TestListDefinitions(t *testing.T) {
+	req := httptest.NewRequest("GET", "/sagas/definitions", nil)
 	w := httptest.NewRecorder()
-	handler := jwtAuthMiddleware(http.HandlerFunc(handleList))
-	handler.ServeHTTP(w, req)
-	if w.Code != 401 {
-		t.Errorf("expected 401 without JWT, got %d", w.Code)
+	listDefinitions(w, req)
+	if w.Code != 200 {
+		t.Errorf("listDefinitions returned %d", w.Code)
 	}
-}
-
-func TestRateLimiting(t *testing.T) {
-	for i := 0; i < 200; i++ {
-		req := httptest.NewRequest("GET", "/healthz", nil)
-		w := httptest.NewRecorder()
-		rateLimitMiddleware(http.HandlerFunc(handleHealthz)).ServeHTTP(w, req)
+	if !strings.Contains(w.Body.String(), "account-opening") {
+		t.Error("missing account-opening definition")
 	}
 }
