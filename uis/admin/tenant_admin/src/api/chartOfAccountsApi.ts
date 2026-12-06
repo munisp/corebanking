@@ -1086,3 +1086,5 @@ export const cbnApi = {
     return response.data;
   },
 };
+
+// ─── Chart of Accounts endpoints already wired via reconciliationApi, periodsApi, cbnApi ──

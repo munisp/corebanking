@@ -262,6 +262,8 @@ func initSchema() {
 	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)`)
 	db.Exec(`CREATE TABLE IF NOT EXISTS trade_transactions (id SERIAL PRIMARY KEY, trade_id TEXT, lc_number TEXT, applicant TEXT, beneficiary TEXT, amount NUMERIC(15,2), currency TEXT, status TEXT, incoterm TEXT, created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())`)
 	log.Printf("[%s] Domain table trade_transactions ensured", serviceName)
+	db.Exec(`CREATE TABLE IF NOT EXISTS letters_of_credit (id TEXT PRIMARY KEY, status TEXT DEFAULT 'pending', data JSONB DEFAULT '{}', created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW())`)
+	log.Printf("[%s] Domain table letters_of_credit ensured", serviceName)
 	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_status ON service_records(service, status)`)
 }
 
@@ -1002,6 +1004,115 @@ func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	json.NewEncoder(w).Encode(data)
 }
 
+// W15-G3: backend-missing remediation handlers for /api/v1/*
+
+func apiV1RouterHandler(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) == 0 || segments[0] == "" {
+		respondJSON(w, 404, map[string]string{"error": "not found"})
+		return
+	}
+
+	switch segments[0] {
+	case "trade":
+		if len(segments) == 2 && segments[1] == "transactions" && r.Method == "GET" {
+			listTradeTransactions(w, r)
+			return
+		}
+	case "lc":
+		if len(segments) == 1 && r.Method == "GET" {
+			listLC(w, r)
+			return
+		}
+		if len(segments) == 1 && r.Method == "POST" {
+			createLC(w, r)
+			return
+		}
+		if len(segments) == 2 && r.Method == "GET" {
+			getLCByID(w, r, segments[1])
+			return
+		}
+	}
+	respondJSON(w, 404, map[string]string{"error": "not found"})
+}
+
+func listTradeTransactions(w http.ResponseWriter, r *http.Request) {
+	if db != nil {
+		rows, err := db.Query("SELECT id, status, data, created_at FROM trade_transactions ORDER BY created_at DESC LIMIT 100")
+		if err == nil {
+			defer rows.Close()
+			var items []map[string]interface{}
+			for rows.Next() {
+				var id, status, dataStr string
+				var createdAt time.Time
+				if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
+					var data map[string]interface{}
+					json.Unmarshal([]byte(dataStr), &data)
+					items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
+				}
+			}
+			respondJSON(w, 200, map[string]interface{}{"transactions": items, "total": len(items)})
+			return
+		}
+		log.Printf("[%s] trade_transactions query failed: %v", serviceName, err)
+	}
+	respondJSON(w, 200, map[string]interface{}{"transactions": []interface{}{}, "total": 0})
+}
+
+func listLC(w http.ResponseWriter, r *http.Request) {
+	if db != nil {
+		rows, err := db.Query("SELECT id, status, data, created_at FROM letters_of_credit ORDER BY created_at DESC LIMIT 100")
+		if err == nil {
+			defer rows.Close()
+			var items []map[string]interface{}
+			for rows.Next() {
+				var id, status, dataStr string
+				var createdAt time.Time
+				if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
+					var data map[string]interface{}
+					json.Unmarshal([]byte(dataStr), &data)
+					items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
+				}
+			}
+			respondJSON(w, 200, map[string]interface{}{"letters_of_credit": items, "total": len(items)})
+			return
+		}
+		log.Printf("[%s] letters_of_credit query failed: %v", serviceName, err)
+	}
+	respondJSON(w, 200, map[string]interface{}{"letters_of_credit": []interface{}{}, "total": 0})
+}
+
+func getLCByID(w http.ResponseWriter, r *http.Request, lcID string) {
+	if db != nil {
+		var status, dataStr string
+		var createdAt time.Time
+		err := db.QueryRow("SELECT status, data, created_at FROM letters_of_credit WHERE id = $1", lcID).Scan(&status, &dataStr, &createdAt)
+		if err == nil {
+			var data map[string]interface{}
+			json.Unmarshal([]byte(dataStr), &data)
+			respondJSON(w, 200, map[string]interface{}{"id": lcID, "status": status, "data": data, "created_at": createdAt})
+			return
+		}
+	}
+	respondJSON(w, 404, map[string]string{"error": "LC not found"})
+}
+
+func createLC(w http.ResponseWriter, r *http.Request) {
+	var body map[string]interface{}
+	json.NewDecoder(r.Body).Decode(&body)
+	lcID := fmt.Sprintf("LC-%d", time.Now().UnixNano())
+	if db != nil {
+		dataBytes, _ := json.Marshal(body)
+		_, err := db.Exec("INSERT INTO letters_of_credit (id, status, data, created_at) VALUES ($1, $2, $3, NOW())", lcID, "pending", string(dataBytes))
+		if err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable: LC not created"})
+			return
+		}
+	}
+	respondJSON(w, 201, map[string]interface{}{"id": lcID, "status": "pending", "message": "LC created"})
+}
+
 func main() {
 	port := os.Getenv("PORT")
 
@@ -1026,6 +1137,8 @@ func main() {
 	mux.HandleFunc("/v1/trade/issue-lc", permifyAuthzGuard("trade_finance", "issue_lc", issueLCHandler))
 	mux.HandleFunc("/v1/trade/present-documents", permifyAuthzGuard("trade_finance", "manage", presentDocHandler))
 	mux.HandleFunc("/v1/trade/guarantee", permifyAuthzGuard("trade_finance", "guarantee", guaranteeHandler))
+	// W15-G3: backend-missing remediation
+	mux.HandleFunc("/api/v1/", permifyAuthzGuard("trade_finance", "view", apiV1RouterHandler))
 
 	log.Printf("trade-finance-go listening on port %s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()

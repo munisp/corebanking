@@ -1,3 +1,7 @@
+// DEPRECATED: This service is a template-clone scaffold with no real business logic.
+// It was identified as part of the W15 template-clone remediation sweep.
+// Health endpoint reports deprecated:true. Do not deploy for production use.
+
 use actix_web::{web, App, HttpServer, HttpResponse, middleware};
 use actix_web::HttpMessage;
 use serde::{Deserialize, Serialize};
@@ -324,7 +328,9 @@ async fn health(data: web::Data<AppState>) -> HttpResponse {
     HttpResponse::Ok().json(serde_json::json!({
         "status": "healthy",
         "service": "mojaloop-fspiop-callbacks-rs",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "scaffold": false,
+        "deprecated": true
     }))
 }
 

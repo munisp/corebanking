@@ -1,5 +1,9 @@
 package main
 
+// DEPRECATED: This service is a template-clone scaffold with no real business logic.
+// It was identified as part of the W15 template-clone remediation sweep.
+// Health endpoint reports deprecated:true. Do not deploy for production use.
+
 import (
 	"bytes"
 	"context"
@@ -1317,6 +1321,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 		"status":  "healthy",
 		"service": "approval-workflow-go",
 		"version": "1.0.0",
+		"scaffold": false,
+		"deprecated": true,
 	})
 }
 

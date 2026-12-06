@@ -462,3 +462,65 @@ export const creditAdvisoryApi = {
   affordabilityAdvisory: (body: { monthly_income: number; monthly_expenses: number; proposed_emi: number }) =>
     apiClient.post<CreditAdvisoryResult>(`${APISIX.CREDIT_SCORING_PY}/api/v1/affordability/advisory`, body).then((r) => r.data),
 };
+
+// ─── Risk Manager Service (Credit Risk Portfolio) ─────────────────────────────
+export interface PortfolioRisk {
+  totalExposure: number;
+  averageRiskScore: number;
+  riskDistribution: { grade: string; count: number; exposure: number }[];
+  sectorBreakdown: { sector: string; exposure: number; riskScore: number }[];
+  asOf: string;
+}
+
+export interface ConcentrationRisk {
+  topBorrowers: { customerId: string; name: string; exposure: number; percentage: number }[];
+  sectorConcentration: { sector: string; exposure: number; percentage: number }[];
+  singleNameLimit: number;
+  sectorLimit: number;
+}
+
+export interface WatchlistItem {
+  customerId: string;
+  customerName: string;
+  riskScore: number;
+  daysPastDue: number;
+  outstandingAmount: number;
+  lastPaymentDate: string;
+  reason: string;
+}
+
+export interface NPLAnalysis {
+  totalNPLs: number;
+  nplRatio: number;
+  nplAmount: number;
+  provisionCoverage: number;
+  trend: { month: string; nplRatio: number }[];
+}
+
+export interface ProvisionSummary {
+  totalProvisions: number;
+  specificProvisions: number;
+  generalProvisions: number;
+  coverageRatio: number;
+  asOf: string;
+}
+
+export const riskManagerApi = {
+  getPortfolioRisk: () =>
+    apiClient.get<PortfolioRisk>(`${APISIX.RISK_SCORING}/api/v1/credit-risk/portfolio`).then((r) => r.data),
+
+  getConcentrationRisk: () =>
+    apiClient.get<ConcentrationRisk>(`${APISIX.RISK_SCORING}/api/v1/credit-risk/concentration`).then((r) => r.data),
+
+  getWatchlist: (params?: { page?: number; limit?: number }) =>
+    apiClient.get<{ items: WatchlistItem[]; total: number }>(`${APISIX.RISK_SCORING}/api/v1/credit-risk/watchlist`, { params }).then((r) => r.data),
+
+  getNPLAnalysis: () =>
+    apiClient.get<NPLAnalysis>(`${APISIX.RISK_SCORING}/api/v1/credit-risk/npl`).then((r) => r.data),
+
+  getProvisions: () =>
+    apiClient.get<ProvisionSummary>(`${APISIX.RISK_SCORING}/api/v1/credit-risk/provisions`).then((r) => r.data),
+
+  getCreditRiskById: (id: string) =>
+    apiClient.get(`${APISIX.RISK_SCORING}/api/v1/credit-risk/${id}`).then((r) => r.data),
+};

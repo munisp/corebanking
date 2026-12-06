@@ -14,6 +14,9 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /developer-portal/*
+          - /api/v1/admin/*
+          - /v1/reports/*
+          - /v1/alerts/recent
       backends:
         - serviceName: channels-mobile-web
           servicePort: 9171

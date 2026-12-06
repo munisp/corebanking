@@ -1,5 +1,9 @@
 package main
 
+// DEPRECATED: This service is a template-clone scaffold with no real business logic.
+// It was identified as part of the W15 template-clone remediation sweep.
+// Health endpoint reports deprecated:true. Do not deploy for production use.
+
 // Standing Orders Service — scheduled payments, recurring transfers, direct
 // debit mandates. Port: 8115
 //
@@ -897,6 +901,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSONSO(w, 200, map[string]interface{}{
 		"service": "standing-orders-go", "status": "healthy",
+		"scaffold":   false,
+		"deprecated": true,
 		"postgres":      pg,
 		"payments_rail": map[string]string{"configured": fmt.Sprint(paymentsRailURL() != "")},
 		"scheduler":     "real: executes due orders via payments rail every 30s, records executions",

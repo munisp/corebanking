@@ -29,8 +29,9 @@ import {
   Search,
   Shield,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import apiClient from "@/services/api";
 
 const PAGE_SIZE = 25;
 
@@ -63,6 +64,21 @@ export default function AuditLogs() {
   });
   const [currentPage, setCurrentPage] = useState(1);
   const { primaryColor } = useTenantBranding();
+
+  // W15-G4: wired internal-auditor endpoints
+  const [auditPlans, setAuditPlans] = useState<any[]>([]);
+  const [auditEngagements, setAuditEngagements] = useState<any[]>([]);
+  const [auditFindings, setAuditFindings] = useState<any[]>([]);
+  const [plansSummary, setPlansSummary] = useState<any>(null);
+  const [findingsSummary, setFindingsSummary] = useState<any>(null);
+
+  useEffect(() => {
+    apiClient.get("/internal-auditor/api/v1/plans").then(r => setAuditPlans(r.data?.items || [])).catch(() => {});
+    apiClient.get("/internal-auditor/api/v1/plans/summary").then(r => setPlansSummary(r.data)).catch(() => {});
+    apiClient.get("/internal-auditor/api/v1/engagements").then(r => setAuditEngagements(r.data?.items || [])).catch(() => {});
+    apiClient.get("/internal-auditor/api/v1/findings").then(r => setAuditFindings(r.data?.items || [])).catch(() => {});
+    apiClient.get("/internal-auditor/api/v1/findings/summary").then(r => setFindingsSummary(r.data)).catch(() => {});
+  }, []);
 
   // Data fetching via react-query: cached per (tenant, page), deduped, 30s staleTime
   const tenantId = tenantService.getTenantConfig()?.tenant_id;
@@ -228,6 +244,40 @@ export default function AuditLogs() {
             <p className="text-red-600 dark:text-red-400 text-sm mt-1">
               {error}
             </p>
+          </div>
+        )}
+
+        {/* W15-G4: Internal Auditor Summary Cards */}
+        {(plansSummary || findingsSummary) && (
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+            {plansSummary && (
+              <>
+                <div className="bg-card rounded-xl shadow-lg p-4 border border-border">
+                  <p className="text-xs text-muted-foreground">Total Plans</p>
+                  <p className="text-2xl font-bold">{plansSummary.total ?? "—"}</p>
+                </div>
+                <div className="bg-card rounded-xl shadow-lg p-4 border border-border">
+                  <p className="text-xs text-muted-foreground">In Progress</p>
+                  <p className="text-2xl font-bold text-blue-600">{plansSummary.inProgress ?? "—"}</p>
+                </div>
+                <div className="bg-card rounded-xl shadow-lg p-4 border border-border">
+                  <p className="text-xs text-muted-foreground">Completed</p>
+                  <p className="text-2xl font-bold text-green-600">{plansSummary.completed ?? "—"}</p>
+                </div>
+              </>
+            )}
+            {findingsSummary && (
+              <>
+                <div className="bg-card rounded-xl shadow-lg p-4 border border-border">
+                  <p className="text-xs text-muted-foreground">Open Findings</p>
+                  <p className="text-2xl font-bold text-red-600">{findingsSummary.open ?? "—"}</p>
+                </div>
+                <div className="bg-card rounded-xl shadow-lg p-4 border border-border">
+                  <p className="text-xs text-muted-foreground">Overdue</p>
+                  <p className="text-2xl font-bold text-orange-600">{findingsSummary.overdue ?? "—"}</p>
+                </div>
+              </>
+            )}
           </div>
         )}
 

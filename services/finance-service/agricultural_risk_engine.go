@@ -127,36 +127,8 @@ func (e *AgriculturalRiskEngine) GeneratePolicyNumber(cropType string) string {
 }
 
 // GetWeatherData retrieves weather forecast data for risk assessment
-func (e *AgriculturalRiskEngine) GetWeatherData(location string, season string) map[string]interface{} {
-	// In production, integrate with weather API (e.g., OpenWeatherMap, NIMET)
-	// For now, return realistic sample data
-
-	rainfall := 0.0
-	temperature := 0.0
-	humidity := 0.0
-
-	// Simulate seasonal patterns
-	if season == "wet" {
-		rainfall = 150.0 + float64(time.Now().Unix()%50)
-		temperature = 26.0 + float64(time.Now().Unix()%4)
-		humidity = 75.0 + float64(time.Now().Unix()%15)
-	} else if season == "dry" {
-		rainfall = 20.0 + float64(time.Now().Unix()%30)
-		temperature = 32.0 + float64(time.Now().Unix()%5)
-		humidity = 40.0 + float64(time.Now().Unix()%20)
-	} else {
-		rainfall = 80.0 + float64(time.Now().Unix()%40)
-		temperature = 28.0 + float64(time.Now().Unix()%4)
-		humidity = 60.0 + float64(time.Now().Unix()%15)
-	}
-
-	return map[string]interface{}{
-		"location":         location,
-		"season":           season,
-		"rainfall_mm":      rainfall,
-		"temperature_c":    temperature,
-		"humidity_percent": humidity,
-		"forecast_period":  "30_days",
-		"last_updated":     time.Now().Format(time.RFC3339),
-	}
+func (e *AgriculturalRiskEngine) GetWeatherData(location string, season string) (map[string]interface{}, error) {
+	// W15-G2: Removed fabricated weather data. Real weather integration
+	// (OpenWeatherMap, NIMET) must be wired before this returns data.
+	return nil, fmt.Errorf("weather data unavailable: real weather API integration required (location=%s, season=%s)", location, season)
 }

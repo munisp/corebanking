@@ -336,3 +336,84 @@ export const securitiesTradingApi = {
   getMarketData: (securityId: string) =>
     apiClient.get(`${APISIX.SECURITIES}/v1/market-data/${securityId}`).then((r) => r.data),
 };
+
+// ─── Treasury Service (W15-G4 wired endpoints) ────────────────────────────────
+export interface LiquidityPositionDetail {
+  currency: string;
+  totalLiquidAssets: number;
+  cashAndCBN: number;
+  treasuryBills: number;
+  bonds: number;
+  netLiquidityRatio: number;
+  asOf: string;
+}
+
+export interface FXRateDetail {
+  currencyPair: string;
+  buyRate: number;
+  sellRate: number;
+  midRate: number;
+  spread: number;
+  lastUpdated: string;
+}
+
+export interface FXDealDetail {
+  id: string;
+  dealRef: string;
+  dealType: string;
+  buyCurrency: string;
+  sellCurrency: string;
+  buyAmount: number;
+  sellAmount: number;
+  rate: number;
+  counterparty: string;
+  valueDate: string;
+  status: string;
+}
+
+export interface MaturingInvestment {
+  id: string;
+  investmentId: string;
+  name: string;
+  maturityDate: string;
+  principalAmount: number;
+  accruedInterest: number;
+  currency: string;
+}
+
+export interface PortfolioYield {
+  totalPortfolio: number;
+  weightedYield: number;
+  ytdReturn: number;
+  currency: string;
+  asOf: string;
+}
+
+export interface ALMGap {
+  timeBucket: string;
+  assets: number;
+  liabilities: number;
+  gap: number;
+  cumulativeGap: number;
+  currency: string;
+}
+
+export const treasuryServiceApi = {
+  getLiquidityPosition: (params?: { currency?: string }) =>
+    apiClient.get<LiquidityPositionDetail>(`${APISIX.TREASURY}/api/v1/liquidity/position`, { params }).then((r) => r.data),
+
+  getFXRates: (params?: { currency?: string }) =>
+    apiClient.get<{ items: FXRateDetail[] }>(`${APISIX.TREASURY}/api/v1/fx/rates`, { params }).then((r) => r.data),
+
+  getFXDeals: (params?: { page?: number; limit?: number; status?: string; currency?: string }) =>
+    apiClient.get<{ items: FXDealDetail[]; total: number }>(`${APISIX.TREASURY}/api/v1/fx/deals`, { params }).then((r) => r.data),
+
+  getMaturingInvestments: () =>
+    apiClient.get<{ items: MaturingInvestment[] }>(`${APISIX.TREASURY}/api/v1/investments/maturing`).then((r) => r.data),
+
+  getPortfolioYield: () =>
+    apiClient.get<PortfolioYield>(`${APISIX.TREASURY}/api/v1/investments/yield`).then((r) => r.data),
+
+  getALMGap: (params?: { currency?: string }) =>
+    apiClient.get<{ items: ALMGap[] }>(`${APISIX.TREASURY}/api/v1/alm/gap`, { params }).then((r) => r.data),
+};

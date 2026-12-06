@@ -53,6 +53,11 @@ export default function AgricultureAnalytics() {
   const [cbnReports, setCbnReports] = useState<ReportItem[]>([]);
   const [dfiReports, setDfiReports] = useState<ReportItem[]>([]);
   const [realtimeDisbursements, setRealtimeDisbursements] = useState<any[]>([]);
+  const [realtimeCollections, setRealtimeCollections] = useState<any[]>([]);
+  const [realtimeAlerts, setRealtimeAlerts] = useState<any[]>([]);
+  const [portfolioSummary, setPortfolioSummary] = useState<any>(null);
+  const [nplAnalysis, setNplAnalysis] = useState<any>(null);
+  const [yieldAnalysis, setYieldAnalysis] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [generatingReport, setGeneratingReport] = useState<string | null>(null);
 
@@ -103,10 +108,14 @@ export default function AgricultureAnalytics() {
   const fetchRealtime = async () => {
     setLoading(true);
     try {
-      const res = await apiClient.get(
-        "/agricultural/api/v1/analytics/realtime/disbursements"
-      ).catch(() => ({ data: { disbursements: [] } }));
-      setRealtimeDisbursements(res.data?.disbursements || []);
+      const [disbRes, collRes, alertRes] = await Promise.all([
+        apiClient.get("/agricultural/api/v1/analytics/realtime/disbursements").catch(() => ({ data: { disbursements: [] } })),
+        apiClient.get("/agricultural/api/v1/analytics/realtime/collections").catch(() => ({ data: { collections: [] } })),
+        apiClient.get("/agricultural/api/v1/analytics/realtime/alerts").catch(() => ({ data: { alerts: [] } })),
+      ]);
+      setRealtimeDisbursements(disbRes.data?.disbursements || []);
+      setRealtimeCollections(collRes.data?.collections || []);
+      setRealtimeAlerts(alertRes.data?.alerts || []);
     } catch {
       toast.error("Failed to fetch real-time data");
     } finally {
@@ -114,8 +123,26 @@ export default function AgricultureAnalytics() {
     }
   };
 
+  const fetchPortfolioSummary = async () => {
+    setLoading(true);
+    try {
+      const [summaryRes, nplRes, yieldRes] = await Promise.all([
+        apiClient.get("/agricultural/api/v1/analytics/portfolio/summary").catch(() => ({ data: null })),
+        apiClient.get("/agricultural/api/v1/analytics/portfolio/npl").catch(() => ({ data: null })),
+        apiClient.get("/agricultural/api/v1/analytics/portfolio/yield").catch(() => ({ data: null })),
+      ]);
+      setPortfolioSummary(summaryRes.data || null);
+      setNplAnalysis(nplRes.data || null);
+      setYieldAnalysis(yieldRes.data || null);
+    } catch {
+      toast.error("Failed to fetch portfolio analytics");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    if (activeTab === "portfolio") fetchPortfolio();
+    if (activeTab === "portfolio") { fetchPortfolio(); fetchPortfolioSummary(); }
     else if (activeTab === "impact") fetchImpact();
     else if (activeTab === "reports") fetchReports();
     else if (activeTab === "realtime") fetchRealtime();
@@ -273,6 +300,66 @@ export default function AgricultureAnalytics() {
                     </p>
                   </div>
                 </div>
+
+                {portfolioSummary && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    <div className="bg-card border border-border rounded-lg p-6">
+                      <p className="text-sm text-muted-foreground mb-1">Portfolio Exposure</p>
+                      <p className="text-2xl font-bold text-slate-900 dark:text-white">₦{((portfolioSummary.totalExposure || 0) / 1_000_000).toFixed(1)}M</p>
+                    </div>
+                    <div className="bg-card border border-border rounded-lg p-6">
+                      <p className="text-sm text-muted-foreground mb-1">Avg Loan Size</p>
+                      <p className="text-2xl font-bold text-slate-900 dark:text-white">₦{((portfolioSummary.averageLoanSize || 0) / 1_000).toFixed(0)}K</p>
+                    </div>
+                    <div className="bg-card border border-border rounded-lg p-6">
+                      <p className="text-sm text-muted-foreground mb-1">Repayment Rate</p>
+                      <p className="text-2xl font-bold text-green-600">{(portfolioSummary.onTimeRepaymentRate || 0).toFixed(1)}%</p>
+                    </div>
+                  </div>
+                )}
+
+                {nplAnalysis && (
+                  <div className="bg-card border border-border rounded-lg p-6">
+                    <h3 className="font-semibold text-foreground mb-4">NPL Analysis</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                      <div>
+                        <p className="text-sm text-muted-foreground">NPL Count</p>
+                        <p className="text-xl font-bold text-red-600">{nplAnalysis.nplCount ?? "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-sm text-muted-foreground">NPL Amount</p>
+                        <p className="text-xl font-bold text-red-600">₦{((nplAnalysis.nplAmount || 0) / 1_000_000).toFixed(1)}M</p>
+                      </div>
+                      <div>
+                        <p className="text-sm text-muted-foreground">NPL Ratio</p>
+                        <p className="text-xl font-bold text-orange-600">{(nplAnalysis.nplRatio || 0).toFixed(1)}%</p>
+                      </div>
+                      <div>
+                        <p className="text-sm text-muted-foreground">Provision Required</p>
+                        <p className="text-xl font-bold text-slate-900 dark:text-white">₦{((nplAnalysis.provisionRequired || 0) / 1_000_000).toFixed(1)}M</p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {yieldAnalysis && (
+                  <div className="bg-card border border-border rounded-lg p-6">
+                    <h3 className="font-semibold text-foreground mb-4">Yield Analysis</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <p className="text-sm text-muted-foreground">Average Yield</p>
+                        <p className="text-xl font-bold text-green-600">{(yieldAnalysis.averageYield || 0).toFixed(1)} t/ha</p>
+                      </div>
+                      {yieldAnalysis.byCrop && yieldAnalysis.byCrop.map((c: any) => (
+                        <div key={c.cropType}>
+                          <p className="text-sm text-muted-foreground capitalize">{c.cropType}</p>
+                          <p className="text-xl font-bold text-slate-900 dark:text-white">{(c.averageYield || 0).toFixed(1)} t/ha</p>
+                          <p className="text-xs text-muted-foreground">{c.farmCount} farms</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {portfolio.crop_distribution && Object.keys(portfolio.crop_distribution).length > 0 && (
                   <div className="bg-card border border-border rounded-lg p-6">
@@ -455,40 +542,96 @@ export default function AgricultureAnalytics() {
                 Refresh
               </Button>
             </div>
-            <div className="bg-card border border-border rounded-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-border">
-                <h3 className="font-semibold text-foreground">Recent Disbursements</h3>
-              </div>
-              {realtimeDisbursements.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
-                  <TrendingUp className="w-10 h-10 mb-3" />
-                  <p>No recent disbursements</p>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="bg-card border border-border rounded-lg overflow-hidden">
+                <div className="px-6 py-4 border-b border-border">
+                  <h3 className="font-semibold text-foreground">Recent Disbursements</h3>
                 </div>
-              ) : (
-                <table className="w-full">
-                  <thead className="bg-muted/50 border-b border-border">
-                    <tr>
-                      <th className="text-left px-6 py-3 text-sm font-semibold">Loan ID</th>
-                      <th className="text-left px-6 py-3 text-sm font-semibold">Amount</th>
-                      <th className="text-left px-6 py-3 text-sm font-semibold">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {realtimeDisbursements.map((d, i) => (
-                      <tr key={d.loan_id || i} className="hover:bg-muted/30">
-                        <td className="px-6 py-3 text-sm font-medium">{d.loan_id || "—"}</td>
-                        <td className="px-6 py-3 text-sm text-green-600 font-semibold">
-                          ₦{(d.amount || 0).toLocaleString()}
-                        </td>
-                        <td className="px-6 py-3 text-sm text-muted-foreground">
-                          {d.timestamp ? new Date(d.timestamp).toLocaleString() : "—"}
-                        </td>
+                {realtimeDisbursements.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
+                    <TrendingUp className="w-10 h-10 mb-3" />
+                    <p>No recent disbursements</p>
+                  </div>
+                ) : (
+                  <table className="w-full">
+                    <thead className="bg-muted/50 border-b border-border">
+                      <tr>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Loan ID</th>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Amount</th>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Time</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {realtimeDisbursements.map((d, i) => (
+                        <tr key={d.loan_id || i} className="hover:bg-muted/30">
+                          <td className="px-6 py-3 text-sm font-medium">{d.loan_id || "—"}</td>
+                          <td className="px-6 py-3 text-sm text-green-600 font-semibold">
+                            ₦{(d.amount || 0).toLocaleString()}
+                          </td>
+                          <td className="px-6 py-3 text-sm text-muted-foreground">
+                            {d.timestamp ? new Date(d.timestamp).toLocaleString() : "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="bg-card border border-border rounded-lg overflow-hidden">
+                <div className="px-6 py-4 border-b border-border">
+                  <h3 className="font-semibold text-foreground">Recent Collections</h3>
+                </div>
+                {realtimeCollections.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-10 text-muted-foreground">
+                    <TrendingUp className="w-10 h-10 mb-3" />
+                    <p>No recent collections</p>
+                  </div>
+                ) : (
+                  <table className="w-full">
+                    <thead className="bg-muted/50 border-b border-border">
+                      <tr>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Loan ID</th>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Amount</th>
+                        <th className="text-left px-6 py-3 text-sm font-semibold">Time</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {realtimeCollections.map((d, i) => (
+                        <tr key={d.loan_id || i} className="hover:bg-muted/30">
+                          <td className="px-6 py-3 text-sm font-medium">{d.loan_id || "—"}</td>
+                          <td className="px-6 py-3 text-sm text-blue-600 font-semibold">
+                            ₦{(d.amount || 0).toLocaleString()}
+                          </td>
+                          <td className="px-6 py-3 text-sm text-muted-foreground">
+                            {d.timestamp ? new Date(d.timestamp).toLocaleString() : "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
+
+            {realtimeAlerts.length > 0 && (
+              <div className="bg-card border border-border rounded-lg overflow-hidden">
+                <div className="px-6 py-4 border-b border-border">
+                  <h3 className="font-semibold text-foreground">Real-time Alerts</h3>
+                </div>
+                <div className="divide-y divide-border">
+                  {realtimeAlerts.map((alert: any, i: number) => (
+                    <div key={alert.id || i} className="px-6 py-3 flex items-center gap-3">
+                      <div className={`w-2 h-2 rounded-full ${alert.severity === 'critical' ? 'bg-red-500' : alert.severity === 'high' ? 'bg-orange-500' : alert.severity === 'medium' ? 'bg-yellow-500' : 'bg-blue-500'}`} />
+                      <div className="flex-1">
+                        <p className="text-sm font-medium">{alert.message || alert.alertType || "Alert"}</p>
+                        <p className="text-xs text-muted-foreground">{alert.triggeredAt ? new Date(alert.triggeredAt).toLocaleString() : "—"}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

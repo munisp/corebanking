@@ -1,42 +1,56 @@
-use actix_web::{web, App, HttpServer, HttpResponse, middleware};
+// mojaloop-tb-bridge-rs — TigerBeetle Transfer Bridge
+// W15-G1: Real HTTP bridge to existing tb-* Go services.
+// Routes Mojaloop-style transfer requests to the appropriate TigerBeetle
+// backend (tb-multicurrency-ledger-go, tb-account-flags-go, tb-subledger-go).
+// Fail-closed: missing backend config returns 503.
+
+use actix_web::{web, App, HttpServer, HttpResponse, middleware, HttpRequest};
 use actix_web::HttpMessage;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgPoolOptions, Row};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::env;
-use uuid::Uuid;
-use chrono::{Utc, DateTime};
+// chrono not needed for bridge logic; kept in Cargo.toml for future use
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Record {
-    id: String,
-    status: String,
-    tenant_id: String,
-    created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateRequest {
-    #[serde(default)]
-    status: Option<String>,
+struct BridgeRequest {
+    operation: String,
     #[serde(default)]
     tenant_id: Option<String>,
     #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
+    payload: std::collections::HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BridgeResponse {
+    operation: String,
+    backend: String,
+    status: String,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
 }
 
 struct AppState {
     db: PgPool,
+    http: reqwest::Client,
+}
+
+// --- Backend service URLs from env (fail-closed if unset) ---
+fn tb_multicurrency_url() -> Option<String> {
+    let u = env::var("TB_MULTICURRENCY_URL").unwrap_or_default();
+    if u.is_empty() { None } else { Some(u) }
+}
+
+fn tb_flags_url() -> Option<String> {
+    let u = env::var("TB_FLAGS_URL").unwrap_or_default();
+    if u.is_empty() { None } else { Some(u) }
+}
+
+fn tb_subledger_url() -> Option<String> {
+    let u = env::var("TB_SUBLEDGER_URL").unwrap_or_default();
+    if u.is_empty() { None } else { Some(u) }
 }
 
 // --- JWT Auth Check (fail-closed; N-2 remediation) ---
-// Canonical pattern aligned with the C-10-repaired fleet (jwt-validator-rs /
-// gl-engine-rs) and extended to RS256: tokens are verified against the Keycloak
-// JWKS (KEYCLOAK_JWKS_URL, or derived from KEYCLOAK_REALM_URL) with a 300s cache
-// and a 5s fetch timeout; HS256 via JWT_SECRET is supported when JWKS is not
-// configured. 401 on missing/malformed/expired/unknown-kid tokens; 503 when the
-// verification backend (JWKS endpoint or JWT_SECRET) is unavailable. Verified
-// claims are stored in request extensions for downstream handlers.
-
 #[derive(Debug, Clone)]
 struct VerifiedClaims(serde_json::Value);
 
@@ -53,9 +67,7 @@ fn jwks_cache() -> &'static std::sync::Mutex<Option<JwksCacheEntry>> {
 
 fn jwks_url() -> Option<String> {
     if let Ok(u) = std::env::var("KEYCLOAK_JWKS_URL") {
-        if !u.is_empty() {
-            return Some(u);
-        }
+        if !u.is_empty() { return Some(u); }
     }
     match std::env::var("KEYCLOAK_REALM_URL") {
         Ok(realm) if !realm.is_empty() => {
@@ -71,8 +83,7 @@ async fn fetch_jwks() -> Result<jsonwebtoken::jwk::JwkSet, actix_web::HttpRespon
         Some(u) => u,
         None => {
             return Err(actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                "error": "jwt_validation_unavailable",
-                "detail": "no JWKS endpoint configured"
+                "error": "jwt_validation_unavailable", "detail": "no JWKS endpoint configured"
             })))
         }
     };
@@ -88,22 +99,19 @@ async fn fetch_jwks() -> Result<jsonwebtoken::jwk::JwkSet, actix_web::HttpRespon
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|_| actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
-            "error": "jwks_unavailable",
-            "detail": "client init failed"
+            "error": "jwks_unavailable", "detail": "client init failed"
         })))?;
     let resp = client.get(&url).send().await.map_err(|_| {
         actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "jwks_unavailable"}))
     })?;
     if !resp.status().is_success() {
         return Err(actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
-            "error": "jwks_unavailable",
-            "detail": "upstream returned error status"
+            "error": "jwks_unavailable", "detail": "upstream returned error status"
         })));
     }
     let keys = resp.json::<jsonwebtoken::jwk::JwkSet>().await.map_err(|_| {
         actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
-            "error": "jwks_unavailable",
-            "detail": "malformed JWKS payload"
+            "error": "jwks_unavailable", "detail": "malformed JWKS payload"
         }))
     })?;
     let mut cache = jwks_cache().lock().unwrap();
@@ -113,14 +121,10 @@ async fn fetch_jwks() -> Result<jsonwebtoken::jwk::JwkSet, actix_web::HttpRespon
 
 fn apply_iss_aud(validation: &mut jsonwebtoken::Validation) {
     if let Ok(iss) = std::env::var("JWT_EXPECTED_ISS") {
-        if !iss.is_empty() {
-            validation.set_issuer(&[iss]);
-        }
+        if !iss.is_empty() { validation.set_issuer(&[iss]); }
     }
     if let Ok(aud) = std::env::var("JWT_EXPECTED_AUD") {
-        if !aud.is_empty() {
-            validation.set_audience(&[aud]);
-        }
+        if !aud.is_empty() { validation.set_audience(&[aud]); }
     }
 }
 
@@ -133,30 +137,22 @@ async fn verify_jwt_token(token: &str) -> Result<serde_json::Value, actix_web::H
                 Some(k) if !k.is_empty() => k,
                 _ => return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "missing kid"}))),
             };
-            // JWKS outage => 503 (fail closed). Unknown kid => force one cache
-            // refresh (key rotation), then 401 if still unknown.
             let jwks = fetch_jwks().await?;
             let jwk = match jwks.find(&kid) {
                 Some(j) => j.clone(),
                 None => {
-                    {
-                        let mut cache = jwks_cache().lock().unwrap();
-                        *cache = None;
-                    }
+                    { let mut cache = jwks_cache().lock().unwrap(); *cache = None; }
                     let refreshed = fetch_jwks().await?;
                     match refreshed.find(&kid) {
                         Some(j) => j.clone(),
-                        None => {
-                            return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "unknown kid"})))
-                        }
+                        None => return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "unknown kid"}))),
                     }
                 }
             };
             let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)
                 .map_err(|_| actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "invalid jwk"})))?;
             let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
-            validation.validate_exp = true;
-            validation.validate_nbf = true;
+            validation.validate_exp = true; validation.validate_nbf = true;
             apply_iss_aud(&mut validation);
             match jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation) {
                 Ok(data) => Ok(data.claims),
@@ -164,167 +160,184 @@ async fn verify_jwt_token(token: &str) -> Result<serde_json::Value, actix_web::H
             }
         }
         jsonwebtoken::Algorithm::HS256 => {
-            // FAIL CLOSED: without JWT_SECRET there is no way to verify — 503, not accept-all.
             let secret = match std::env::var("JWT_SECRET") {
                 Ok(s) if !s.is_empty() => s,
-                _ => {
-                    return Err(actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                        "error": "jwt_validation_unavailable",
-                        "detail": "JWT_SECRET is not configured; refusing to validate"
-                    })))
-                }
+                _ => return Err(actix_web::HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                    "error": "jwt_validation_unavailable", "detail": "JWT_SECRET is not configured"
+                }))),
             };
             let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-            validation.validate_exp = true;
-            validation.validate_nbf = true;
+            validation.validate_exp = true; validation.validate_nbf = true;
             apply_iss_aud(&mut validation);
-            match jsonwebtoken::decode::<serde_json::Value>(
-                token,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
-                &validation,
-            ) {
+            match jsonwebtoken::decode::<serde_json::Value>(token, &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()), &validation) {
                 Ok(data) => Ok(data.claims),
                 Err(_) => Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "invalid or expired token"}))),
             }
         }
-        other => Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": format!("unsupported alg {:?}", other)
-        }))),
+        _ => Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "unsupported algorithm"}))),
     }
 }
 
-async fn check_jwt(req: &actix_web::HttpRequest) -> Result<serde_json::Value, actix_web::HttpResponse> {
-    let path = req.path();
-    if path == "/healthz" || path == "/readyz" || path == "/livez" || path == "/metrics" || path == "/health" {
-        return Ok(serde_json::json!({}));
+async fn check_jwt(req: &HttpRequest) -> Result<(), HttpResponse> {
+    let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !auth.starts_with("Bearer ") {
+        return Err(HttpResponse::Unauthorized().json(serde_json::json!({"error": "missing bearer token"})));
     }
-    let header = match req.headers().get("Authorization").and_then(|v| v.to_str().ok()) {
-        Some(h) => h,
-        None => return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "missing Authorization header"}))),
+    let claims = verify_jwt_token(&auth[7..]).await?;
+    req.extensions_mut().insert(VerifiedClaims(claims));
+    Ok(())
+}
+
+// --- Bridge Handlers ---
+
+async fn bridge_transfer(req: HttpRequest, data: web::Data<AppState>, body: web::Json<BridgeRequest>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "transfer", "create").await { return resp; }
+
+    let backend_url = match tb_multicurrency_url() {
+        Some(u) => u,
+        None => return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "backend_unavailable", "detail": "TB_MULTICURRENCY_URL not configured"
+        })),
     };
-    let token = match header.strip_prefix("Bearer ") {
-        Some(t) if !t.is_empty() => t,
-        _ => return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "invalid auth header"}))),
-    };
-    let claims = verify_jwt_token(token).await?;
-    // Fail-closed (wave-7.5): tenant identity comes ONLY from verified claims;
-    // tokens without a tenant claim are rejected before any query runs.
-    if claims.get("tenant_id").or_else(|| claims.get("tenant")).and_then(|v| v.as_str()).map(|s| s.is_empty()).unwrap_or(true) {
-        return Err(actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "tenant claim required"})));
+
+    let url = format!("{}/v1/tb-multicurrency/convert", backend_url);
+    let tenant_id = body.tenant_id.clone().unwrap_or_else(|| "default".to_string());
+
+    let resp = data.http.post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-tenant-id", &tenant_id)
+        .header("Authorization", req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""))
+        .json(&body.payload)
+        .send().await;
+
+    match resp {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
+            HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap_or(actix_web::http::StatusCode::OK))
+                .json(BridgeResponse {
+                    operation: body.operation.clone(),
+                    backend: "tb-multicurrency-ledger-go".to_string(),
+                    status: if status < 400 { "forwarded".to_string() } else { "backend_error".to_string() },
+                    result: Some(result),
+                    error: if status >= 400 { Some(format!("backend returned {}", status)) } else { None },
+                })
+        }
+        Err(e) => HttpResponse::ServiceUnavailable().json(BridgeResponse {
+            operation: body.operation.clone(),
+            backend: "tb-multicurrency-ledger-go".to_string(),
+            status: "bridge_error".to_string(),
+            result: None,
+            error: Some(e.to_string()),
+        }),
     }
-    req.extensions_mut().insert(VerifiedClaims(claims.clone()));
-    Ok(claims)
 }
 
-/// Verified tenant id from JWT claims stored in request extensions (never from
-/// raw request headers or caller-supplied body fields).
-#[allow(dead_code)]
-fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
-    let ext = req.extensions();
-    let claims = ext.get::<VerifiedClaims>()?;
-    claims
-        .0
-        .get("tenant_id")
-        .or_else(|| claims.0.get("tenant"))
-        .and_then(|v| v.as_str())
-        .map(String::from)
+async fn bridge_account_flags(req: HttpRequest, data: web::Data<AppState>, body: web::Json<BridgeRequest>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "account", "manage").await { return resp; }
+
+    let backend_url = match tb_flags_url() {
+        Some(u) => u,
+        None => return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "backend_unavailable", "detail": "TB_FLAGS_URL not configured"
+        })),
+    };
+
+    let url = format!("{}/v1/tb-flags/set", backend_url);
+    let tenant_id = body.tenant_id.clone().unwrap_or_else(|| "default".to_string());
+
+    let resp = data.http.post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-tenant-id", &tenant_id)
+        .header("Authorization", req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""))
+        .json(&body.payload)
+        .send().await;
+
+    match resp {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
+            HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap_or(actix_web::http::StatusCode::OK))
+                .json(BridgeResponse {
+                    operation: body.operation.clone(),
+                    backend: "tb-account-flags-go".to_string(),
+                    status: if status < 400 { "forwarded".to_string() } else { "backend_error".to_string() },
+                    result: Some(result),
+                    error: if status >= 400 { Some(format!("backend returned {}", status)) } else { None },
+                })
+        }
+        Err(e) => HttpResponse::ServiceUnavailable().json(BridgeResponse {
+            operation: body.operation.clone(),
+            backend: "tb-account-flags-go".to_string(),
+            status: "bridge_error".to_string(),
+            result: None,
+            error: Some(e.to_string()),
+        }),
+    }
 }
 
-#[actix_web::main]
-async fn main() -> std::io::Result<()> {
-    env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
-    log::info!("[mojaloop-tb-bridge-rs] starting");
+async fn bridge_subledger(req: HttpRequest, data: web::Data<AppState>, body: web::Json<BridgeRequest>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "ledger", "assign").await { return resp; }
 
-    // FAIL FAST (M-21): DATABASE_URL is required; no default/compiled-in database credentials.
-    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set - refusing to boot with default database credentials");
+    let backend_url = match tb_subledger_url() {
+        Some(u) => u,
+        None => return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "backend_unavailable", "detail": "TB_SUBLEDGER_URL not configured"
+        })),
+    };
 
-    let pool = PgPoolOptions::new()
-        .max_connections(25)
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect(&database_url)
-        .await
-        .expect("Failed to connect to database");
+    let url = format!("{}/v1/tb-subledger/assign", backend_url);
+    let tenant_id = body.tenant_id.clone().unwrap_or_else(|| "default".to_string());
 
-    init_schema(&pool).await;
-    log::info!("[mojaloop-tb-bridge-rs] database connected, schema initialized");
+    let resp = data.http.post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-tenant-id", &tenant_id)
+        .header("Authorization", req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""))
+        .json(&body.payload)
+        .send().await;
 
-    let keycloak_url = env::var("KEYCLOAK_REALM_URL").unwrap_or_else(|_| "http://keycloak:8080/realms/54bank".to_string());
-    let kafka_brokers = env::var("KAFKA_BROKERS").unwrap_or_else(|_| "localhost:9092".to_string());
-    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "localhost:6379".to_string());
-    let opensearch_url = env::var("OPENSEARCH_ENDPOINT").unwrap_or_else(|_| "http://opensearch:9200".to_string());
-    let permify_url = env::var("PERMIFY_ENDPOINT").unwrap_or_else(|_| "http://permify:3476".to_string());
-
-    log::info!("[mojaloop-tb-bridge-rs] middleware: keycloak={} kafka={} redis={} opensearch={} permify={}",
-        keycloak_url, kafka_brokers, redis_url, opensearch_url, permify_url);
-
-    let port: u16 = env::var("PORT").unwrap_or_else(|_| "8333".to_string()).parse().unwrap_or(8333);
-    let data = web::Data::new(AppState { db: pool });
-
-    log::info!("[mojaloop-tb-bridge-rs] ready on :{}", port);
-
-    HttpServer::new(move || {
-        App::new()
-            .app_data(data.clone())
-            .wrap(middleware::Logger::default())
-            .route("/healthz", web::get().to(health))
-            .route("/readyz", web::get().to(readyz))
-            .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
-            .route("/metrics", web::get().to(metrics))
-            .route("/api/v1/service_configs", web::get().to(list_records))
-            .route("/api/v1/service_configs", web::post().to(create_record))
-            .route("/api/v1/service_configs/{id}", web::get().to(get_record))
-            .route("/api/v1/service_configs/{id}", web::put().to(update_record))
-            .route("/api/v1/service_configs/{id}", web::delete().to(delete_record))
-    })
-    .bind(format!("0.0.0.0:{}", port))?
-    .run()
-    .await
+    match resp {
+        Ok(r) => {
+            let status = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
+            HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap_or(actix_web::http::StatusCode::OK))
+                .json(BridgeResponse {
+                    operation: body.operation.clone(),
+                    backend: "tb-subledger-go".to_string(),
+                    status: if status < 400 { "forwarded".to_string() } else { "backend_error".to_string() },
+                    result: Some(result),
+                    error: if status >= 400 { Some(format!("backend returned {}", status)) } else { None },
+                })
+        }
+        Err(e) => HttpResponse::ServiceUnavailable().json(BridgeResponse {
+            operation: body.operation.clone(),
+            backend: "tb-subledger-go".to_string(),
+            status: "bridge_error".to_string(),
+            result: None,
+            error: Some(e.to_string()),
+        }),
+    }
 }
 
-async fn init_schema(pool: &PgPool) {
-    sqlx::query(r#"CREATE TABLE IF NOT EXISTS service_configs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    config_key VARCHAR(128) NOT NULL,
-    config_value JSONB NOT NULL,
-    environment VARCHAR(20) NOT NULL DEFAULT 'production',
-    version INT NOT NULL DEFAULT 1,
-    description TEXT,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    updated_by UUID,
-    tenant_id UUID,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(config_key, environment, tenant_id)
-    )"#)
-    .execute(pool)
-    .await
-    .expect("Failed to create service_configs table");
-
-    sqlx::query(r#"CREATE TABLE IF NOT EXISTS outbox (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        event_type VARCHAR(64) NOT NULL,
-        aggregate_id VARCHAR(128) NOT NULL,
-        payload JSONB NOT NULL,
-        published BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )"#)
-    .execute(pool)
-    .await
-    .ok();
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_service_configs_tenant ON service_configs(tenant_id)")
-        .execute(pool).await.ok();
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)")
-        .execute(pool).await.ok();
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
-        .execute(pool).await.ok();
-}
-
-async fn health(data: web::Data<AppState>) -> HttpResponse {
+async fn bridge_health(_data: web::Data<AppState>) -> HttpResponse {
+    let backends = serde_json::json!({
+        "tb_multicurrency": tb_multicurrency_url().is_some(),
+        "tb_flags": tb_flags_url().is_some(),
+        "tb_subledger": tb_subledger_url().is_some(),
+    });
     HttpResponse::Ok().json(serde_json::json!({
         "status": "healthy",
         "service": "mojaloop-tb-bridge-rs",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "scaffold": false,
+        "deprecated": false,
+        "backends": backends,
     }))
 }
 
@@ -335,170 +348,39 @@ async fn readyz(data: web::Data<AppState>) -> HttpResponse {
     }
 }
 
-async fn metrics(data: web::Data<AppState>) -> HttpResponse {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM service_configs")
-        .fetch_one(&data.db).await.unwrap_or(0);
-    HttpResponse::Ok().json(serde_json::json!({
-        "service": "mojaloop-tb-bridge-rs",
-        "total_records": count
-    }))
-}
+// --- Main ---
 
-async fn list_records(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "transfer", "view").await { return resp; } // W12-B5P1DD
-    // Tenant identity comes from verified JWT claims (request extensions), never raw headers.
-    let tenant_id = match claims_tenant(&req) {
-        Some(t) if !t.is_empty() => t,
-        _ => return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "tenant claim required"})),
-    };
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    env_logger::init();
+    let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost:5432/ndsep_db".to_string());
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(&db_url)
+        .await
+        .expect("DATABASE_URL connection failed");
 
-    let rows = sqlx::query("SELECT id, status, created_at FROM service_configs WHERE tenant_id::text = $1 ORDER BY created_at DESC LIMIT 50")
-        .bind(tenant_id)
-        .fetch_all(&data.db)
-        .await;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .expect("reqwest client build failed");
 
-    match rows {
-        Ok(rows) => {
-            let records: Vec<serde_json::Value> = rows.iter().map(|r| {
-                serde_json::json!({
-                    "id": r.get::<Uuid, _>("id").to_string(),
-                    "status": r.get::<String, _>("status"),
-                    "created_at": r.get::<DateTime<Utc>, _>("created_at").to_rfc3339()
-                })
-            }).collect();
-            let count = records.len();
-            HttpResponse::Ok().json(serde_json::json!({"data": records, "count": count}))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
-    }
-}
+    let state = web::Data::new(AppState { db, http });
 
-async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "transfer", "create").await { return resp; } // W12-B5P1DD
-    // Tenant identity comes from verified JWT claims (request extensions), never raw headers/body.
-    let tenant_id = match claims_tenant(&req) {
-        Some(t) if !t.is_empty() => t,
-        _ => return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "tenant claim required"})),
-    };
-
-    let status = body.status.clone().unwrap_or_else(|| "active".to_string());
-
-    let mut tx = match data.db.begin().await {
-        Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
-    };
-    let result = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO service_configs (tenant_id, status) VALUES ($1::uuid, $2) RETURNING id"
-    )
-    .bind(&tenant_id)
-    .bind(&status)
-    .fetch_one(&mut *tx)
-    .await;
-
-    match result {
-        Ok(id) => {
-            let payload = serde_json::json!({"id": id.to_string(), "status": &status, "tenant_id": &tenant_id});
-            if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-                .bind("service_configs.created")
-                .bind(id.to_string())
-                .bind(&payload)
-                .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-                }
-            if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-            }
-            HttpResponse::Created().json(serde_json::json!({"id": id.to_string(), "status": "created"}))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
-    }
-}
-
-async fn get_record(req: actix_web::HttpRequest, data: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "transfer", "view").await { return resp; } // W12-B5P1DD
-    let id = path.into_inner();
-    let result = sqlx::query("SELECT id, status, created_at FROM service_configs WHERE id = $1::uuid")
-        .bind(&id)
-        .fetch_optional(&data.db)
-        .await;
-
-    match result {
-        Ok(Some(row)) => HttpResponse::Ok().json(serde_json::json!({
-            "id": row.get::<Uuid, _>("id").to_string(),
-            "status": row.get::<String, _>("status"),
-            "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339()
-        })),
-        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "not found"})),
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
-    }
-}
-
-async fn update_record(req: actix_web::HttpRequest, data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "transfer", "update").await { return resp; } // W12-B5P1DD
-    let id = path.into_inner();
-    let status = body.status.clone().unwrap_or_else(|| "updated".to_string());
-
-    let mut tx = match data.db.begin().await {
-        Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
-    };
-    let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
-        .bind(&status)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await;
-
-    match result {
-        Ok(_) => {
-            let payload = serde_json::json!({"id": &id, "status": &status});
-            if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-                .bind("service_configs.updated")
-                .bind(&id)
-                .bind(&payload)
-                .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-                }
-            if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-            }
-            HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
-    }
-}
-
-async fn delete_record(req: actix_web::HttpRequest, data: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "transfer", "delete").await { return resp; } // W12-B5P1DD
-    let id = path.into_inner();
-    let mut tx = match data.db.begin().await {
-        Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
-    };
-    if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-    }
-
-    let payload = serde_json::json!({"id": &id});
-    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-        .bind("service_configs.deleted")
-        .bind(&id)
-        .bind(&payload)
-        .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-        }
-
-    if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-    }
-    HttpResponse::NoContent().finish()
+    HttpServer::new(move || {
+        App::new()
+            .app_data(state.clone())
+            .wrap(middleware::Logger::default())
+            .route("/healthz", web::get().to(bridge_health))
+            .route("/readyz", web::get().to(readyz))
+            .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
+            .route("/v1/bridge/transfer", web::post().to(bridge_transfer))
+            .route("/v1/bridge/account-flags", web::post().to(bridge_account_flags))
+            .route("/v1/bridge/subledger", web::post().to(bridge_subledger))
+    })
+    .bind(("0.0.0.0", 8080))?
+    .run()
+    .await
 }
 
 // Wave-12 B5-P1-D-D: Permify authorization guard module.

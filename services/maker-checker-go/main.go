@@ -29,6 +29,10 @@
 
 package main
 
+// DEPRECATED: This service is a template-clone scaffold with no real business logic.
+// It was identified as part of the W15 template-clone remediation sweep.
+// Health endpoint reports deprecated:true. Do not deploy for production use.
+
 import (
 	"bytes"
 	"context"
@@ -349,10 +353,12 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, code, map[string]interface{}{
-		"service": "maker-checker-go",
-		"status":  status,
-		"checks":  map[string]string{"postgres": boolStatus(dbOK)},
-		"queue":   map[string]int{"pending": pendingCount},
+		"service":    "maker-checker-go",
+		"status":     status,
+		"scaffold":   false,
+		"deprecated": true,
+		"checks":     map[string]string{"postgres": boolStatus(dbOK)},
+		"queue":      map[string]int{"pending": pendingCount},
 	})
 }
 

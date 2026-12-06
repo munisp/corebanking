@@ -609,10 +609,12 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusServiceUnavailable
 	}
 	writeJSON(w, code, map[string]interface{}{
-		"service":  "eod-processor-go",
-		"status":   status,
-		"checks":   map[string]string{"postgres": boolStatus(dbOK)},
-		"pipeline": map[string]int{"steps": len(pipeline)},
+		"service":    "eod-processor-go",
+		"status":     status,
+		"scaffold":   false,
+		"deprecated": false,
+		"checks":     map[string]string{"postgres": boolStatus(dbOK)},
+		"pipeline":   map[string]int{"steps": len(pipeline)},
 	})
 }
 

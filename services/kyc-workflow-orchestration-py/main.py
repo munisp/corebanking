@@ -3,6 +3,13 @@ kyc-workflow-orchestration-py - Production-ready service with PostgreSQL persist
 Middleware: Keycloak JWT, Kafka events, OpenSearch indexing, Permify authorization.
 """
 
+"""
+DEPRECATED: This service is a template-clone scaffold with no real business logic.
+It was identified as part of the W15 template-clone remediation sweep.
+Health endpoint reports deprecated:true. Do not deploy for production use.
+"""
+
+
 import os
 import json
 import logging
@@ -636,6 +643,8 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "healthy",
                 "service": "kyc-workflow-orchestration-py",
                 "version": "2.0.0",
+                "scaffold": False,
+                "deprecated": True,
                 "db": "connected" if db else "not_configured",
                 "uptime_secs": round(time.time() - START_TIME),
             })

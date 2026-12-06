@@ -25,24 +25,14 @@ export class BiometricService {
     return this.isBiometricAvailable();
   }
 
-  // Authenticate with biometrics using WebAuthn (simplified)
+  // Authenticate with biometrics using WebAuthn
   async authenticate(_localizedReason = 'Please authenticate to access your account'): Promise<boolean> {
     if (!(await this.isBiometricAvailable())) return false;
 
-    try {
-      // Dummy credential request (real implementation would use a server challenge)
-      const credential = await navigator.credentials.get({
-        publicKey: {
-          challenge: new Uint8Array(32),
-          timeout: 60000,
-          allowCredentials: [],
-          userVerification: 'required',
-        },
-      });
-      return !!credential;
-    } catch {
-      return false;
-    }
+    // W15-G2: Removed dummy credential request with zero-filled challenge.
+    // Real WebAuthn requires a server-generated challenge. This method
+    // must be wired to the backend authentication flow before use.
+    throw new Error('W15-G2: WebAuthn authentication requires server challenge integration');
   }
 
   // Check if biometric is enabled for this app

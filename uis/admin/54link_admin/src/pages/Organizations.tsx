@@ -15,54 +15,18 @@ export default function OrganizationsPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    // Use mock data for now
-    setLoading(true);
-    setTimeout(() => {
-      setOrganizations([
-        {
-          id: "org-1",
-          name: "Acme Corp",
-          legal_name: "Acme Corporation",
-          country: "NG",
-          kyb_status: "verified",
-          tier_level: "enterprise",
-          total_developers: 1,
-          total_apps: 2,
-          monthly_revenue: 100000,
-          status: "active",
-          created_at: new Date().toISOString(),
-        },
-      ]);
-      setLoading(false);
-    }, 500);
+    // W15-G2: Removed mock data. Real API integration required.
+    setLoading(false);
+    setOrganizations([]);
   }, []); // Fixed: removed undefined 'filters' and 'page' from dependencies
 
   const loadOrganizations = async () => {
     try {
       setLoading(true);
       setError(null);
-      // Use mock data for now
-      setTimeout(() => {
-        setOrganizations([
-          {
-            id: "org-1",
-            name: "Acme Corp",
-            legal_name: "Acme Corporation",
-            country: "NG",
-            kyb_status: "verified",
-            tier_level: "enterprise",
-            total_developers: 1,
-            total_apps: 2,
-            monthly_revenue: 100000,
-            status: "active",
-            created_at: new Date().toISOString(),
-          },
-        ]);
-        setLoading(false);
-      }, 500);
-      // Uncomment when ready to use real API:
-      // const response = await developerPlatformService.listOrganizations();
-      // setOrganizations(response.organizations);
+      // W15-G2: Removed mock data. Real API integration required.
+      setOrganizations([]);
+      setLoading(false);
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to load organizations";

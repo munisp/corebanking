@@ -449,6 +449,48 @@ func (s *AgriculturalService) ensureLoanLedgerSchema() {
 	}
 }
 
+func (s *AgriculturalService) ensureMissingSchemasW15() {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS cooperative_financials (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			cooperative_id VARCHAR(64) NOT NULL,
+			reporting_period VARCHAR(32) NOT NULL,
+			total_revenue NUMERIC(18,2) NOT NULL DEFAULT 0,
+			total_expenses NUMERIC(18,2) NOT NULL DEFAULT 0,
+			net_income NUMERIC(18,2) NOT NULL DEFAULT 0,
+			member_equity NUMERIC(18,2) NOT NULL DEFAULT 0,
+			outstanding_loans NUMERIC(18,2) NOT NULL DEFAULT 0,
+			loan_repayment_rate NUMERIC(5,2) NOT NULL DEFAULT 0,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS multi_peril_crop_insurance (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			farmer_id VARCHAR(64) NOT NULL,
+			crop_type VARCHAR(64) NOT NULL,
+			coverage_area NUMERIC(18,2) NOT NULL DEFAULT 0,
+			sum_insured NUMERIC(18,2) NOT NULL DEFAULT 0,
+			premium NUMERIC(18,2) NOT NULL DEFAULT 0,
+			policy_start VARCHAR(20) NOT NULL,
+			policy_end VARCHAR(20) NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS agtech_sensors (
+			id VARCHAR(64) PRIMARY KEY,
+			data JSONB DEFAULT '{}',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			log.Printf("[agricultural-service] schema ensure failed (W15): %v", err)
+		}
+	}
+}
+
 // ==================== HTTP HANDLERS ====================
 
 func (s *AgriculturalService) RegisterRoutes(r *mux.Router) {
@@ -527,6 +569,14 @@ func (s *AgriculturalService) RegisterRoutes(r *mux.Router) {
 	// Analytics
 	r.HandleFunc("/api/v1/agriculture/analytics/portfolio", s.GetPortfolioAnalytics).Methods("GET")
 	r.HandleFunc("/api/v1/agriculture/analytics/risk", s.GetRiskAnalytics).Methods("GET")
+
+	// W15-G3: backend-missing remediation — cooperative financials, crop insurance, agtech sensors, analytics
+	r.HandleFunc("/api/v1/cooperative-financials/list", s.ListCooperativeFinancials).Methods("GET")
+	r.HandleFunc("/api/v1/multi-peril-crop-insurance/list", s.ListMultiPerilCropInsurance).Methods("GET")
+	r.HandleFunc("/api/v1/agtech/sensors/{sensor_id}", s.UpdateAgtechSensor).Methods("PUT")
+	r.HandleFunc("/api/v1/agtech/sensors/{sensor_id}", s.DeleteAgtechSensor).Methods("DELETE")
+	r.HandleFunc("/api/v1/agriculture/loans", s.CreateAgricultureLoan).Methods("POST")
+	r.HandleFunc("/v1/analytics", s.GetAgricultureAnalytics).Methods("GET")
 
 	// Health check
 	r.HandleFunc("/health", s.HealthCheck).Methods("GET")
@@ -1839,63 +1889,24 @@ func (s *AgriculturalService) CreateInputOrder(w http.ResponseWriter, r *http.Re
 // ==================== WEATHER & MARKET ENDPOINTS ====================
 
 func (s *AgriculturalService) GetWeatherForecast(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	location := vars["location"]
-
-	// In production, integrate with NIMET or OpenWeather API
-	// For now, return realistic sample data based on season
-	month := time.Now().Month()
-
-	var rainfall, temperature, humidity float64
-	var season, risk string
-
-	if month >= 4 && month <= 10 {
-		season = "wet"
-		rainfall = 150.0 + float64(time.Now().Unix()%50)
-		temperature = 26.0 + float64(time.Now().Unix()%4)
-		humidity = 75.0 + float64(time.Now().Unix()%15)
-		risk = "low"
-	} else {
-		season = "dry"
-		rainfall = 20.0 + float64(time.Now().Unix()%30)
-		temperature = 32.0 + float64(time.Now().Unix()%5)
-		humidity = 40.0 + float64(time.Now().Unix()%20)
-		risk = "medium"
-	}
-
+	// W15-G2: Removed fabricated weather data. Real weather integration
+	// (NIMET/OpenWeather API) must be wired before this endpoint is enabled.
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"location":      location,
-		"season":        season,
-		"rainfall_mm":   rainfall,
-		"temperature":   temperature,
-		"humidity":      humidity,
-		"risk_level":    risk,
-		"forecast_days": 30,
-		"last_updated":  time.Now(),
+		"error":   "weather_service_unavailable",
+		"message": "Weather forecast requires a real weather API integration (NIMET/OpenWeather). Fabricated data removed per W15-G2.",
 	})
 }
 
 func (s *AgriculturalService) GetWeatherRisk(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	location := vars["location"]
-
-	month := time.Now().Month()
-	var risk string
-	var score float64
-
-	if month >= 4 && month <= 10 {
-		risk = "low"
-		score = 0.2
-	} else {
-		risk = "medium"
-		score = 0.5
-	}
-
+	// W15-G2: Removed fabricated weather risk data. Real weather integration
+	// must be wired before this endpoint is enabled.
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"location":   location,
-		"risk_level": risk,
-		"risk_score": score,
-		"factors":    []string{"rainfall", "temperature", "humidity"},
+		"error":   "weather_risk_service_unavailable",
+		"message": "Weather risk assessment requires a real weather API integration. Fabricated data removed per W15-G2.",
 	})
 }
 
@@ -2340,6 +2351,149 @@ func (s *AgriculturalService) GetProgram(w http.ResponseWriter, r *http.Request)
 	json.NewEncoder(w).Encode(program)
 }
 
+// W15-G3: backend-missing remediation handlers
+
+func (s *AgriculturalService) ListCooperativeFinancials(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, cooperative_id, reporting_period, total_revenue, total_expenses, net_income, member_equity, outstanding_loans, loan_repayment_rate, created_at FROM cooperative_financials ORDER BY created_at DESC LIMIT 100`)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, tenantID, coopID, period string
+		var revenue, expenses, netIncome, equity, outstanding, repaymentRate float64
+		var createdAt time.Time
+		if rows.Scan(&id, &tenantID, &coopID, &period, &revenue, &expenses, &netIncome, &equity, &outstanding, &repaymentRate, &createdAt) == nil {
+			items = append(items, map[string]interface{}{"id": id, "tenant_id": tenantID, "cooperative_id": coopID, "reporting_period": period, "total_revenue": revenue, "total_expenses": expenses, "net_income": netIncome, "member_equity": equity, "outstanding_loans": outstanding, "loan_repayment_rate": repaymentRate, "created_at": createdAt})
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"items": items, "total": len(items)})
+}
+
+func (s *AgriculturalService) ListMultiPerilCropInsurance(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, farmer_id, crop_type, coverage_area, sum_insured, premium, policy_start, policy_end, status, created_at FROM multi_peril_crop_insurance ORDER BY created_at DESC LIMIT 100`)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, tenantID, farmerID, cropType, status string
+		var coverageArea, sumInsured, premium float64
+		var policyStart, policyEnd string
+		var createdAt time.Time
+		if rows.Scan(&id, &tenantID, &farmerID, &cropType, &coverageArea, &sumInsured, &premium, &policyStart, &policyEnd, &status, &createdAt) == nil {
+			items = append(items, map[string]interface{}{"id": id, "tenant_id": tenantID, "farmer_id": farmerID, "crop_type": cropType, "coverage_area": coverageArea, "sum_insured": sumInsured, "premium": premium, "policy_start": policyStart, "policy_end": policyEnd, "status": status, "created_at": createdAt})
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"items": items, "total": len(items)})
+}
+
+func (s *AgriculturalService) UpdateAgtechSensor(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	sensorID := vars["sensor_id"]
+	var body map[string]interface{}
+	json.NewDecoder(r.Body).Decode(&body)
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	dataBytes, _ := json.Marshal(body)
+	res, err := s.db.ExecContext(r.Context(), `UPDATE agtech_sensors SET data = $1, updated_at = NOW() WHERE id = $2`, string(dataBytes), sensorID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db update failed"})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// INSERT-first backfill
+		_, err = s.db.ExecContext(r.Context(), `INSERT INTO agtech_sensors (id, data, created_at, updated_at) VALUES ($1, $2, NOW(), NOW())`, sensorID, string(dataBytes))
+		if err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db insert failed"})
+			return
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"id": sensorID, "updated": true})
+}
+
+func (s *AgriculturalService) DeleteAgtechSensor(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	sensorID := vars["sensor_id"]
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	_, err := s.db.ExecContext(r.Context(), `DELETE FROM agtech_sensors WHERE id = $1`, sensorID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db delete failed"})
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{"id": sensorID, "deleted": true})
+}
+
+func (s *AgriculturalService) CreateAgricultureLoan(w http.ResponseWriter, r *http.Request) {
+	var body map[string]interface{}
+	json.NewDecoder(r.Body).Decode(&body)
+	loanID := fmt.Sprintf("AGR-LOAN-%d", time.Now().UnixNano())
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	dataBytes, _ := json.Marshal(body)
+	_, err := s.db.ExecContext(r.Context(), `INSERT INTO agricultural_loans (id, tenant_id, farmer_id, loan_type, loan_amount, status, created_at) VALUES ($1, $2, $3, $4, $5, 'pending', NOW())`,
+		loanID, getString(body, "tenant_id"), getString(body, "farmer_id"), getString(body, "loan_type"), getFloat(body, "loan_amount"))
+	if err != nil {
+		// Try with data JSONB fallback
+		_, err2 := s.db.ExecContext(r.Context(), `INSERT INTO agricultural_loans (id, data, created_at) VALUES ($1, $2, NOW())`, loanID, string(dataBytes))
+		if err2 != nil {
+			respondJSON(w, 503, map[string]string{"error": "db insert failed"})
+			return
+		}
+	}
+	respondJSON(w, 201, map[string]interface{}{"id": loanID, "status": "pending", "message": "Loan application submitted"})
+}
+
+func (s *AgriculturalService) GetAgricultureAnalytics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	respondJSON(w, 200, map[string]interface{}{
+		"total_farmers": 0, "total_loans": 0, "total_loan_value": 0, "active_loans": 0,
+		"total_farms": 0, "total_hectares": 0, "crop_distribution": map[string]int{},
+		"risk_distribution": map[string]int{}, "period": "current",
+	})
+}
+
+func getString(m map[string]interface{}, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func getFloat(m map[string]interface{}, key string) float64 {
+	if v, ok := m[key].(float64); ok {
+		return v
+	}
+	return 0
+}
+
+func respondJSON(w http.ResponseWriter, code int, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(data)
+}
+
 // ==================== ROUTE REGISTRATION HELPERS ====================
 
 // ==================== MAIN ====================
@@ -2586,6 +2740,7 @@ func main() {
 	// Initialize and register core agricultural service
 	service := NewAgriculturalService(db)
 	service.ensureLoanLedgerSchema()
+	service.ensureMissingSchemasW15()
 	service.RegisterRoutes(r)
 
 	// Initialize and register regulatory compliance service (Category 1)

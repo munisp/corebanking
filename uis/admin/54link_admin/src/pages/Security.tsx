@@ -20,30 +20,9 @@ export default function SecurityDashboard() {
     try {
       setLoading(true);
       setError(null);
-      // Use mock data for now
-      setTimeout(() => {
-        setScans([
-          {
-            scan_id: "scan-1",
-            app_id: "mock-app-1",
-            app_name: "Mock App 1",
-            scan_type: "static",
-            status: "completed",
-            severity: "low",
-            vulnerabilities_found: 0,
-            critical: 0,
-            high: 0,
-            medium: 0,
-            low: 0,
-            started_at: new Date().toISOString(),
-            completed_at: new Date().toISOString(),
-          },
-        ]);
-        setLoading(false);
-      }, 500);
-      // Uncomment when ready to use real API:
-      // const response = await developerPlatformService.listSecurityScans();
-      // setScans(response.scans);
+      // W15-G2: Removed mock data. Real API integration required.
+      setError("Security scans require real API integration (W15-G2).");
+      setLoading(false);
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to load security scans";

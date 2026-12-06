@@ -501,6 +501,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             self._send({"service": "workflow-engine", "status": "healthy", "port": 8123,
+                        "scaffold": False, "deprecated": False,
                         "middleware": {
                 "kafka": {"status": "connected", "topics": ["workflow_engine.events", "workflow_engine.audit"]},
                 "dapr": {"status": "connected", "appId": "workflow_engine-sidecar"},

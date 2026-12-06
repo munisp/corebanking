@@ -512,68 +512,14 @@ func getAuditLogsHandler(w http.ResponseWriter, r *http.Request) {
 
 // Dashboard Metrics Handler
 func getDashboardMetricsHandler(w http.ResponseWriter, r *http.Request) {
-	tenantID := getTenantID(r.Context())
-	period := r.URL.Query().Get("period")
-	if period == "" {
-		period = "week"
-	}
-
-	// TODO: When implementing actual database queries, calculate startDate:
-	// var startDate time.Time
-	// now := time.Now()
-	// switch period {
-	// case "today":
-	//     startDate = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	// case "week":
-	//     startDate = now.AddDate(0, 0, -7)
-	// case "month":
-	//     startDate = now.AddDate(0, -1, 0)
-	// case "year":
-	//     startDate = now.AddDate(-1, 0, 0)
-	// default:
-	//     startDate = now.AddDate(0, 0, -7)
-	// }
-	// Then use: WHERE created_at >= $1, startDate
-
-	metrics := DashboardMetrics{
-		TenantID: tenantID,
-		Period:   period,
-	}
-
-	// Mock data - replace with actual database queries
-	metrics.TransactionVolume.Total = 1523
-	metrics.TransactionVolume.ByType = map[string]int{
-		"payment":  845,
-		"transfer": 423,
-		"deposit":  255,
-	}
-	metrics.TransactionVolume.Trend = 12.5
-
-	metrics.SyncPerformance.TotalSyncs = 48
-	metrics.SyncPerformance.SuccessfulSyncs = 46
-	metrics.SyncPerformance.FailedSyncs = 2
-	metrics.SyncPerformance.SuccessRate = 95.8
-	metrics.SyncPerformance.AvgDurationSeconds = 3.2
-
-	metrics.Reconciliation.TotalTransactions = 1523
-	metrics.Reconciliation.Matched = 1498
-	metrics.Reconciliation.Unmatched = 25
-	metrics.Reconciliation.AccuracyRate = 98.4
-	metrics.Reconciliation.Exceptions = 3
-
-	metrics.Payments.TotalPayments = 845
-	metrics.Payments.TotalAmount = 2458900.50
-	metrics.Payments.Pending = 12
-	metrics.Payments.Completed = 820
-	metrics.Payments.Failed = 13
-
-	metrics.SystemHealth.ActiveConnections = 4
-	metrics.SystemHealth.TotalConnections = 5
-	metrics.SystemHealth.APIResponseTimeMs = 127.3
-	metrics.SystemHealth.ErrorRate = 0.8
-
+	// W15-G2: Removed fabricated dashboard metrics. Real metrics require
+	// database queries against erp_exceptions, sync_logs, and payment tables.
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(metrics)
+	w.WriteHeader(http.StatusNotImplemented)
+	json.NewEncoder(w).Encode(map[string]string{
+		"error":   "not_implemented",
+		"message": "Dashboard metrics require real database queries. Fabricated data removed per W15-G2.",
+	})
 }
 
 // Exception Handlers

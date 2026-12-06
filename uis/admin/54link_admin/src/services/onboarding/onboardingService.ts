@@ -187,28 +187,8 @@ class OnboardingService {
     // Store data locally
     this.setOnboardingData(data);
 
-    // Mock API call - replace with actual API call when ready
-    // TODO: Replace this mock with actual API call
-    // const response = await apiClient.post<OnboardingResponse>(
-    //   '/admin/onboarding',
-    //   data
-    // );
-    // return response.data;
-
-    // Store data locally
-    this.setOnboardingData(data);
-
-    // Mock successful response
-    const response = {
-      success: true,
-      message: "Onboarding data submitted successfully",
-      data,
-    };
-
-    // Mark onboarding as complete
-    this.setOnboardingComplete();
-
-    return response;
+    // W15-G2: Removed mock successful response. Real API integration required.
+    throw new Error("W15-G2: Onboarding submission requires real API integration");
   }
 
   /**

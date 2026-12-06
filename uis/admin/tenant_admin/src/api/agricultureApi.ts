@@ -627,3 +627,64 @@ export const agriSavingsCyclesApi = {
   riskAssess: (body: Record<string, unknown>) =>
     apiClient.post(`${APISIX.AGRI_SAVINGS_CYCLES}/v1/agri-savings-cycles/risk-assess`, body).then((r) => r.data),
 };
+
+// ─── Agricultural Analytics (W15-G4 wired endpoints) ──────────────────────────
+export interface PortfolioSummary {
+  totalFarmers: number;
+  totalLoans: number;
+  totalExposure: number;
+  averageLoanSize: number;
+  portfolioAtRisk: number;
+  onTimeRepaymentRate: number;
+  asOf: string;
+}
+
+export interface NPLAnalysis {
+  nplCount: number;
+  nplAmount: number;
+  nplRatio: number;
+  provisionRequired: number;
+  bySector: { sector: string; count: number; amount: number }[];
+}
+
+export interface YieldAnalysis {
+  averageYield: number;
+  yieldTrend: { season: string; yield: number }[];
+  byCrop: { cropType: string; averageYield: number; farmCount: number }[];
+}
+
+export interface RealtimeMetric {
+  timestamp: string;
+  amount: number;
+  count: number;
+  currency: string;
+}
+
+export interface RealtimeAlert {
+  id: string;
+  alertType: string;
+  severity: "low" | "medium" | "high" | "critical";
+  message: string;
+  farmId?: string;
+  triggeredAt: string;
+}
+
+export const agricultureAnalyticsApi = {
+  getPortfolioSummary: (params?: { tenantId?: string; asOf?: string }) =>
+    apiClient.get<PortfolioSummary>(`/agricultural/api/v1/analytics/portfolio/summary`, { params }).then((r) => r.data),
+
+  getNPLAnalysis: (params?: { tenantId?: string; asOf?: string }) =>
+    apiClient.get<NPLAnalysis>(`/agricultural/api/v1/analytics/portfolio/npl`, { params }).then((r) => r.data),
+
+  getYieldAnalysis: (params?: { tenantId?: string; season?: string }) =>
+    apiClient.get<YieldAnalysis>(`/agricultural/api/v1/analytics/portfolio/yield`, { params }).then((r) => r.data),
+
+  getRealtimeDisbursements: (params?: { tenantId?: string; from?: string; to?: string }) =>
+    apiClient.get<{ items: RealtimeMetric[] }>(`/agricultural/api/v1/analytics/realtime/disbursements`, { params }).then((r) => r.data),
+
+  getRealtimeCollections: (params?: { tenantId?: string; from?: string; to?: string }) =>
+    apiClient.get<{ items: RealtimeMetric[] }>(`/agricultural/api/v1/analytics/realtime/collections`, { params }).then((r) => r.data),
+
+  getRealtimeAlerts: (params?: { tenantId?: string; severity?: string }) =>
+    apiClient.get<{ items: RealtimeAlert[] }>(`/agricultural/api/v1/analytics/realtime/alerts`, { params }).then((r) => r.data),
+};

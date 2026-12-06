@@ -579,13 +579,12 @@ func (ism *IPSecurityManager) createBasicIPInfo(ipAddress string) IPInfo {
 		}
 	}
 
-	// Check for known Tor exit nodes (simplified - in production use Tor exit list)
-	// This is a placeholder - real implementation would check against Tor exit node list
-	if strings.HasPrefix(ipStr, "185.220.") || strings.HasPrefix(ipStr, "193.189.") {
-		info.Type = IPTypeTor
-		info.IsTor = true
-		info.ThreatScore = 80
-	}
+	// W15-G2: Removed placeholder Tor detection with two hardcoded prefixes.
+	// Real Tor exit-node detection requires downloading the official Tor exit
+	// list (https://check.torproject.org/exit-addresses) into the ip_info_cache
+	// table or querying a threat-intel API. False positives from two prefixes
+	// are worse than honest "unknown".
+	// TODO: Wire real Tor exit list lookup against ip_info_cache or threat API.
 
 	return info
 }

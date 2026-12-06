@@ -413,11 +413,8 @@ class MonthlyCollection {
 
 /// VAN Service for API integration
 class VANService {
-  static VANService? _instance;
-  static VANService get instance => _instance ??= VANService._();
-
-  // final ApiClient _apiClient;
-
+  static final VANService _instance = VANService._internal();
+  factory VANService() => _instance;
   VANService._(); // : _apiClient = ApiClient.instance;
 
   /// Get all virtual accounts
@@ -427,107 +424,17 @@ class VANService {
     int page = 1,
     int pageSize = 20,
   }) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return [
-      VirtualAccount(
-        id: '1',
-        accountNumber: '9876543210',
-        purpose: VANPurpose.loanCollection,
-        label: 'Online Sales Collection',
-        balance: 0,
-        totalReceived: 1250000,
-        status: VANStatus.active,
-        createdAt: DateTime.now().subtract(const Duration(days: 60)),
-        expiresAt: null,
-        isSingleUse: false,
-        minAmount: null,
-        maxAmount: null,
-        webhookUrl: 'https://example.com/webhook',
-        linkedAccountId: null,
-        metadata: {'purpose': 'e-commerce'},
-      ),
-      VirtualAccount(
-        id: '2',
-        accountNumber: '9876543211',
-        purpose: VANPurpose.escrow,
-        label: 'Property Sale Escrow',
-        balance: 5000000,
-        totalReceived: 5000000,
-        status: VANStatus.active,
-        createdAt: DateTime.now().subtract(const Duration(days: 30)),
-        expiresAt: DateTime.now().add(const Duration(days: 60)),
-        isSingleUse: true,
-        minAmount: 5000000,
-        maxAmount: 5000000,
-        webhookUrl: null,
-        linkedAccountId: 'ACC001',
-        metadata: {'transaction_id': 'ESC-2025-001'},
-      ),
-      VirtualAccount(
-        id: '3',
-        accountNumber: '9876543212',
-        purpose: VANPurpose.escrow,
-        label: 'Charity Donations',
-        balance: 0,
-        totalReceived: 350000,
-        status: VANStatus.active,
-        createdAt: DateTime.now().subtract(const Duration(days: 90)),
-        expiresAt: null,
-        isSingleUse: false,
-        minAmount: 1000,
-        maxAmount: null,
-        webhookUrl: null,
-        linkedAccountId: null,
-        metadata: null,
-      ),
-    ];
+    throw UnimplementedError('W15-G2: VAN getVirtualAccounts requires real API integration');
   }
 
   /// Get a single virtual account by ID
   Future<VirtualAccount> getVirtualAccount(String vanId) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VirtualAccount(
-      id: vanId,
-      accountNumber: '9876543210',
-      purpose: VANPurpose.loanCollection,
-      label: 'Online Sales Collection',
-      balance: 0,
-      totalReceived: 1250000,
-      status: VANStatus.active,
-      createdAt: DateTime.now().subtract(const Duration(days: 60)),
-      expiresAt: null,
-      isSingleUse: false,
-      minAmount: null,
-      maxAmount: null,
-      webhookUrl: 'https://example.com/webhook',
-      linkedAccountId: null,
-      metadata: {'purpose': 'e-commerce'},
-    );
+    throw UnimplementedError('W15-G2: VAN getVirtualAccount requires real API integration');
   }
 
   /// Create a new virtual account
   Future<VirtualAccount> createVirtualAccount(CreateVANRequest request) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 800));
-    return VirtualAccount(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      accountNumber: '98765${DateTime.now().millisecondsSinceEpoch % 100000}'.padLeft(10, '0'),
-      purpose: request.purpose,
-      label: request.label,
-      balance: 0,
-      totalReceived: 0,
-      status: VANStatus.active,
-      createdAt: DateTime.now(),
-      expiresAt: request.expiresAt,
-      isSingleUse: request.isSingleUse,
-      minAmount: request.minAmount,
-      maxAmount: request.maxAmount,
-      webhookUrl: request.webhookUrl,
-      linkedAccountId: request.linkedAccountId,
-      metadata: request.metadata,
-    );
+    throw UnimplementedError('W15-G2: VAN createVirtualAccount requires real API integration');
   }
 
   /// Update a virtual account
@@ -539,77 +446,22 @@ class VANService {
     double? maxAmount,
     Map<String, dynamic>? metadata,
   }) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VirtualAccount(
-      id: vanId,
-      accountNumber: '9876543210',
-      purpose: VANPurpose.loanCollection,
-      label: label ?? 'Online Sales Collection',
-      balance: 0,
-      totalReceived: 1250000,
-      status: VANStatus.active,
-      createdAt: DateTime.now().subtract(const Duration(days: 60)),
-      expiresAt: null,
-      isSingleUse: false,
-      minAmount: minAmount,
-      maxAmount: maxAmount,
-      webhookUrl: webhookUrl ?? 'https://example.com/webhook',
-      linkedAccountId: null,
-      metadata: metadata ?? {'purpose': 'e-commerce'},
-    );
+    throw UnimplementedError('W15-G2: VAN updateVirtualAccount requires real API integration');
   }
 
   /// Suspend a virtual account
   Future<VirtualAccount> suspendVirtualAccount(String vanId) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VirtualAccount(
-      id: vanId,
-      accountNumber: '9876543210',
-      purpose: VANPurpose.loanCollection,
-      label: 'Online Sales Collection',
-      balance: 0,
-      totalReceived: 1250000,
-      status: VANStatus.suspended,
-      createdAt: DateTime.now().subtract(const Duration(days: 60)),
-      expiresAt: null,
-      isSingleUse: false,
-      minAmount: null,
-      maxAmount: null,
-      webhookUrl: 'https://example.com/webhook',
-      linkedAccountId: null,
-      metadata: {'purpose': 'e-commerce'},
-    );
+    throw UnimplementedError('W15-G2: VAN suspendVirtualAccount requires real API integration');
   }
 
   /// Reactivate a virtual account
   Future<VirtualAccount> reactivateVirtualAccount(String vanId) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VirtualAccount(
-      id: vanId,
-      accountNumber: '9876543210',
-      purpose: VANPurpose.loanCollection,
-      label: 'Online Sales Collection',
-      balance: 0,
-      totalReceived: 1250000,
-      status: VANStatus.active,
-      createdAt: DateTime.now().subtract(const Duration(days: 60)),
-      expiresAt: null,
-      isSingleUse: false,
-      minAmount: null,
-      maxAmount: null,
-      webhookUrl: 'https://example.com/webhook',
-      linkedAccountId: null,
-      metadata: {'purpose': 'e-commerce'},
-    );
+    throw UnimplementedError('W15-G2: VAN reactivateVirtualAccount requires real API integration');
   }
 
   /// Close a virtual account
   Future<void> closeVirtualAccount(String vanId) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
+    throw UnimplementedError('W15-G2: VAN closeVirtualAccount requires real API integration');
   }
 
   /// Get payments for a virtual account
@@ -621,72 +473,12 @@ class VANService {
     int page = 1,
     int pageSize = 20,
   }) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return [
-      VANPayment(
-        id: '1',
-        vanId: vanId ?? '1',
-        amount: 50000,
-        senderName: 'Adebayo Ogunleye',
-        senderBank: 'GTBank',
-        senderAccount: '0123456789',
-        reference: 'PAY001',
-        narration: 'Payment for online order',
-        status: PaymentStatus.completed,
-        receivedAt: DateTime.now().subtract(const Duration(hours: 5)),
-        sessionId: 'SES001',
-        metadata: null,
-      ),
-      VANPayment(
-        id: '2',
-        vanId: vanId ?? '1',
-        amount: 75000,
-        senderName: 'Ngozi Okoro',
-        senderBank: 'Zenith Bank',
-        senderAccount: '9876543210',
-        reference: 'PAY002',
-        narration: 'Service payment',
-        status: PaymentStatus.completed,
-        receivedAt: DateTime.now().subtract(const Duration(days: 1)),
-        sessionId: 'SES002',
-        metadata: null,
-      ),
-      VANPayment(
-        id: '3',
-        vanId: vanId ?? '1',
-        amount: 120000,
-        senderName: 'Chidi Eze',
-        senderBank: 'Access Bank',
-        senderAccount: '5555666677',
-        reference: 'PAY003',
-        narration: 'Product purchase',
-        status: PaymentStatus.completed,
-        receivedAt: DateTime.now().subtract(const Duration(days: 3)),
-        sessionId: 'SES003',
-        metadata: null,
-      ),
-    ];
+    throw UnimplementedError('W15-G2: VAN getPayments requires real API integration');
   }
 
   /// Get a single payment by ID
   Future<VANPayment> getPayment(String paymentId) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VANPayment(
-      id: paymentId,
-      vanId: '1',
-      amount: 50000,
-      senderName: 'Adebayo Ogunleye',
-      senderBank: 'GTBank',
-      senderAccount: '0123456789',
-      reference: 'PAY001',
-      narration: 'Payment for online order',
-      status: PaymentStatus.completed,
-      receivedAt: DateTime.now().subtract(const Duration(hours: 5)),
-      sessionId: 'SES001',
-      metadata: null,
-    );
+    throw UnimplementedError('W15-G2: VAN getPayment requires real API integration');
   }
 
   /// Get VAN analytics
@@ -694,26 +486,7 @@ class VANService {
     DateTime? fromDate,
     DateTime? toDate,
   }) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 500));
-    return VANAnalytics(
-      totalReceived: 3250000,
-      totalBalance: 2100000,
-      activeVANs: 8,
-      totalPayments: 45,
-      vansByPurpose: {
-        VANPurpose.loanCollection: 5,
-        VANPurpose.merchant: 3,
-        VANPurpose.escrow: 2,
-        VANPurpose.agent: 1,
-        VANPurpose.payroll: 1,
-      },
-      monthlyCollections: [
-        MonthlyCollection(month: 'Oct', amount: 850000, count: 12),
-        MonthlyCollection(month: 'Nov', amount: 1200000, count: 18),
-        MonthlyCollection(month: 'Dec', amount: 1200000, count: 15),
-      ],
-    );
+    throw UnimplementedError('W15-G2: VAN getAnalytics requires real API integration');
   }
 
   /// Verify a VAN payment webhook signature
@@ -722,8 +495,8 @@ class VANService {
     required String signature,
     required String webhookSecret,
   }) async {
-    // Mock data - replace with actual API call
-    await Future.delayed(const Duration(milliseconds: 300));
-    return true; // Mock verification always returns true
+    // W15-G2: Removed mock verification that always returned true.
+    // Real webhook signature verification (HMAC-SHA256) must be implemented.
+    throw UnimplementedError('W15-G2: VAN verifyWebhookSignature requires real HMAC implementation');
   }
 }

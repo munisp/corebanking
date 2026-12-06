@@ -625,16 +625,8 @@ func (s *SatelliteIntegrationService) AnalyzeFarm(ctx context.Context, farmID st
 	// Get NDVI data from Sentinel
 	ndviData, err := s.GetNDVIFromSentinel(ctx, bbox, startDate, endDate)
 	if err != nil {
-		// Fall back to mock data if API fails
-		ndviData = &SentinelNDVIResponse{
-			NDVIMean:      0.55 + (float64(time.Now().UnixNano()%100) / 500),
-			NDVIMin:       0.30,
-			NDVIMax:       0.75,
-			NDVIStdDev:    0.12,
-			CloudCoverage: 18.0,
-			CaptureDate:   endDate,
-			Source:        "Sentinel-2-L2A-Fallback",
-		}
+		// W15-G2: Never fall back to fabricated data. Satellite data is required.
+		return nil, fmt.Errorf("satellite data unavailable: %w", err)
 	}
 
 	// Calculate area verification
@@ -651,25 +643,22 @@ func (s *SatelliteIntegrationService) AnalyzeFarm(ctx context.Context, farmID st
 		areaVerification.Status = "FLAGGED"
 	}
 
-	// Crop classification (simplified)
+	// W15-G2: Crop classification and risk assessment require real ML models
+	// or external API integration. Hardcoded values removed.
 	cropClass := &CropClassResult{
-		DeclaredCrop: "MAIZE",
-		DetectedCrop: "MAIZE",
-		Confidence:   85.5,
-		MatchStatus:  "MATCH",
-		Alternatives: []CropProbability{
-			{CropType: "SORGHUM", Probability: 10.2},
-			{CropType: "MILLET", Probability: 4.3},
-		},
+		DeclaredCrop: "UNKNOWN",
+		DetectedCrop: "UNKNOWN",
+		Confidence:   0.0,
+		MatchStatus:  "UNKNOWN",
+		Alternatives: []CropProbability{},
 	}
 
-	// Risk assessment based on NDVI
 	riskAssessment := &RiskAssessment{
-		OverallRisk: "LOW",
-		DroughtRisk: 15.0,
-		FloodRisk:   8.0,
-		PestRisk:    12.0,
-		YieldRisk:   20.0,
+		OverallRisk: "UNKNOWN",
+		DroughtRisk: 0.0,
+		FloodRisk:   0.0,
+		PestRisk:    0.0,
+		YieldRisk:   0.0,
 	}
 
 	if ndviData.NDVIMean < 0.4 {

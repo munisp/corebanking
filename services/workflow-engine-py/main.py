@@ -167,6 +167,19 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
+        # W15-G3: workflows table
+        cur.execute("""CREATE TABLE IF NOT EXISTS workflows (
+            id VARCHAR(64) PRIMARY KEY,
+            name VARCHAR(191) NOT NULL DEFAULT 'Unnamed Workflow',
+            status VARCHAR(32) NOT NULL DEFAULT 'draft',
+            stage VARCHAR(64) NOT NULL DEFAULT 'origination',
+            tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+            data JSONB DEFAULT '{}',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_workflows_tenant ON workflows(tenant_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_workflows_status ON workflows(status, created_at DESC)")
     conn.commit()
     logger.info("Schema initialized")
 
@@ -377,6 +390,69 @@ def delete_record(record_id: str):
             ("service_configs.deleted", record_id, payload)
         )
     conn.commit()
+
+# W15-G3: backend-missing remediation — workflow routes
+@app.get("/v1/workflows", dependencies=[Depends(require_permify("workflow_definition", "view"))])
+def list_workflows(x_tenant_id: Optional[str] = Header(None)):
+    conn = get_db()
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        if x_tenant_id:
+            cur.execute("SELECT id, name, status, stage, created_at FROM workflows WHERE tenant_id = %s ORDER BY created_at DESC LIMIT 100", (x_tenant_id,))
+        else:
+            cur.execute("SELECT id, name, status, stage, created_at FROM workflows ORDER BY created_at DESC LIMIT 100")
+        rows = cur.fetchall()
+    items = [{"id": str(r["id"]), "name": r["name"], "status": r["status"], "stage": r["stage"], "created_at": r["created_at"].isoformat() if r["created_at"] else None} for r in rows]
+    return {"workflows": items, "total": len(items)}
+
+@app.get("/v1/workflows/{workflow_id}", dependencies=[Depends(require_permify("workflow_definition", "view"))])
+def get_workflow(workflow_id: str):
+    conn = get_db()
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT id, name, status, stage, data, created_at, updated_at FROM workflows WHERE id = %s", (workflow_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return {"id": str(row["id"]), "name": row["name"], "status": row["status"], "stage": row["stage"], "data": row["data"], "created_at": row["created_at"].isoformat() if row["created_at"] else None, "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None}
+
+@app.post("/v1/workflows", status_code=201, dependencies=[Depends(require_permify("workflow_definition", "create"))])
+def create_workflow(body: dict = Body(...), x_tenant_id: Optional[str] = Header(None)):
+    workflow_id = str(uuid.uuid4())
+    name = body.get("name", "Unnamed Workflow")
+    status = body.get("status", "draft")
+    stage = body.get("stage", "origination")
+    tenant_id = x_tenant_id or body.get("tenant_id", "default")
+    data = json.dumps(body.get("data", {}))
+    conn = get_db()
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO workflows (id, name, status, stage, tenant_id, data, created_at, updated_at) VALUES (%s, %s, %s, %s, %s, %s::jsonb, NOW(), NOW())",
+            (workflow_id, name, status, stage, tenant_id, data)
+        )
+        cur.execute(
+            "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+            ("workflow.created", workflow_id, json.dumps({"id": workflow_id, "name": name, "status": status}))
+        )
+    conn.commit()
+    return {"id": workflow_id, "name": name, "status": status, "message": "Workflow created"}
+
+@app.post("/v1/workflows/{workflow_id}/advance", dependencies=[Depends(require_permify("workflow_definition", "update"))])
+def advance_workflow(workflow_id: str, body: dict = Body(default={})):
+    conn = get_db()
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT id, status, stage FROM workflows WHERE id = %s", (workflow_id,))
+        row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    new_stage = body.get("stage", "next")
+    new_status = body.get("status", row["status"])
+    with conn.cursor() as cur:
+        cur.execute("UPDATE workflows SET stage = %s, status = %s, updated_at = NOW() WHERE id = %s", (new_stage, new_status, workflow_id))
+        cur.execute(
+            "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+            ("workflow.advanced", workflow_id, json.dumps({"id": workflow_id, "stage": new_stage, "status": new_status}))
+        )
+    conn.commit()
+    return {"id": workflow_id, "stage": new_stage, "status": new_status, "message": "Workflow advanced"}
 
 # --- Security Headers ---
 def add_security_headers(handler):

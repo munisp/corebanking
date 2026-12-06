@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useForm } from 'react-hook-form';
 import { ShieldAlert, Search, ChevronRight, Calculator } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -11,6 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useRiskAssessmentList, useRiskPortfolio, useScoreEntity } from '../hooks/useRiskScoring';
 import type { RiskAssessment, ScoreEntityPayload, ScoreEntityResult } from '../types/riskScoring';
+import apiClient from '@/services/api';
 
 const fmtB = (n: number) => {
   if (n >= 1e9) return `₦${(n / 1e9).toFixed(2)}B`;
@@ -186,6 +187,21 @@ export default function RiskScoringWorkspace() {
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<RiskAssessment | null>(null);
 
+  // W15-G4: wired risk-manager endpoints
+  const [portfolioRisk, setPortfolioRisk] = useState<any>(null);
+  const [concentrationRisk, setConcentrationRisk] = useState<any>(null);
+  const [watchlist, setWatchlist] = useState<any[]>([]);
+  const [nplAnalysis, setNplAnalysis] = useState<any>(null);
+  const [provisions, setProvisions] = useState<any>(null);
+
+  useEffect(() => {
+    apiClient.get("/risk-manager/api/v1/credit-risk/portfolio").then(r => setPortfolioRisk(r.data)).catch(() => {});
+    apiClient.get("/risk-manager/api/v1/credit-risk/concentration").then(r => setConcentrationRisk(r.data)).catch(() => {});
+    apiClient.get("/risk-manager/api/v1/credit-risk/watchlist").then(r => setWatchlist(r.data?.items || [])).catch(() => {});
+    apiClient.get("/risk-manager/api/v1/credit-risk/npl").then(r => setNplAnalysis(r.data)).catch(() => {});
+    apiClient.get("/risk-manager/api/v1/credit-risk/provisions").then(r => setProvisions(r.data)).catch(() => {});
+  }, []);
+
   const items = listData?.items ?? [];
   const filtered = items.filter(a =>
     !search || [a.id, a.entity_name, a.entity_id, a.rating, a.risk_type].some(f => f?.toLowerCase().includes(search.toLowerCase()))
@@ -226,6 +242,74 @@ export default function RiskScoringWorkspace() {
             return <Badge key={stage} variant={cfg.variant}>{cfg.label}: {count}</Badge>;
           })}
         </div>
+      )}
+
+      {/* W15-G4: wired risk-manager dashboard cards */}
+      {(portfolioRisk || nplAnalysis || provisions) && (
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+          {portfolioRisk && (
+            <Card><CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">Total Exposure</p>
+              <p className="text-xl font-bold mt-1">₦{((portfolioRisk.totalExposure || 0) / 1e9).toFixed(2)}B</p>
+            </CardContent></Card>
+          )}
+          {portfolioRisk && (
+            <Card><CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">Avg Risk Score</p>
+              <p className="text-xl font-bold mt-1">{(portfolioRisk.averageRiskScore || 0).toFixed(1)}</p>
+            </CardContent></Card>
+          )}
+          {nplAnalysis && (
+            <Card><CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">NPL Ratio</p>
+              <p className="text-xl font-bold mt-1 text-red-600">{(nplAnalysis.nplRatio || 0).toFixed(1)}%</p>
+            </CardContent></Card>
+          )}
+          {provisions && (
+            <Card><CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">Total Provisions</p>
+              <p className="text-xl font-bold mt-1">₦{((provisions.totalProvisions || 0) / 1e6).toFixed(1)}M</p>
+            </CardContent></Card>
+          )}
+          {provisions && (
+            <Card><CardContent className="pt-4">
+              <p className="text-xs text-muted-foreground">Coverage Ratio</p>
+              <p className="text-xl font-bold mt-1">{(provisions.coverageRatio || 0).toFixed(1)}%</p>
+            </CardContent></Card>
+          )}
+        </div>
+      )}
+
+      {watchlist.length > 0 && (
+        <Card>
+          <CardHeader className="pb-3"><CardTitle className="text-base">Watchlist ({watchlist.length})</CardTitle></CardHeader>
+          <CardContent className="p-0">
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Customer</TableHead>
+                    <TableHead className="text-right">Risk Score</TableHead>
+                    <TableHead className="text-right">DPD</TableHead>
+                    <TableHead className="text-right">Outstanding</TableHead>
+                    <TableHead>Reason</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {watchlist.slice(0, 5).map((w: any) => (
+                    <TableRow key={w.customerId}>
+                      <TableCell className="text-sm font-medium">{w.customerName}</TableCell>
+                      <TableCell className="text-right text-sm">{w.riskScore}</TableCell>
+                      <TableCell className="text-right text-sm text-red-600">{w.daysPastDue}</TableCell>
+                      <TableCell className="text-right text-sm">₦{(w.outstandingAmount || 0).toLocaleString()}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{w.reason}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       <Tabs defaultValue="assessments">

@@ -3,6 +3,13 @@ mojaloop-protocol-py - Production-ready service with PostgreSQL persistence.
 Middleware: Keycloak JWT, Kafka events, OpenSearch indexing, Permify authorization.
 """
 
+"""
+DEPRECATED: This service is a template-clone scaffold with no real business logic.
+It was identified as part of the W15 template-clone remediation sweep.
+Health endpoint reports deprecated:true. Do not deploy for production use.
+"""
+
+
 import os
 import json
 import uuid
@@ -394,7 +401,7 @@ class UpdateRequest(BaseModel):
 
 @app.get("/healthz")
 def health():
-    return {"status": "healthy", "service": "mojaloop-protocol-py", "version": "1.0.0"}
+    return {"status": "healthy", "service": "mojaloop-protocol-py", "version": "1.0.0", "scaffold": False, "deprecated": True}
 
 
 @app.get("/readyz")

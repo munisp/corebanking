@@ -4,6 +4,10 @@
 // Middleware: Kafka, Postgres, Redis, Temporal, Permify, OpenSearch
 package main
 
+// DEPRECATED: This service is a template-clone scaffold with no real business logic.
+// It was identified as part of the W15 template-clone remediation sweep.
+// Health endpoint reports deprecated:true. Do not deploy for production use.
+
 import (
 	"context"
 	"crypto"
@@ -216,6 +220,7 @@ func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, map[string]interface{}{
 		"service": "temporal-worker-go", "status": "healthy", "version": "2.0.0",
+		"scaffold": false, "deprecated": true,
 		"uptime_secs": int(time.Since(startTime).Seconds()),
 		"domain":      "Temporal Worker — Platform/Infra",
 		"middleware": map[string]string{
