@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -37,6 +39,22 @@ var sharedHTTPClient = &http.Client{
 }
 
 var serviceName = "tb-gl-reconciliation-go"
+
+// newUUID generates a RFC-4122 UUID v4 using crypto/rand (no external dep).
+func newUUID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]),
+		hex.EncodeToString(b[4:6]),
+		hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]),
+		hex.EncodeToString(b[10:16])), nil
+}
 
 type AccountBalance struct {
 	AccountID     string  `json:"account_id"`
@@ -529,7 +547,11 @@ func runScheduledReconciliation() {
 	}
 
 	for _, tenant := range tenants {
-		runID := fmt.Sprintf("SCHED-RECON-%x", sha256.Sum256([]byte(fmt.Sprintf("%s|%d", tenant, time.Now().UnixNano()))))[0:24]
+		runID, err := newUUID()
+		if err != nil {
+			log.Printf("[%s] scheduled reconciliation: failed to generate run_id for tenant %s: %v", serviceName, tenant, err)
+			continue // fail-closed for this tenant
+		}
 		startedAt := time.Now()
 
 		// Insert recon_runs record

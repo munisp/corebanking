@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	_ "github.com/lib/pq"
 )
 
 // sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
@@ -31,6 +34,8 @@ var sharedHTTPClient = &http.Client{
 }
 
 var startTime = time.Now()
+
+var db *sql.DB
 
 func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -58,11 +63,43 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleList(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"records": []map[string]interface{}{
-		{"id": "AML-001", "type": "suspicious_activity", "riskScore": 87, "customer": "ENTITY-A", "status": "under_investigation", "flaggedAt": "2026-05-09T10:00:00Z"},
-		{"id": "AML-002", "type": "threshold_breach", "riskScore": 92, "customer": "ENTITY-B", "status": "escalated", "amount": 15000000, "flaggedAt": "2026-05-09T11:00:00Z"},
-		{"id": "AML-003", "type": "pattern_detected", "riskScore": 75, "customer": "ENTITY-C", "status": "cleared", "pattern": "structuring", "flaggedAt": "2026-05-08T14:00:00Z"},
-	}, "total": 3, "domain": "Sar Filing Engine"})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	rows, err := db.Query("SELECT id, alert_type, risk_score, customer, status, flagged_at, amount, pattern FROM sar_alerts ORDER BY flagged_at DESC LIMIT 100")
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var records []map[string]interface{}
+	for rows.Next() {
+		var id, alertType, customer, status, flaggedAt string
+		var riskScore int
+		var amount sql.NullFloat64
+		var pattern sql.NullString
+		if err := rows.Scan(&id, &alertType, &riskScore, &customer, &status, &flaggedAt, &amount, &pattern); err != nil {
+			continue
+		}
+		rec := map[string]interface{}{
+			"id":        id,
+			"type":      alertType,
+			"riskScore": riskScore,
+			"customer":  customer,
+			"status":    status,
+			"flaggedAt": flaggedAt,
+		}
+		if amount.Valid {
+			rec["amount"] = amount.Float64
+		}
+		if pattern.Valid {
+			rec["pattern"] = pattern.String
+		}
+		records = append(records, rec)
+	}
+	respondJSON(w, 200, map[string]interface{}{"records": records, "total": len(records), "domain": "Sar Filing Engine"})
 }
 
 func handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +116,33 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleStats(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"totalAlerts": 4521, "pendingReview": 342, "escalated": 28, "cleared": 3891, "filingsPending": 12, "avgResolutionHours": 4.5})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	var totalAlerts, pendingReview, escalated, cleared, filingsPending int64
+	var avgResolutionHours sql.NullFloat64
+	err := db.QueryRow(`
+		SELECT COUNT(*),
+			COUNT(*) FILTER (WHERE status = 'under_investigation'),
+			COUNT(*) FILTER (WHERE status = 'escalated'),
+			COUNT(*) FILTER (WHERE status = 'cleared'),
+			COUNT(*) FILTER (WHERE status = 'filing_pending'),
+			COALESCE(AVG(EXTRACT(EPOCH FROM (resolved_at - flagged_at))/3600), 0)
+		FROM sar_alerts
+	`).Scan(&totalAlerts, &pendingReview, &escalated, &cleared, &filingsPending, &avgResolutionHours)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	avg := 0.0
+	if avgResolutionHours.Valid {
+		avg = avgResolutionHours.Float64
+	}
+	respondJSON(w, 200, map[string]interface{}{
+		"totalAlerts": totalAlerts, "pendingReview": pendingReview, "escalated": escalated,
+		"cleared": cleared, "filingsPending": filingsPending, "avgResolutionHours": avg,
+	})
 }
 
 // ── MIDDLEWARE: JWT Validation (JWKS / RS256, fail-closed) ──────────────────
@@ -255,8 +318,55 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func initDB() {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		log.Printf("[sar-filing-engine-go] DATABASE_URL not set — DB endpoints will fail")
+		return
+	}
+	var err error
+	db, err = sql.Open("postgres", dbURL)
+	if err != nil {
+		log.Printf("[sar-filing-engine-go] DB open failed: %v", err)
+		return
+	}
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(time.Minute * 5)
+
+	if err := db.Ping(); err != nil {
+		log.Printf("[sar-filing-engine-go] DB ping failed: %v", err)
+		return
+	}
+
+	ddls := []string{
+		`CREATE TABLE IF NOT EXISTS sar_alerts (
+			id TEXT PRIMARY KEY,
+			alert_type TEXT NOT NULL,
+			risk_score INTEGER NOT NULL DEFAULT 0,
+			customer TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'under_investigation',
+			flagged_at TIMESTAMPTZ DEFAULT NOW(),
+			resolved_at TIMESTAMPTZ,
+			amount DOUBLE PRECISION,
+			pattern TEXT,
+			tenant_id TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sar_status ON sar_alerts(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_sar_tenant ON sar_alerts(tenant_id)`,
+	}
+	for _, ddl := range ddls {
+		if _, err := db.Exec(ddl); err != nil {
+			log.Printf("[sar-filing-engine-go] schema init failed: %v", err)
+			return
+		}
+	}
+	log.Printf("[sar-filing-engine-go] DB initialized")
+}
+
 func main() {
 	startJWKSRefresh()
+	initDB()
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -310,6 +420,18 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	if db == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"ready":false,"service":"sar-filing-engine-go","error":"db_not_initialized"}`)
+		return
+	}
+	if err := db.Ping(); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"ready":false,"service":"sar-filing-engine-go","error":"db_ping_failed","detail":%q}`, err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	fmt.Fprintf(w, `{"ready":true,"service":"sar-filing-engine-go"}`)

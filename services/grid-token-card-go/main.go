@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	_ "github.com/lib/pq"
 )
 
 // sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
@@ -31,6 +34,9 @@ var sharedHTTPClient = &http.Client{
 }
 
 var startTime = time.Now()
+
+// Global DB handle (initialised at boot; nil when DATABASE_URL is missing/invalid).
+var db *sql.DB
 
 func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -57,12 +63,60 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func tenantFromRequest(r *http.Request) string {
+	// Verified tenant from JWT middleware (X-Tenant-ID is stamped by jwtAuthMiddleware).
+	if t := r.Header.Get("X-Tenant-ID"); t != "" {
+		return t
+	}
+	if t := r.Header.Get("x-tenant-id"); t != "" {
+		return t
+	}
+	return "platform"
+}
+
 func handleList(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"records": []map[string]interface{}{
-		{"id": "REC-001", "type": "active", "status": "operational", "createdAt": "2026-05-09T10:00:00Z", "metadata": map[string]interface{}{"domain": "Grid Token Card", "version": "2.0.0"}},
-		{"id": "REC-002", "type": "pending", "status": "under_review", "createdAt": "2026-05-09T11:00:00Z"},
-		{"id": "REC-003", "type": "completed", "status": "archived", "createdAt": "2026-05-08T14:00:00Z", "completedAt": "2026-05-09T09:00:00Z"},
-	}, "total": 3, "domain": "Grid Token Card"})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	tenantID := tenantFromRequest(r)
+	rows, err := db.Query(
+		"SELECT id, type, status, created_at, completed_at, metadata FROM grid_token_card_records WHERE tenant_id = $1 ORDER BY created_at DESC",
+		tenantID,
+	)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var records []map[string]interface{}
+	for rows.Next() {
+		var id, typ, status string
+		var createdAt time.Time
+		var completedAt sql.NullTime
+		var meta sql.NullString
+		if err := rows.Scan(&id, &typ, &status, &createdAt, &completedAt, &meta); err != nil {
+			continue
+		}
+		rec := map[string]interface{}{
+			"id":        id,
+			"type":      typ,
+			"status":    status,
+			"createdAt": createdAt.Format(time.RFC3339),
+		}
+		if completedAt.Valid {
+			rec["completedAt"] = completedAt.Time.Format(time.RFC3339)
+		}
+		if meta.Valid && meta.String != "" {
+			var m map[string]interface{}
+			if json.Unmarshal([]byte(meta.String), &m) == nil {
+				rec["metadata"] = m
+			}
+		}
+		records = append(records, rec)
+	}
+	respondJSON(w, 200, map[string]interface{}{"records": records, "total": len(records), "domain": "Grid Token Card"})
 }
 
 func handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -70,16 +124,52 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 405, map[string]string{"error": "POST required"})
 		return
 	}
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": "postgres not connected"})
+		return
+	}
 	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	body["id"] = "REC-NEW-001"
-	body["status"] = "created"
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	tenantID := tenantFromRequest(r)
+	id := fmt.Sprintf("REC-%d", time.Now().Unix())
+	status := "created"
+	typ, _ := body["type"].(string)
+	if typ == "" {
+		typ = "active"
+	}
+	metaBytes, _ := json.Marshal(body)
+	_, err := db.Exec(
+		"INSERT INTO grid_token_card_records (id, type, status, tenant_id, metadata) VALUES ($1, $2, $3, $4, $5)",
+		id, typ, status, tenantID, string(metaBytes),
+	)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": err.Error()})
+		return
+	}
+	body["id"] = id
+	body["status"] = status
 	body["createdAt"] = time.Now().Format(time.RFC3339)
 	respondJSON(w, 201, map[string]interface{}{"created": true, "record": body})
 }
 
 func handleStats(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"total": 1247, "active": 1100, "pending": 120, "archived": 27, "lastUpdated": "2026-05-09T15:00:00Z"})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	tenantID := tenantFromRequest(r)
+	var total, active, pending, archived int64
+	_ = db.QueryRow("SELECT COUNT(*) FROM grid_token_card_records WHERE tenant_id = $1", tenantID).Scan(&total)
+	_ = db.QueryRow("SELECT COUNT(*) FROM grid_token_card_records WHERE tenant_id = $1 AND status = 'active'", tenantID).Scan(&active)
+	_ = db.QueryRow("SELECT COUNT(*) FROM grid_token_card_records WHERE tenant_id = $1 AND status = 'pending'", tenantID).Scan(&pending)
+	_ = db.QueryRow("SELECT COUNT(*) FROM grid_token_card_records WHERE tenant_id = $1 AND status = 'archived'", tenantID).Scan(&archived)
+	respondJSON(w, 200, map[string]interface{}{
+		"total": total, "active": active, "pending": pending, "archived": archived,
+		"lastUpdated": time.Now().Format(time.RFC3339),
+	})
 }
 
 // ── MIDDLEWARE: JWT Validation (JWKS / RS256, fail-closed) ──────────────────
@@ -255,8 +345,55 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func initDatabase() {
+	connStr := os.Getenv("DATABASE_URL")
+	if connStr == "" {
+		log.Println("[grid-token-card-go] DATABASE_URL not set — DB endpoints will fail closed")
+		return
+	}
+	var err error
+	db, err = sql.Open("postgres", connStr)
+	if err != nil {
+		log.Printf("[grid-token-card-go] Failed to open database: %v", err)
+		return
+	}
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	if err := db.Ping(); err != nil {
+		log.Printf("[grid-token-card-go] Failed to ping database: %v", err)
+		db.Close()
+		db = nil
+		return
+	}
+	initTables(db)
+	log.Println("[grid-token-card-go] Database connected successfully")
+}
+
+func initTables(db *sql.DB) {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS grid_token_card_records (
+		id VARCHAR(50) PRIMARY KEY,
+		type VARCHAR(50) NOT NULL DEFAULT 'active',
+		status VARCHAR(50) NOT NULL DEFAULT 'created',
+		tenant_id VARCHAR(50) NOT NULL DEFAULT 'platform',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		completed_at TIMESTAMPTZ,
+		metadata JSONB
+	)`)
+	if err != nil {
+		log.Printf("[grid-token-card-go] Error creating table: %v", err)
+		return
+	}
+	_, err = db.Exec("CREATE INDEX IF NOT EXISTS idx_gtcr_tenant ON grid_token_card_records(tenant_id)")
+	if err != nil {
+		log.Printf("[grid-token-card-go] Error creating index: %v", err)
+	}
+	log.Println("[grid-token-card-go] Database tables initialized")
+}
+
 func main() {
 	startJWKSRefresh()
+	initDatabase()
 
 	port := os.Getenv("PORT")
 	if port == "" {

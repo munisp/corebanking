@@ -681,6 +681,41 @@ func handlePostJournal(w http.ResponseWriter, r *http.Request) {
 	journalIDSum := sha256.Sum256([]byte("54bank/journal-posting/" + idBasis))
 	journalID := fmt.Sprintf("JRN-%x", journalIDSum[:16])
 
+	// Period lock check BEFORE posting to TB: fail fast with 423 and
+	// never touch TigerBeetle when the posting period is locked.
+	postingDate := req.PostingDate
+	if postingDate == "" {
+		postingDate = time.Now().UTC().Format("2006-01-02")
+	}
+	period := periodFromDate(postingDate)
+	if db != nil {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil {
+			log.Printf("[%s] period lock pre-check tx begin failed: %v", serviceName, err)
+			w.WriteHeader(500)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "period_lock_check_failed", "journalId": journalID})
+			return
+		}
+		locked, lockedBy, err := isPeriodLocked(tx, req.TenantID, period)
+		tx.Rollback()
+		if err != nil {
+			log.Printf("[%s] period lock pre-check failed: %v", serviceName, err)
+			w.WriteHeader(500)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "period_lock_check_failed", "journalId": journalID})
+			return
+		}
+		if locked {
+			w.WriteHeader(423)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":     "period_locked",
+				"detail":    fmt.Sprintf("posting period %s is locked by %s", period, lockedBy),
+				"period":    period,
+				"locked_by": lockedBy,
+			})
+			return
+		}
+	}
+
 	// transferIDForLeg derives the TigerBeetle transfer ID for leg i from the
 	// journal ID (sha256 of journalID + leg index) — deterministic, so retries
 	// yield TransferExists instead of duplicates.
@@ -775,30 +810,8 @@ func handlePostJournal(w http.ResponseWriter, r *http.Request) {
 		}
 		defer tx.Rollback()
 
-		// Period lock check: reject postings whose posting_date falls in a locked period.
-		// Checked in the same TX as the insert (fail-closed).
-		postingDate := req.PostingDate
-		if postingDate == "" {
-			postingDate = time.Now().UTC().Format("2006-01-02")
-		}
-		period := periodFromDate(postingDate)
-		locked, lockedBy, err := isPeriodLocked(tx, req.TenantID, period)
-		if err != nil {
-			log.Printf("[%s] period lock check failed (ledger posting DID commit): %v", serviceName, err)
-			w.WriteHeader(500)
-			json.NewEncoder(w).Encode(map[string]interface{}{"error": "journal_persist_failed", "journalId": journalID})
-			return
-		}
-		if locked {
-			w.WriteHeader(423)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":     "period_locked",
-				"detail":    fmt.Sprintf("posting period %s is locked by %s", period, lockedBy),
-				"period":    period,
-				"locked_by": lockedBy,
-			})
-			return
-		}
+		// Period lock was already validated before TigerBeetle posting;
+		// this tx only persists the audit record and outbox event.
 
 		if _, err := tx.ExecContext(r.Context(),
 			`INSERT INTO journal_postings (journal_id, tenant_id, transaction_ref, narration, currency, total_amount, leg_count, posting_date, payload)

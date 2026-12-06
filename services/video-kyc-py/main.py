@@ -9,6 +9,10 @@ import json, os
 import os
 import json
 
+import psycopg2
+import psycopg2.pool
+import threading
+
 def _require_env(name):
     """Fail-fast required environment variable (finding R3-NEW-3).
 
@@ -41,10 +45,70 @@ def middleware_config():
         "lakehouse": {"url": os.getenv("LAKEHOUSE_URL", "http://localhost:8181")},
     }
 
-SEED_DATA = [
-    {"id": "VIDEO-KYC-PY-001", "name": "Sample record 1", "status": "active", "createdAt": "2026-05-12T10:00:00Z"},
-    {"id": "VIDEO-KYC-PY-002", "name": "Sample record 2", "status": "pending", "createdAt": "2026-05-12T11:00:00Z"},
-]
+DATABASE_URL = _require_env("DATABASE_URL")
+
+_db_pool = None
+_db_pool_lock = threading.Lock()
+
+def _get_db_pool():
+    global _db_pool
+    if _db_pool is None or _db_pool.closed:
+        with _db_pool_lock:
+            if _db_pool is None or _db_pool.closed:
+                _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 10, DATABASE_URL)
+    return _db_pool
+
+def get_db():
+    raw = _get_db_pool().getconn()
+    raw.autocommit = False
+    return raw
+
+def release_db(conn):
+    if conn:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            _get_db_pool().putconn(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+def init_schema():
+    try:
+        conn = get_db()
+    except Exception as e:
+        print(f"[video-kyc-py] DB unavailable during schema init: {e}")
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS video_kyc_sessions (
+                id VARCHAR(50) PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                status VARCHAR(50) NOT NULL DEFAULT 'pending',
+                tenant_id VARCHAR(50) NOT NULL DEFAULT 'platform',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_vks_tenant ON video_kyc_sessions(tenant_id)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS outbox (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                event_type VARCHAR(64) NOT NULL,
+                aggregate_id VARCHAR(128) NOT NULL,
+                payload JSONB NOT NULL,
+                published BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+        conn.commit()
+    except Exception as e:
+        print(f"[video-kyc-py] Schema init failed: {e}")
+        conn.rollback()
+    finally:
+        release_db(conn)
+
+init_schema()
 
 # --- Canonical JWT validation (ported from services/shared/auth/jwt_validation.py; stdlib-only) ---
 # RS256 via Keycloak JWKS (fetched with a 5s timeout + TTL cache) when KEYCLOAK_JWKS_URL
@@ -184,6 +248,11 @@ def validate_jwt(headers):
     return payload, None
 
 
+def _get_tenant_id(headers):
+    """Extract tenant_id from verified claims or gateway header."""
+    return headers.get("X-Tenant-Id", headers.get("x-tenant-id", "platform"))
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
 
@@ -197,7 +266,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self._json({"status": "healthy", "service": "video-kyc-py", "version": "1.0.0", "middleware": middleware_config()})
         elif self.path.startswith("/api/"):
-            self._json({"items": SEED_DATA, "total": len(SEED_DATA)})
+            tenant_id = _get_tenant_id(dict(self.headers))
+            try:
+                conn = get_db()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT id, name, status, created_at FROM video_kyc_sessions WHERE tenant_id = %s ORDER BY created_at DESC",
+                            (tenant_id,)
+                        )
+                        rows = cur.fetchall()
+                        items = []
+                        for row in rows:
+                            items.append({
+                                "id": row[0],
+                                "name": row[1],
+                                "status": row[2],
+                                "createdAt": row[3].isoformat() if row[3] else None,
+                            })
+                        self._json({"items": items, "total": len(items)})
+                finally:
+                    release_db(conn)
+            except Exception as e:
+                self._json({"error": "database_unavailable", "detail": str(e)}, code=503)
         else:
             self._json({"error": "not found"}, 404)
     def do_POST(self):

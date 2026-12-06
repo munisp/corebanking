@@ -9,7 +9,7 @@ use actix_web::{web, App, HttpServer, HttpResponse, middleware};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::env;
-use std::sync::Mutex;
+// use std::sync::Mutex; // removed: no in-memory fallback
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use uuid::Uuid;
 use chrono::{Utc, DateTime};
@@ -36,9 +36,8 @@ struct CreateRequest {
 }
 
 struct AppState {
-    records: Mutex<Vec<serde_json::Value>>,
     db_url: Option<String>,
-    db_client: Option<std::sync::Arc<tokio_postgres::Client>>,
+    db_client: std::sync::Arc<tokio_postgres::Client>,
     http_client: reqwest::Client,
 }
 
@@ -202,15 +201,7 @@ async fn process_batch(
     // MN-18: durable per-leg persistence is MANDATORY for money movement —
     // refuse to process a batch without Postgres (fail-closed; previously the
     // batch would execute with only an in-memory summary).
-    let db = match &state.db_client {
-        Some(c) => c.clone(),
-        None => {
-            return HttpResponse::ServiceUnavailable().json(json!({
-                "error": "batch_store_unavailable",
-                "detail": "postgres not connected; refusing to execute a money batch without durable per-leg persistence"
-            }));
-        }
-    };
+    let db = state.db_client.clone();
 
     // MN-18: batch-level maker-checker gate (F7-08 structuring bypass: a
     // ₦50M batch of ₦900k legs never triggered maker-checker). Batches whose
@@ -397,15 +388,7 @@ async fn retry_failed(
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "transfer", "create").await { return resp; } // W12-B5D1
     let batch_id = path.into_inner();
-    let db = match &state.db_client {
-        Some(c) => c.clone(),
-        None => {
-            return HttpResponse::ServiceUnavailable().json(json!({
-                "error": "batch_store_unavailable",
-                "detail": "postgres not connected"
-            }));
-        }
-    };
+    let db = state.db_client.clone();
 
     // The batch must exist — 404 otherwise (no hash-fiction fallback).
     match db.query_opt("SELECT batch_id FROM batches WHERE batch_id = $1", &[&batch_id]).await {
@@ -554,14 +537,7 @@ async fn get_batch(
 ) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     let batch_id = path.into_inner();
-    let db = match &state.db_client {
-        Some(c) => c.clone(),
-        None => {
-            return HttpResponse::ServiceUnavailable().json(json!({
-                "error": "batch_store_unavailable", "detail": "postgres not connected"
-            }));
-        }
-    };
+    let db = state.db_client.clone();
     match db.query_opt(
         "SELECT batch_id, tenant_id, total, succeeded, failed, total_amount_kobo, status, COALESCE(approval_id,''), created_at::text, updated_at::text FROM batches WHERE batch_id = $1",
         &[&batch_id],
@@ -634,14 +610,7 @@ async fn batch_status(req: actix_web::HttpRequest, state: web::Data<AppState>, b
             }));
         }
     };
-    let db = match &state.db_client {
-        Some(c) => c.clone(),
-        None => {
-            return HttpResponse::ServiceUnavailable().json(json!({
-                "error": "batch_store_unavailable", "detail": "postgres not connected"
-            }));
-        }
-    };
+    let db = state.db_client.clone();
     match db.query_opt(
         "SELECT batch_id, total, succeeded, failed, total_amount_kobo, status, updated_at::text FROM batches WHERE batch_id = $1",
         &[&batch_id],
@@ -690,43 +659,42 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let limit: usize = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
     let offset = (page - 1) * limit;
-    if let Some(ref client) = state.db_client {
-        match client.query(
-            "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-            &[&"bulk_payments_rs", &(limit as i64), &(offset as i64)]
-        ).await {
-            Ok(rows) => {
-                let items: Vec<serde_json::Value> = rows.iter().map(|r| {
-                    json!({
-                        "id": r.get::<_, String>(0),
-                        "service": r.get::<_, String>(1),
-                        "type": r.get::<_, String>(2),
-                        "status": r.get::<_, String>(3),
-                        "data": r.get::<_, String>(4),
-                    })
-                }).collect();
-                let total: i64 = client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"bulk_payments_rs"]).await.map(|r| r.get(0)).unwrap_or(0);
-                return HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}));
-            }
-            Err(e) => { eprintln!("DB query failed: {} — fallback to in-memory", e); }
+    let client = &state.db_client;
+    match client.query(
+        "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+        &[&"bulk_payments_rs", &(limit as i64), &(offset as i64)]
+    ).await {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows.iter().map(|r| {
+                json!({
+                    "id": r.get::<_, String>(0),
+                    "service": r.get::<_, String>(1),
+                    "type": r.get::<_, String>(2),
+                    "status": r.get::<_, String>(3),
+                    "data": r.get::<_, String>(4),
+                })
+            }).collect();
+            let total: i64 = match client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"bulk_payments_rs"]).await {
+                Ok(r) => r.get(0),
+                Err(e) => {
+                    return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+                }
+            };
+            HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}))
         }
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}))
     }
-    let records = state.records.lock().unwrap();
-    let total = records.len();
-    let items: Vec<&serde_json::Value> = records.iter().skip(offset).take(limit).collect();
-    HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "in-memory"}))
 }
 
 async fn stats(state: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Some(ref client) = state.db_client {
-        if let Ok(row) = client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"bulk_payments_rs"]).await {
+    match state.db_client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"bulk_payments_rs"]).await {
+        Ok(row) => {
             let total: i64 = row.get(0);
-            return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}));
+            HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}))
         }
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}))
     }
-    let records = state.records.lock().unwrap();
-    HttpResponse::Ok().json(json!({"total": records.len(), "service": env!("CARGO_PKG_NAME"), "source": "in-memory"}))
 }
 
 
@@ -1046,41 +1014,40 @@ fn requeue_audit_rows(buf: &std::sync::Arc<std::sync::Mutex<Vec<AuditRow>>>, fai
 }
 
 async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_json::Value) {
-    if let Some(ref client) = state.db_client {
-        let buf = W11_AUDIT_BUF.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-        let id = format!("{}_{}_{}", "bulk_payments_rs", endpoint, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let svc_name = String::from("bulk-payments-rs");
-        let status = String::from("active");
-        let data_str = serde_json::to_string(data).unwrap_or_default();
-        if !W11_FLUSH_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let client = client.clone();
-            let buf = buf.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-                loop {
-                    tick.tick().await;
-                    let rows: Vec<(String, String, String, String, String)> = {
-                        let mut b = buf.lock().unwrap();
-                        if b.is_empty() { continue; }
-                        std::mem::take(&mut *b)
-                    };
-                    let failed = flush_audit_rows(&client, rows).await;
-                    requeue_audit_rows(&buf, failed);
-                }
-            });
-        }
-        let mut b = buf.lock().unwrap();
-        b.push((id, svc_name, endpoint.to_string(), status, data_str));
-        if b.len() >= 100 {
-            let rows = std::mem::take(&mut *b);
-            drop(b);
-            let client = client.clone();
-            let buf = buf.clone();
-            tokio::spawn(async move {
+    let client = &state.db_client;
+    let buf = W11_AUDIT_BUF.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let id = format!("{}_{}_{}", "bulk_payments_rs", endpoint, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let svc_name = String::from("bulk-payments-rs");
+    let status = String::from("active");
+    let data_str = serde_json::to_string(data).unwrap_or_default();
+    if !W11_FLUSH_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let client = client.clone();
+        let buf = buf.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                let rows: Vec<(String, String, String, String, String)> = {
+                    let mut b = buf.lock().unwrap();
+                    if b.is_empty() { continue; }
+                    std::mem::take(&mut *b)
+                };
                 let failed = flush_audit_rows(&client, rows).await;
                 requeue_audit_rows(&buf, failed);
-            });
-        }
+            }
+        });
+    }
+    let mut b = buf.lock().unwrap();
+    b.push((id, svc_name, endpoint.to_string(), status, data_str));
+    if b.len() >= 100 {
+        let rows = std::mem::take(&mut *b);
+        drop(b);
+        let client = client.clone();
+        let buf = buf.clone();
+        tokio::spawn(async move {
+            let failed = flush_audit_rows(&client, rows).await;
+            requeue_audit_rows(&buf, failed);
+        });
     }
 }
 
@@ -1150,20 +1117,18 @@ async fn main() -> std::io::Result<()> {
         }
     };
     let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8130);
-    let db_client = if let Ok(url) = std::env::var("DATABASE_URL") {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), init_db(&url)).await {
-            Ok(Some(c)) => { println!("bulk-payments-rs: connected to Postgres"); Some(std::sync::Arc::new(c)) }
-            Ok(None) => { eprintln!("bulk-payments-rs: DB connect failed — in-memory fallback"); None }
-            Err(_) => { eprintln!("bulk-payments-rs: DB connect timed out — in-memory fallback"); None }
-        }
-    } else { None };
+    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let db_client = match tokio::time::timeout(std::time::Duration::from_secs(5), init_db(&db_url)).await {
+        Ok(Some(c)) => { println!("bulk-payments-rs: connected to Postgres"); std::sync::Arc::new(c) }
+        Ok(None) => { eprintln!("bulk-payments-rs: FATAL: DB connect failed — refusing to boot without durable store"); std::process::exit(1); }
+        Err(_) => { eprintln!("bulk-payments-rs: FATAL: DB connect timed out — refusing to boot without durable store"); std::process::exit(1); }
+    };
     let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client");
     let state = web::Data::new(AppState {
-        records: Mutex::new(Vec::new()),
-        db_url: std::env::var("DATABASE_URL").ok(),
+        db_url: Some(db_url),
         db_client,
         http_client,
     });
@@ -1249,41 +1214,33 @@ async fn create_record(state: web::Data<AppState>, body: web::Json<CreateRequest
     let status = body.status.clone().unwrap_or_else(|| "active".to_string());
     let tenant = body.tenant_id.clone().unwrap_or_default();
     let data_str = serde_json::to_string(&body.extra).unwrap_or_else(|_| "{}".to_string());
-    match &state.db_client {
-        Some(client) => {
-            match client.execute(
-                "INSERT INTO service_records (id, service, type, status, data) VALUES ($1,$2,$3,$4,$5::jsonb)",
-                &[&id, &"bulk_payments_rs", &"payment", &status, &data_str],
-            ).await {
-                Ok(_) => HttpResponse::Created().json(json!({"id": id, "status": status, "tenantId": tenant})),
-                Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
-            }
-        }
-        None => HttpResponse::ServiceUnavailable().json(json!({"error": "store_unavailable", "detail": "postgres not connected"})),
+    let client = &state.db_client;
+    match client.execute(
+        "INSERT INTO service_records (id, service, type, status, data) VALUES ($1,$2,$3,$4,$5::jsonb)",
+        &[&id, &"bulk_payments_rs", &"payment", &status, &data_str],
+    ).await {
+        Ok(_) => HttpResponse::Created().json(json!({"id": id, "status": status, "tenantId": tenant})),
+        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
     }
 }
 
 /// get_record — GET /api/v1/payments/{id}.
 async fn get_record(state: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
     let id = path.into_inner();
-    match &state.db_client {
-        Some(client) => {
-            match client.query_opt(
-                "SELECT id, type, status, data::text, created_at::text FROM service_records WHERE id = $1 AND service = $2",
-                &[&id, &"bulk_payments_rs"],
-            ).await {
-                Ok(Some(row)) => HttpResponse::Ok().json(json!({
-                    "id": row.get::<_, String>(0),
-                    "type": row.get::<_, String>(1),
-                    "status": row.get::<_, String>(2),
-                    "data": row.get::<_, String>(3),
-                    "createdAt": row.get::<_, String>(4),
-                })),
-                Ok(None) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
-                Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
-            }
-        }
-        None => HttpResponse::ServiceUnavailable().json(json!({"error": "store_unavailable", "detail": "postgres not connected"})),
+    let client = &state.db_client;
+    match client.query_opt(
+        "SELECT id, type, status, data::text, created_at::text FROM service_records WHERE id = $1 AND service = $2",
+        &[&id, &"bulk_payments_rs"],
+    ).await {
+        Ok(Some(row)) => HttpResponse::Ok().json(json!({
+            "id": row.get::<_, String>(0),
+            "type": row.get::<_, String>(1),
+            "status": row.get::<_, String>(2),
+            "data": row.get::<_, String>(3),
+            "createdAt": row.get::<_, String>(4),
+        })),
+        Ok(None) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
+        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
     }
 }
 
@@ -1319,18 +1276,14 @@ async fn update_record(state: web::Data<AppState>, path: web::Path<String>, body
     let id = path.into_inner();
     let status = body.status.clone().unwrap_or_else(|| "updated".to_string());
 
-    match &state.db_client {
-        Some(client) => {
-            match client.execute(
-                "UPDATE service_records SET status = $1, updated_at = NOW() WHERE id = $2 AND service = $3",
-                &[&status, &id, &"bulk_payments_rs"],
-            ).await {
-                Ok(0) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
-                Ok(_) => HttpResponse::Ok().json(json!({"id": id, "status": status})),
-                Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
-            }
-        }
-        None => HttpResponse::ServiceUnavailable().json(json!({"error": "store_unavailable", "detail": "postgres not connected"})),
+    let client = &state.db_client;
+    match client.execute(
+        "UPDATE service_records SET status = $1, updated_at = NOW() WHERE id = $2 AND service = $3",
+        &[&status, &id, &"bulk_payments_rs"],
+    ).await {
+        Ok(0) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
+        Ok(_) => HttpResponse::Ok().json(json!({"id": id, "status": status})),
+        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
     }
 }
 
@@ -1338,18 +1291,14 @@ async fn delete_record(state: web::Data<AppState>, path: web::Path<String>, req:
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "payment_order", "delete").await { return resp; } // W12-B5D1
     let id = path.into_inner();
-    match &state.db_client {
-        Some(client) => {
-            match client.execute(
-                "UPDATE service_records SET status = 'deleted', updated_at = NOW() WHERE id = $1 AND service = $2",
-                &[&id, &"bulk_payments_rs"],
-            ).await {
-                Ok(0) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
-                Ok(_) => HttpResponse::NoContent().finish(),
-                Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
-            }
-        }
-        None => HttpResponse::ServiceUnavailable().json(json!({"error": "store_unavailable", "detail": "postgres not connected"})),
+    let client = &state.db_client;
+    match client.execute(
+        "UPDATE service_records SET status = 'deleted', updated_at = NOW() WHERE id = $1 AND service = $2",
+        &[&id, &"bulk_payments_rs"],
+    ).await {
+        Ok(0) => HttpResponse::NotFound().json(json!({"error": "record_not_found", "id": id})),
+        Ok(_) => HttpResponse::NoContent().finish(),
+        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
     }
 }
 

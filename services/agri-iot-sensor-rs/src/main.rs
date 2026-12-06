@@ -155,13 +155,17 @@ async fn init_db(db_url: &str) -> Option<tokio_postgres::Client> {
     match tokio_postgres::connect(db_url, NoTls).await {
         Ok((client, connection)) => {
             tokio::spawn(async move { if let Err(e) = connection.await { eprintln!("DB connection error: {}", e); }});
-            let _ = client.execute(
+            if let Err(e) = client.execute(
                 "CREATE TABLE IF NOT EXISTS service_records (
                     id TEXT PRIMARY KEY, service TEXT NOT NULL, type TEXT DEFAULT 'default',
                     status TEXT DEFAULT 'active', data JSONB DEFAULT '{}',
                     created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
-                )", &[]).await;
-            let _ = client.execute("CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)", &[]).await;
+                )", &[]).await {
+                eprintln!("[agri-iot-sensor-rs] schema init failed: {}", e);
+            }
+            if let Err(e) = client.execute("CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)", &[]).await {
+                eprintln!("[agri-iot-sensor-rs] schema init failed: {}", e);
+            }
             Some(client)
         }
         Err(e) => { eprintln!("DB connect failed: {} — in-memory fallback", e); None }
@@ -423,9 +427,11 @@ async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_js
                     std::mem::take(&mut *b)
                 };
                 for (id, svc, ep, st, d) in rows {
-                    let _ = sqlx::query(
+                    if let Err(e) = sqlx::query(
                         "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                    ).bind(id).bind(svc).bind(ep).bind(st).bind(d).execute(&pool).await;
+                    ).bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d).execute(&pool).await {
+                        eprintln!("[agri-iot-sensor-rs] audit flush failed: {}", e);
+                    }
                 }
             }
         });
@@ -438,9 +444,11 @@ async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_js
         let pool = state.db.clone();
         tokio::spawn(async move {
             for (id, svc, ep, st, d) in rows {
-                let _ = sqlx::query(
+                if let Err(e) = sqlx::query(
                     "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                ).bind(id).bind(svc).bind(ep).bind(st).bind(d).execute(&pool).await;
+                ).bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d).execute(&pool).await {
+                    eprintln!("[agri-iot-sensor-rs] audit flush failed: {}", e);
+                }
             }
         });
     }

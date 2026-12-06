@@ -12,6 +12,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 import structlog
 import networkx as nx
+import asyncpg
 
 logger = structlog.get_logger()
 
@@ -282,6 +283,46 @@ def permify_authorize(request, entity_type, entity_id, permission):
     return True
 
 
+# --- AsyncPG pool and boot-time schema ---
+_db_pool: Optional[asyncpg.Pool] = None
+
+
+async def get_db_pool() -> asyncpg.Pool:
+    global _db_pool
+    if _db_pool is None:
+        dsn = os.getenv("DATABASE_URL", "postgresql://localhost:5432/postgres")
+        _db_pool = await asyncpg.create_pool(dsn, min_size=2, max_size=10)
+    return _db_pool
+
+
+async def init_schema():
+    pool = await get_db_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS ubo_nodes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS ubo_edges (
+                id SERIAL PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES ubo_nodes(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES ubo_nodes(id) ON DELETE CASCADE,
+                ownership_percentage DOUBLE PRECISION NOT NULL DEFAULT 0,
+                tenant_id TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE(source_id, target_id)
+            )
+        """)
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_ubo_nodes_tenant ON ubo_nodes(tenant_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_ubo_edges_tenant ON ubo_edges(tenant_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_ubo_edges_source ON ubo_edges(source_id)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_ubo_edges_target ON ubo_edges(target_id)")
+
 
 class OwnershipNode(BaseModel):
     entity_id: str
@@ -289,14 +330,39 @@ class OwnershipNode(BaseModel):
     entity_type: str  # "individual" or "company"
     ownership_percentage: float
 
+
 class OwnershipStructureRequest(BaseModel):
     company_rc_number: str
     company_name: str
     shareholders: List[OwnershipNode]
 
+
+class AddNodeRequest(BaseModel):
+    entity_id: str
+    entity_name: str
+    entity_type: str
+
+
+class AddEdgeRequest(BaseModel):
+    source_id: str
+    target_id: str
+    ownership_percentage: float
+
+
+@app.on_event("startup")
+async def on_startup():
+    try:
+        await init_schema()
+        logger.info("UBO service schema initialized")
+    except Exception as e:
+        logger.error(f"UBO service schema init failed: {e}")
+        raise
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "healthy"}
+
 
 @app.post("/api/v1/identify-ubo")
 async def identify_ubo(request: OwnershipStructureRequest, http_request: Request, x_tenant_id: str = Header(...)):
@@ -304,29 +370,51 @@ async def identify_ubo(request: OwnershipStructureRequest, http_request: Request
     Identify Ultimate Beneficial Owners (individuals with >25% ownership)
     """
     permify_authorize(http_request, "ubo_graph", request.company_rc_number, "identify")
+    pool = await get_db_pool()
     try:
-        # Build ownership graph
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                # Persist company node
+                await conn.execute(
+                    """INSERT INTO ubo_nodes (id, name, type, tenant_id)
+                       VALUES ($1, $2, $3, $4)
+                       ON CONFLICT (id) DO UPDATE SET name = $2, type = $3""",
+                    request.company_rc_number, request.company_name, "company", x_tenant_id
+                )
+                # Persist shareholder nodes and edges
+                for shareholder in request.shareholders:
+                    await conn.execute(
+                        """INSERT INTO ubo_nodes (id, name, type, tenant_id)
+                           VALUES ($1, $2, $3, $4)
+                           ON CONFLICT (id) DO UPDATE SET name = $2, type = $3""",
+                        shareholder.entity_id, shareholder.entity_name, shareholder.entity_type, x_tenant_id
+                    )
+                    await conn.execute(
+                        """INSERT INTO ubo_edges (source_id, target_id, ownership_percentage, tenant_id)
+                           VALUES ($1, $2, $3, $4)
+                           ON CONFLICT (source_id, target_id) DO UPDATE SET ownership_percentage = $3""",
+                        shareholder.entity_id, request.company_rc_number, shareholder.ownership_percentage, x_tenant_id
+                    )
+
+        # Rebuild graph from PG (tenant-scoped)
         G = nx.DiGraph()
-        
-        # Add company node
-        G.add_node(request.company_rc_number, 
-                   name=request.company_name, 
-                   type="company")
-        
-        # Add shareholder nodes and edges
-        for shareholder in request.shareholders:
-            G.add_node(shareholder.entity_id,
-                       name=shareholder.entity_name,
-                       type=shareholder.entity_type)
-            G.add_edge(shareholder.entity_id, request.company_rc_number,
-                       ownership=shareholder.ownership_percentage)
-        
+        async with pool.acquire() as conn:
+            nodes = await conn.fetch(
+                "SELECT id, name, type FROM ubo_nodes WHERE tenant_id = $1", x_tenant_id
+            )
+            for row in nodes:
+                G.add_node(row["id"], name=row["name"], type=row["type"])
+            edges = await conn.fetch(
+                "SELECT source_id, target_id, ownership_percentage FROM ubo_edges WHERE tenant_id = $1", x_tenant_id
+            )
+            for row in edges:
+                G.add_edge(row["source_id"], row["target_id"], ownership=row["ownership_percentage"])
+
         # Identify UBOs (individuals with >25% ownership)
         ubos = []
         for node in G.nodes():
             node_data = G.nodes[node]
             if node_data.get("type") == "individual":
-                # Calculate total ownership
                 edges = list(G.out_edges(node, data=True))
                 if edges:
                     ownership = edges[0][2].get("ownership", 0)
@@ -338,13 +426,13 @@ async def identify_ubo(request: OwnershipStructureRequest, http_request: Request
                             "ubo_status": "confirmed",
                             "requires_kyc": True
                         })
-        
+
         logger.info(
             "UBO identification completed",
             company=request.company_name,
             ubos_found=len(ubos)
         )
-        
+
         return {
             "company_rc_number": request.company_rc_number,
             "company_name": request.company_name,
@@ -353,10 +441,48 @@ async def identify_ubo(request: OwnershipStructureRequest, http_request: Request
             "identification_date": datetime.utcnow().isoformat(),
             "requires_ubo_kyc": len(ubos) > 0
         }
-        
+
+    except asyncpg.PostgresError as e:
+        logger.error(f"UBO identification DB error: {str(e)}")
+        raise HTTPException(status_code=503, detail=f"db_unavailable: {str(e)}")
     except Exception as e:
         logger.error(f"UBO identification failed: {str(e)}")
         raise HTTPException(status_code=500, detail=f"UBO identification failed: {str(e)}")
+
+
+@app.post("/api/v1/ubo-nodes")
+async def add_node(body: AddNodeRequest, http_request: Request, x_tenant_id: str = Header(...)):
+    permify_authorize(http_request, "ubo_graph", body.entity_id, "create")
+    pool = await get_db_pool()
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO ubo_nodes (id, name, type, tenant_id) VALUES ($1, $2, $3, $4)",
+                body.entity_id, body.entity_name, body.entity_type, x_tenant_id
+            )
+        return {"id": body.entity_id, "status": "created"}
+    except asyncpg.PostgresError as e:
+        logger.error(f"add_node DB error: {e}")
+        raise HTTPException(status_code=503, detail=f"db_unavailable: {str(e)}")
+
+
+@app.post("/api/v1/ubo-edges")
+async def add_edge(body: AddEdgeRequest, http_request: Request, x_tenant_id: str = Header(...)):
+    permify_authorize(http_request, "ubo_graph", f"{body.source_id}->{body.target_id}", "create")
+    pool = await get_db_pool()
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO ubo_edges (source_id, target_id, ownership_percentage, tenant_id)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT (source_id, target_id) DO UPDATE SET ownership_percentage = $3""",
+                body.source_id, body.target_id, body.ownership_percentage, x_tenant_id
+            )
+        return {"source": body.source_id, "target": body.target_id, "status": "created"}
+    except asyncpg.PostgresError as e:
+        logger.error(f"add_edge DB error: {e}")
+        raise HTTPException(status_code=503, detail=f"db_unavailable: {str(e)}")
+
 
 if __name__ == "__main__":
     import uvicorn

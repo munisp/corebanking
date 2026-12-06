@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"log"
@@ -15,9 +16,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/lib/pq"
 )
 
 var startTime = time.Now()
+
+// Global DB handle (initialised at boot; nil when DATABASE_URL is missing/invalid).
+var db *sql.DB
 
 func getEnv(k, v string) string {
 	if val := os.Getenv(k); val != "" {
@@ -30,6 +36,16 @@ func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(data)
+}
+
+func tenantFromRequest(r *http.Request) string {
+	if t := r.Header.Get("X-Tenant-ID"); t != "" {
+		return t
+	}
+	if t := r.Header.Get("x-tenant-id"); t != "" {
+		return t
+	}
+	return "platform"
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +210,53 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func initDatabase() {
+	connStr := os.Getenv("DATABASE_URL")
+	if connStr == "" {
+		log.Println("[payment-rails-connectors] DATABASE_URL not set — DB endpoints will fail closed")
+		return
+	}
+	var err error
+	db, err = sql.Open("postgres", connStr)
+	if err != nil {
+		log.Printf("[payment-rails-connectors] Failed to open database: %v", err)
+		return
+	}
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	if err := db.Ping(); err != nil {
+		log.Printf("[payment-rails-connectors] Failed to ping database: %v", err)
+		db.Close()
+		db = nil
+		return
+	}
+	initTables(db)
+	log.Println("[payment-rails-connectors] Database connected successfully")
+}
+
+func initTables(db *sql.DB) {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS payment_rails_transactions (
+		id VARCHAR(50) PRIMARY KEY,
+		rail VARCHAR(20) NOT NULL,
+		status VARCHAR(50) NOT NULL DEFAULT 'pending',
+		amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+		tenant_id VARCHAR(50) NOT NULL DEFAULT 'platform',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	if err != nil {
+		log.Printf("[payment-rails-connectors] Error creating table: %v", err)
+		return
+	}
+	_, err = db.Exec("CREATE INDEX IF NOT EXISTS idx_prt_tenant ON payment_rails_transactions(tenant_id)")
+	if err != nil {
+		log.Printf("[payment-rails-connectors] Error creating index: %v", err)
+	}
+	log.Println("[payment-rails-connectors] Database tables initialized")
+}
+
 func main() {
+	initDatabase()
 	port := getEnv("PORT", "9170")
 	mux := http.NewServeMux()
 
@@ -235,14 +297,30 @@ func main() {
 		})
 	}))
 
-	mux.HandleFunc("/v1/rails/stats", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/v1/rails/stats", func(w http.ResponseWriter, r *http.Request) {
+		if db == nil {
+			respondJSON(w, 503, map[string]interface{}{"error": "database_unavailable", "detail": "postgres not connected"})
+			return
+		}
+		tenantID := tenantFromRequest(r)
+		var totalRoutedToday, nipVolume, neftVolume, rtgsVolume, swiftVolume int64
+		var avgRoutingDecisionMs float64
+
+		today := time.Now().Format("2006-01-02")
+		_ = db.QueryRow("SELECT COUNT(*) FROM payment_rails_transactions WHERE tenant_id = $1 AND created_at >= $2", tenantID, today).Scan(&totalRoutedToday)
+		_ = db.QueryRow("SELECT COUNT(*) FROM payment_rails_transactions WHERE tenant_id = $1 AND rail = 'NIP' AND created_at >= $2", tenantID, today).Scan(&nipVolume)
+		_ = db.QueryRow("SELECT COUNT(*) FROM payment_rails_transactions WHERE tenant_id = $1 AND rail = 'NEFT' AND created_at >= $2", tenantID, today).Scan(&neftVolume)
+		_ = db.QueryRow("SELECT COUNT(*) FROM payment_rails_transactions WHERE tenant_id = $1 AND rail = 'RTGS' AND created_at >= $2", tenantID, today).Scan(&rtgsVolume)
+		_ = db.QueryRow("SELECT COUNT(*) FROM payment_rails_transactions WHERE tenant_id = $1 AND rail = 'SWIFT' AND created_at >= $2", tenantID, today).Scan(&swiftVolume)
+		_ = db.QueryRow("SELECT COALESCE(AVG(amount), 0) FROM payment_rails_transactions WHERE tenant_id = $1 AND created_at >= $2", tenantID, today).Scan(&avgRoutingDecisionMs)
+
 		respondJSON(w, 200, map[string]interface{}{
-			"totalRoutedToday":     48200,
-			"nipVolume":            38000,
-			"neftVolume":           4200,
-			"rtgsVolume":           200,
-			"swiftVolume":          12,
-			"avgRoutingDecisionMs": 8,
+			"totalRoutedToday":     totalRoutedToday,
+			"nipVolume":            nipVolume,
+			"neftVolume":           neftVolume,
+			"rtgsVolume":           rtgsVolume,
+			"swiftVolume":          swiftVolume,
+			"avgRoutingDecisionMs": avgRoutingDecisionMs,
 		})
 	})
 

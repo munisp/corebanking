@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	_ "github.com/lib/pq"
 )
 
 // sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
@@ -31,6 +34,8 @@ var sharedHTTPClient = &http.Client{
 }
 
 var startTime = time.Now()
+
+var db *sql.DB
 
 func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -58,11 +63,43 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleList(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"records": []map[string]interface{}{
-		{"id": "REC-001", "type": "active", "status": "operational", "createdAt": "2026-05-09T10:00:00Z", "metadata": map[string]interface{}{"domain": "Regulatory Reporting", "version": "2.0.0"}},
-		{"id": "REC-002", "type": "pending", "status": "under_review", "createdAt": "2026-05-09T11:00:00Z"},
-		{"id": "REC-003", "type": "completed", "status": "archived", "createdAt": "2026-05-08T14:00:00Z", "completedAt": "2026-05-09T09:00:00Z"},
-	}, "total": 3, "domain": "Regulatory Reporting"})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	rows, err := db.Query("SELECT id, report_type, status, created_at, completed_at, metadata FROM regulatory_reports ORDER BY created_at DESC LIMIT 100")
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	var records []map[string]interface{}
+	for rows.Next() {
+		var id, reportType, status, createdAt string
+		var completedAt sql.NullString
+		var metadata sql.NullString
+		if err := rows.Scan(&id, &reportType, &status, &createdAt, &completedAt, &metadata); err != nil {
+			continue
+		}
+		rec := map[string]interface{}{
+			"id":        id,
+			"type":      reportType,
+			"status":    status,
+			"createdAt": createdAt,
+		}
+		if completedAt.Valid {
+			rec["completedAt"] = completedAt.String
+		}
+		if metadata.Valid {
+			var m map[string]interface{}
+			if err := json.Unmarshal([]byte(metadata.String), &m); err == nil {
+				rec["metadata"] = m
+			}
+		}
+		records = append(records, rec)
+	}
+	respondJSON(w, 200, map[string]interface{}{"records": records, "total": len(records), "domain": "Regulatory Reporting"})
 }
 
 func handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +116,26 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleStats(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{"total": 1247, "active": 1100, "pending": 120, "archived": 27, "lastUpdated": "2026-05-09T15:00:00Z"})
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
+	var total, active, pending, archived int64
+	err := db.QueryRow(`
+		SELECT COUNT(*),
+			COUNT(*) FILTER (WHERE status = 'operational'),
+			COUNT(*) FILTER (WHERE status = 'under_review'),
+			COUNT(*) FILTER (WHERE status = 'archived')
+		FROM regulatory_reports
+	`).Scan(&total, &active, &pending, &archived)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{
+		"total": total, "active": active, "pending": pending, "archived": archived,
+		"lastUpdated": time.Now().Format(time.RFC3339),
+	})
 }
 
 // ── MIDDLEWARE: JWT Validation (JWKS / RS256, fail-closed) ──────────────────
@@ -255,8 +311,52 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func initDB() {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		log.Printf("[regulatory-reporting-go] DATABASE_URL not set — DB endpoints will fail")
+		return
+	}
+	var err error
+	db, err = sql.Open("postgres", dbURL)
+	if err != nil {
+		log.Printf("[regulatory-reporting-go] DB open failed: %v", err)
+		return
+	}
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(time.Minute * 5)
+
+	if err := db.Ping(); err != nil {
+		log.Printf("[regulatory-reporting-go] DB ping failed: %v", err)
+		return
+	}
+
+	ddls := []string{
+		`CREATE TABLE IF NOT EXISTS regulatory_reports (
+			id TEXT PRIMARY KEY,
+			report_type TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'operational',
+			created_at TIMESTAMPTZ DEFAULT NOW(),
+			completed_at TIMESTAMPTZ,
+			metadata JSONB,
+			tenant_id TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_rr_status ON regulatory_reports(status)`,
+		`CREATE INDEX IF NOT EXISTS idx_rr_tenant ON regulatory_reports(tenant_id)`,
+	}
+	for _, ddl := range ddls {
+		if _, err := db.Exec(ddl); err != nil {
+			log.Printf("[regulatory-reporting-go] schema init failed: %v", err)
+			return
+		}
+	}
+	log.Printf("[regulatory-reporting-go] DB initialized")
+}
+
 func main() {
 	startJWKSRefresh()
+	initDB()
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -310,6 +410,18 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	if db == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"ready":false,"service":"regulatory-reporting-go","error":"db_not_initialized"}`)
+		return
+	}
+	if err := db.Ping(); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"ready":false,"service":"regulatory-reporting-go","error":"db_ping_failed","detail":%q}`, err.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	fmt.Fprintf(w, `{"ready":true,"service":"regulatory-reporting-go"}`)

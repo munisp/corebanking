@@ -1,7 +1,7 @@
 use actix_web::{web, App, HttpServer, HttpResponse};
 use actix_web::HttpMessage;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use sqlx::Row;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct MiddlewareConfig {
@@ -30,7 +30,7 @@ fn mw() -> MiddlewareConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, sqlx::FromRow)]
 struct InterbankDeal {
     id: String,
     deal_type: String,
@@ -40,7 +40,7 @@ struct InterbankDeal {
     currency: String,
     principal: f64,
     rate: f64,
-    tenor_days: u32,
+    tenor_days: i32,
     value_date: String,
     maturity_date: String,
     status: String,
@@ -48,18 +48,9 @@ struct InterbankDeal {
     nibss_ref: String,
 }
 
-fn seed() -> Vec<InterbankDeal> {
-    vec![
-        InterbankDeal { id: "IB-001".into(), deal_type: "call_placement".into(), counterparty_bank: "First Bank of Nigeria".into(), counterparty_bic: "FBNINGLA".into(), direction: "lend".into(), currency: "NGN".into(), principal: 5_000_000_000.0, rate: 12.5, tenor_days: 7, value_date: "2026-05-01".into(), maturity_date: "2026-05-08".into(), status: "active".into(), accrued_interest: 11_986_301.37, nibss_ref: "NIBSS-IB-2026050101".into() },
-        InterbankDeal { id: "IB-002".into(), deal_type: "overnight".into(), counterparty_bank: "Access Bank Plc".into(), counterparty_bic: "ABORNGLA".into(), direction: "borrow".into(), currency: "NGN".into(), principal: 3_000_000_000.0, rate: 11.75, tenor_days: 1, value_date: "2026-05-09".into(), maturity_date: "2026-05-10".into(), status: "active".into(), accrued_interest: 965_753.42, nibss_ref: "NIBSS-IB-2026050901".into() },
-        InterbankDeal { id: "IB-003".into(), deal_type: "term_deposit".into(), counterparty_bank: "Zenith Bank Plc".into(), counterparty_bic: "ZELOINGLA".into(), direction: "lend".into(), currency: "NGN".into(), principal: 10_000_000_000.0, rate: 14.25, tenor_days: 30, value_date: "2026-04-15".into(), maturity_date: "2026-05-15".into(), status: "active".into(), accrued_interest: 93_698_630.14, nibss_ref: "NIBSS-IB-2026041501".into() },
-        InterbankDeal { id: "IB-004".into(), deal_type: "takeback".into(), counterparty_bank: "GTBank Plc".into(), counterparty_bic: "GTBIINGLA".into(), direction: "borrow".into(), currency: "NGN".into(), principal: 2_000_000_000.0, rate: 13.0, tenor_days: 14, value_date: "2026-04-28".into(), maturity_date: "2026-05-12".into(), status: "matured".into(), accrued_interest: 9_972_602.74, nibss_ref: "NIBSS-IB-2026042801".into() },
-        InterbankDeal { id: "IB-005".into(), deal_type: "repo".into(), counterparty_bank: "UBA Plc".into(), counterparty_bic: "UBAINLG0".into(), direction: "lend".into(), currency: "NGN".into(), principal: 7_500_000_000.0, rate: 15.0, tenor_days: 90, value_date: "2026-03-01".into(), maturity_date: "2026-05-30".into(), status: "active".into(), accrued_interest: 215_753_424.66, nibss_ref: "NIBSS-IB-2026030101".into() },
-        InterbankDeal { id: "IB-006".into(), deal_type: "call_placement".into(), counterparty_bank: "Stanbic IBTC".into(), counterparty_bic: "SBICNLAG".into(), direction: "lend".into(), currency: "USD".into(), principal: 10_000_000.0, rate: 5.25, tenor_days: 30, value_date: "2026-04-10".into(), maturity_date: "2026-05-10".into(), status: "matured".into(), accrued_interest: 43_150.68, nibss_ref: "NIBSS-IB-2026041001".into() },
-    ]
+struct AppState {
+    db: sqlx::PgPool,
 }
-
-struct AppState { deals: Mutex<Vec<InterbankDeal>>, db: sqlx::PgPool }
 
 // W12-RUSTFIX: CreateRequest was referenced by the wave-11 CRUD handlers but
 // never defined (baseline did not compile). Fleet-canonical shape.
@@ -79,29 +70,59 @@ async fn healthz() -> HttpResponse {
         "status": "ok"
     }))
 }
-         
+
+async fn readyz(data: web::Data<AppState>) -> HttpResponse {
+    match sqlx::query("SELECT 1").fetch_one(&data.db).await {
+        Ok(_) => HttpResponse::Ok().json(serde_json::json!({"ready": true, "db": "ok"})),
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "ready": false, "error": "db_unavailable", "detail": e.to_string()
+        })),
+    }
+}
 
 async fn list_deals(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "money_market_deal", "view").await { return resp; } // W12-B5P1DD
-    let d = data.deals.lock().unwrap();
-    HttpResponse::Ok().json(serde_json::json!({ "items": *d, "total": d.len() }))
+    if let Err(resp) = permify::require_permify(&req, "money_market_deal", "view").await { return resp; }
+    let tenant_id = req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    match sqlx::query_as::<_, InterbankDeal>(
+        "SELECT id, deal_type, counterparty_bank, counterparty_bic, direction, currency, principal, rate, tenor_days, value_date, maturity_date, status, accrued_interest, nibss_ref FROM interbank_deals WHERE tenant_id = $1 OR $1 = '' ORDER BY value_date DESC"
+    )
+    .bind(tenant_id)
+    .fetch_all(&data.db)
+    .await {
+        Ok(deals) => HttpResponse::Ok().json(serde_json::json!({ "items": deals, "total": deals.len() })),
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "db_error", "detail": e.to_string()
+        })),
+    }
 }
 
 async fn get_stats(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "money_market_deal", "view").await { return resp; } // W12-B5P1DD
-    let d = data.deals.lock().unwrap();
-    let total_lent: f64 = d.iter().filter(|x| x.direction == "lend").map(|x| x.principal).sum();
-    let total_borrowed: f64 = d.iter().filter(|x| x.direction == "borrow").map(|x| x.principal).sum();
-    let net_position = total_lent - total_borrowed;
-    let active = d.iter().filter(|x| x.status == "active").count();
-    let total_accrued: f64 = d.iter().map(|x| x.accrued_interest).sum();
+    if let Err(resp) = permify::require_permify(&req, "money_market_deal", "view").await { return resp; }
+    let tenant_id = req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let row = match sqlx::query(
+        "SELECT COUNT(*) as total, COUNT(*) FILTER (WHERE direction = 'lend') as lend_count, COUNT(*) FILTER (WHERE direction = 'borrow') as borrow_count, COUNT(*) FILTER (WHERE status = 'active') as active_count, SUM(principal) FILTER (WHERE direction = 'lend') as total_lent, SUM(principal) FILTER (WHERE direction = 'borrow') as total_borrowed, SUM(accrued_interest) as total_accrued, AVG(rate) FILTER (WHERE direction = 'lend') as avg_lending_rate FROM interbank_deals WHERE tenant_id = $1 OR $1 = ''"
+    )
+    .bind(tenant_id)
+    .fetch_one(&data.db)
+    .await {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "db_error", "detail": e.to_string()
+        })),
+    };
+    let total: i64 = row.try_get("total").unwrap_or(0);
+    let active: i64 = row.try_get("active_count").unwrap_or(0);
+    let total_lent: f64 = row.try_get("total_lent").unwrap_or(0.0);
+    let total_borrowed: f64 = row.try_get("total_borrowed").unwrap_or(0.0);
+    let total_accrued: f64 = row.try_get("total_accrued").unwrap_or(0.0);
+    let avg_rate: f64 = row.try_get("avg_lending_rate").unwrap_or(0.0);
     HttpResponse::Ok().json(serde_json::json!({
-        "total_deals": d.len(), "active_deals": active,
+        "total_deals": total, "active_deals": active,
         "total_lent": total_lent, "total_borrowed": total_borrowed,
-        "net_position": net_position, "total_accrued_interest": total_accrued,
-        "avg_lending_rate": d.iter().filter(|x| x.direction == "lend").map(|x| x.rate).sum::<f64>() / d.iter().filter(|x| x.direction == "lend").count().max(1) as f64
+        "net_position": total_lent - total_borrowed, "total_accrued_interest": total_accrued,
+        "avg_lending_rate": avg_rate
     }))
 }
 
@@ -210,8 +231,6 @@ async fn verify_jwt_token(token: &str) -> Result<serde_json::Value, actix_web::H
                 Some(k) if !k.is_empty() => k,
                 _ => return Err(actix_web::HttpResponse::Unauthorized().json(serde_json::json!({"error": "missing kid"}))),
             };
-            // JWKS outage => 503 (fail closed). Unknown kid => force one cache
-            // refresh (key rotation), then 401 if still unknown.
             let jwks = fetch_jwks().await?;
             let jwk = match jwks.find(&kid) {
                 Some(j) => j.clone(),
@@ -241,7 +260,6 @@ async fn verify_jwt_token(token: &str) -> Result<serde_json::Value, actix_web::H
             }
         }
         jsonwebtoken::Algorithm::HS256 => {
-            // FAIL CLOSED: without JWT_SECRET there is no way to verify — 503, not accept-all.
             let secret = match std::env::var("JWT_SECRET") {
                 Ok(s) if !s.is_empty() => s,
                 _ => {
@@ -305,33 +323,88 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT").unwrap_or_else(|_| "8166".into()).parse().unwrap_or(8166);
-    // W12-RUSTFIX: sqlx pool for the wave-11 CRUD handlers (data.db) — never
-    // initialised by the generator (baseline did not compile). Fleet-canonical init.
-    let db: sqlx::PgPool = match std::env::var("DATABASE_URL") {
-        Ok(url) => match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(25)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect_lazy(&url)
-        {
-            Ok(p) => { println!("interbank-lending-rs: Postgres pool configured (max 25)"); p }
-            Err(e) => {
-                eprintln!("[interbank-lending-rs] invalid DATABASE_URL: {} — DB endpoints will fail", e);
-                sqlx::postgres::PgPoolOptions::new().max_connections(1)
-                    .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
-            }
-        },
-        Err(_) => {
-            eprintln!("[interbank-lending-rs] DATABASE_URL not set — DB endpoints will fail");
-            sqlx::postgres::PgPoolOptions::new().max_connections(1)
-                .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
+    let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let db: sqlx::PgPool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(25)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&db_url)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[interbank-lending-rs] FATAL: cannot connect to Postgres: {} — refusing to boot without durable store", e);
+            std::process::exit(1);
         }
     };
-    let data = web::Data::new(AppState { deals: Mutex::new(seed()), db: db.clone() });
+    // Boot-time schema creation (fail-closed)
+    if let Err(e) = sqlx::query(
+        "CREATE TABLE IF NOT EXISTS interbank_deals (
+            id TEXT PRIMARY KEY,
+            deal_type TEXT NOT NULL,
+            counterparty_bank TEXT NOT NULL,
+            counterparty_bic TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            principal DOUBLE PRECISION NOT NULL DEFAULT 0,
+            rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+            tenor_days INTEGER NOT NULL DEFAULT 0,
+            value_date TEXT NOT NULL,
+            maturity_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            accrued_interest DOUBLE PRECISION NOT NULL DEFAULT 0,
+            nibss_ref TEXT NOT NULL,
+            tenant_id TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )"
+    )
+    .execute(&db)
+    .await {
+        eprintln!("[interbank-lending-rs] FATAL: schema init failed: {} — refusing to boot", e);
+        std::process::exit(1);
+    }
+    for ddl in [
+        "CREATE INDEX IF NOT EXISTS idx_ibd_tenant ON interbank_deals(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_ibd_status ON interbank_deals(status)",
+        "CREATE INDEX IF NOT EXISTS idx_ibd_direction ON interbank_deals(direction)",
+    ] {
+        if let Err(e) = sqlx::query(ddl).execute(&db).await {
+            eprintln!("[interbank-lending-rs] FATAL: index init failed: {} — refusing to boot", e);
+            std::process::exit(1);
+        }
+    }
+    // Seed initial data if table is empty
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM interbank_deals")
+        .fetch_one(&db)
+        .await
+        .unwrap_or(0);
+    if count == 0 {
+        let seeds = vec![
+            ("IB-001", "call_placement", "First Bank of Nigeria", "FBNINGLA", "lend", "NGN", 5_000_000_000.0_f64, 12.5_f64, 7, "2026-05-01", "2026-05-08", "active", 11_986_301.37_f64, "NIBSS-IB-2026050101", ""),
+            ("IB-002", "overnight", "Access Bank Plc", "ABORNGLA", "borrow", "NGN", 3_000_000_000.0_f64, 11.75_f64, 1, "2026-05-09", "2026-05-10", "active", 965_753.42_f64, "NIBSS-IB-2026050901", ""),
+            ("IB-003", "term_deposit", "Zenith Bank Plc", "ZELOINGLA", "lend", "NGN", 10_000_000_000.0_f64, 14.25_f64, 30, "2026-04-15", "2026-05-15", "active", 93_698_630.14_f64, "NIBSS-IB-2026041501", ""),
+            ("IB-004", "takeback", "GTBank Plc", "GTBIINGLA", "borrow", "NGN", 2_000_000_000.0_f64, 13.0_f64, 14, "2026-04-28", "2026-05-12", "matured", 9_972_602.74_f64, "NIBSS-IB-2026042801", ""),
+            ("IB-005", "repo", "UBA Plc", "UBAINLG0", "lend", "NGN", 7_500_000_000.0_f64, 15.0_f64, 90, "2026-03-01", "2026-05-30", "active", 215_753_424.66_f64, "NIBSS-IB-2026030101", ""),
+            ("IB-006", "call_placement", "Stanbic IBTC", "SBICNLAG", "lend", "USD", 10_000_000.0_f64, 5.25_f64, 30, "2026-04-10", "2026-05-10", "matured", 43_150.68_f64, "NIBSS-IB-2026041001", ""),
+        ];
+        for s in seeds {
+            let _ = sqlx::query(
+                "INSERT INTO interbank_deals (id, deal_type, counterparty_bank, counterparty_bic, direction, currency, principal, rate, tenor_days, value_date, maturity_date, status, accrued_interest, nibss_ref, tenant_id)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                 ON CONFLICT (id) DO NOTHING"
+            )
+            .bind(s.0).bind(s.1).bind(s.2).bind(s.3).bind(s.4).bind(s.5)
+            .bind(s.6).bind(s.7).bind(s.8).bind(s.9).bind(s.10).bind(s.11)
+            .bind(s.12).bind(s.13).bind(s.14)
+            .execute(&db).await;
+        }
+    }
+    let data = web::Data::new(AppState { db: db.clone() });
     println!("Interbank Lending Service running on port {}", port);
     HttpServer::new(move || {
         App::new()
             .app_data(data.clone())
             .route("/healthz", web::get().to(healthz))
+            .route("/readyz", web::get().to(readyz))
             .route("/v1/interbank/deals", web::get().to(list_deals))
             .route("/v1/interbank/stats", web::get().to(get_stats))
     }).bind(("0.0.0.0", port))?.run().await
@@ -343,7 +416,7 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
         .bind(&status)
@@ -359,14 +432,14 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -374,13 +447,13 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
     let id = path.into_inner();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
         .bind(&id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id});
@@ -389,11 +462,11 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
         .bind(&id)
         .bind(&payload)
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
 }

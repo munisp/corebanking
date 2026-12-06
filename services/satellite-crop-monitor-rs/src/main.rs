@@ -159,15 +159,16 @@ async fn prom_metrics() -> HttpResponse {
 
 
 // --- Database Connection (Wave-11: sqlx pool, max 25 connections) ---
-async fn init_db_pool(pool: &sqlx::PgPool) {
-    let _ = sqlx::query(
+async fn init_db_pool(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS service_records (
             id TEXT PRIMARY KEY, service TEXT NOT NULL, type TEXT DEFAULT 'default',
             status TEXT DEFAULT 'active', data JSONB DEFAULT '{}',
             created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
         )",
-    ).execute(pool).await;
-    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)").execute(pool).await;
+    ).execute(pool).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)").execute(pool).await?;
+    Ok(())
 }
 
 
@@ -425,9 +426,11 @@ async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_js
                     std::mem::take(&mut *b)
                 };
                 for (id, svc, ep, st, d) in rows {
-                    let _ = sqlx::query(
+                    if let Err(e) = sqlx::query(
                         "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                    ).bind(id).bind(svc).bind(ep).bind(st).bind(d).execute(&pool).await;
+                    ).bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d).execute(&pool).await {
+                        eprintln!("[satellite-crop-monitor-rs] audit flush failed: {}", e);
+                    }
                 }
             }
         });
@@ -440,9 +443,11 @@ async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_js
         let pool = state.db.clone();
         tokio::spawn(async move {
             for (id, svc, ep, st, d) in rows {
-                let _ = sqlx::query(
+                if let Err(e) = sqlx::query(
                     "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                ).bind(id).bind(svc).bind(ep).bind(st).bind(d).execute(&pool).await;
+                ).bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d).execute(&pool).await {
+                    eprintln!("[satellite-crop-monitor-rs] audit flush failed: {}", e);
+                }
             }
         });
     }
@@ -762,7 +767,11 @@ async fn main() -> std::io::Result<()> {
     };
     {
         let schema_pool = db.clone();
-        tokio::spawn(async move { init_db_pool(&schema_pool).await; });
+        tokio::spawn(async move {
+            if let Err(e) = init_db_pool(&schema_pool).await {
+                eprintln!("[satellite-crop-monitor-rs] schema init failed: {}", e);
+            }
+        });
     }
     let state = web::Data::new(AppState {
         db: db.clone(),

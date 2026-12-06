@@ -2,6 +2,7 @@ use actix_web::{web, App, HttpServer, HttpResponse};
 use actix_web::HttpMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::Row;
 use std::time::Instant;
 
 #[derive(Clone)]
@@ -39,22 +40,63 @@ async fn healthz(state: web::Data<AppState>) -> HttpResponse {
 }
 
 
-async fn list_records(req: actix_web::HttpRequest) -> HttpResponse {
+async fn list_records(state: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(json!({"records": [
-        {"id": "REC-001", "status": "active", "domain": "Hsm Key Manager", "createdAt": "2026-05-09T10:00:00Z"},
-        {"id": "REC-002", "status": "processing", "domain": "Hsm Key Manager", "createdAt": "2026-05-09T11:00:00Z"},
-        {"id": "REC-003", "status": "completed", "domain": "Hsm Key Manager", "createdAt": "2026-05-08T14:00:00Z"},
-    ], "total": 3, "domain": "Hsm Key Manager"}))
+    let tenant_id = claims_tenant(&req).unwrap_or_else(|| "platform".to_string());
+    let rows = match sqlx::query("SELECT id, status, domain, created_at FROM hsm_key_manager_records WHERE tenant_id = $1 ORDER BY created_at DESC")
+        .bind(&tenant_id)
+        .fetch_all(&state.db).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[hsm-key-manager-rs] DB error in list_records: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "database_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let records: Vec<serde_json::Value> = rows.iter().map(|r| {
+        let id: String = r.try_get("id").unwrap_or_default();
+        let status: String = r.try_get("status").unwrap_or_default();
+        let domain: String = r.try_get("domain").unwrap_or_default();
+        let created_at: chrono::DateTime<chrono::Utc> = r.try_get("created_at").unwrap_or_else(|_| chrono::Utc::now());
+        json!({"id": id, "status": status, "domain": domain, "createdAt": created_at.to_rfc3339()})
+    }).collect();
+    HttpResponse::Ok().json(json!({"records": records, "total": records.len(), "domain": "Hsm Key Manager"}))
 }
 async fn create_record(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify_check(&req, "service_config", "collection", "create").await { return resp; }
     HttpResponse::Created().json(json!({"created": true, "data": *body}))
 }
-async fn get_stats(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_stats(state: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(json!({"total": 1247, "active": 1100, "pending": 120, "archived": 27}))
+    let tenant_id = claims_tenant(&req).unwrap_or_else(|| "platform".to_string());
+    let total: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM hsm_key_manager_records WHERE tenant_id = $1")
+        .bind(&tenant_id)
+        .fetch_one(&state.db).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[hsm-key-manager-rs] DB error in get_stats: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "database_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let active: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM hsm_key_manager_records WHERE tenant_id = $1 AND status = 'active'")
+        .bind(&tenant_id)
+        .fetch_one(&state.db).await {
+        Ok(t) => t,
+        Err(_) => 0,
+    };
+    let pending: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM hsm_key_manager_records WHERE tenant_id = $1 AND status = 'processing'")
+        .bind(&tenant_id)
+        .fetch_one(&state.db).await {
+        Ok(t) => t,
+        Err(_) => 0,
+    };
+    let archived: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM hsm_key_manager_records WHERE tenant_id = $1 AND status = 'archived'")
+        .bind(&tenant_id)
+        .fetch_one(&state.db).await {
+        Ok(t) => t,
+        Err(_) => 0,
+    };
+    HttpResponse::Ok().json(json!({"total": total, "active": active, "pending": pending, "archived": archived}))
 }
 
 
@@ -352,6 +394,19 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+async fn init_schema(pool: &sqlx::PgPool) {
+    let _ = sqlx::query(r#"CREATE TABLE IF NOT EXISTS hsm_key_manager_records (
+        id VARCHAR(50) PRIMARY KEY,
+        status VARCHAR(50) NOT NULL DEFAULT 'active',
+        domain VARCHAR(100) NOT NULL DEFAULT 'Hsm Key Manager',
+        tenant_id VARCHAR(50) NOT NULL DEFAULT 'platform',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#)
+    .execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_hkmr_tenant ON hsm_key_manager_records(tenant_id)")
+        .execute(pool).await;
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "9240".to_string());
@@ -376,6 +431,7 @@ async fn main() -> std::io::Result<()> {
                 .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
         }
     };
+    init_schema(&db).await;
     let state = AppState { start_time: Instant::now(), db: db.clone() };
     println!("Hsm Key Manager (Rust) on :{}", port);
     HttpServer::new(move || {

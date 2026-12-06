@@ -73,9 +73,105 @@ def cache_set(key, value, ttl=300):
         s.recv(256); s.close()
     except: pass
 
-_DB_URL = os.environ.get("DATABASE_URL", "")
+# --- PostgreSQL persistence (real DB, fail-closed) ---
+import psycopg2
+import psycopg2.pool
+
+_db_pool = None
+_db_pool_lock = threading.Lock()
+
+def _get_db_pool():
+    global _db_pool
+    if _db_pool is None or _db_pool.closed:
+        with _db_pool_lock:
+            if _db_pool is None or _db_pool.closed:
+                _db_pool = psycopg2.pool.ThreadedConnectionPool(1, 10, DATABASE_URL)
+    return _db_pool
+
+def get_db():
+    raw = _get_db_pool().getconn()
+    raw.autocommit = False
+    return raw
+
+def release_db(conn):
+    if conn:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            _get_db_pool().putconn(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+def init_schema():
+    try:
+        conn = get_db()
+    except Exception as e:
+        logger.error("[agent-fraud-detection-py] DB unavailable during schema init: %s", e)
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS fraud_detection_events (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                service VARCHAR(100) NOT NULL,
+                query TEXT,
+                intent JSONB,
+                steps INT,
+                tenant_id VARCHAR(50) NOT NULL DEFAULT 'platform',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_fde_service ON fraud_detection_events(service)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS outbox (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                event_type VARCHAR(64) NOT NULL,
+                aggregate_id VARCHAR(128) NOT NULL,
+                payload JSONB NOT NULL,
+                published BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+        conn.commit()
+        logger.info("[agent-fraud-detection-py] Schema initialized")
+    except Exception as e:
+        logger.error("[agent-fraud-detection-py] Schema init failed: %s", e)
+        conn.rollback()
+    finally:
+        release_db(conn)
+
+init_schema()
+
 def db_insert(table, data):
-    logger.info(f"db_insert({table}): {json.dumps(data)[:200]}"); return {"inserted": True}
+    """Real PG insert with fail-closed semantics."""
+    try:
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO fraud_detection_events (service, query, intent, steps, tenant_id) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                    (
+                        data.get("service", table),
+                        data.get("query", ""),
+                        json.dumps(data.get("intent", [])),
+                        data.get("steps", 0),
+                        data.get("tenant_id", "platform"),
+                    )
+                )
+                row = cur.fetchone()
+                conn.commit()
+                logger.info("db_insert(%s): id=%s", table, row[0] if row else "unknown")
+                return {"inserted": True, "id": row[0] if row else None}
+        except Exception as e:
+            conn.rollback()
+            logger.error("db_insert(%s) failed: %s", table, e)
+            raise
+        finally:
+            release_db(conn)
+    except Exception as e:
+        logger.error("db_insert(%s) unavailable: %s", table, e)
+        raise RuntimeError(f"database_unavailable: {e}")
 
 def sanitize_input(s):
     s = s.replace("<script>", "").replace("</script>", "").replace("javascript:", "")
@@ -634,7 +730,12 @@ class Handler(BaseHTTPRequestHandler):
             response = self.synthesize(query, tool_results)
             steps.append({"step": len(steps) + 1, "action": "synthesize", "result": "complete"})
             
-            db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps)})
+            try:
+                db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps), "tenant_id": self.get_tenant_id()})
+            except RuntimeError as e:
+                inc_errors()
+                self.respond(503, {"error": "database_unavailable", "detail": str(e)})
+                return
             cache_set(f"{self.get_tenant_id()}:{SERVICE_NAME}_last", json.dumps({"query": query}))
             self.respond(200, {"service": SERVICE_NAME, "endpoint": "detect_patterns", "query": query, "intent": intent, "steps": steps, "result": response, "tools_used": selected_tools})
         elif path == "/v1/agent/network-analysis":
@@ -666,7 +767,12 @@ class Handler(BaseHTTPRequestHandler):
             response = self.synthesize(query, tool_results)
             steps.append({"step": len(steps) + 1, "action": "synthesize", "result": "complete"})
             
-            db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps)})
+            try:
+                db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps), "tenant_id": self.get_tenant_id()})
+            except RuntimeError as e:
+                inc_errors()
+                self.respond(503, {"error": "database_unavailable", "detail": str(e)})
+                return
             cache_set(f"{self.get_tenant_id()}:{SERVICE_NAME}_last", json.dumps({"query": query}))
             self.respond(200, {"service": SERVICE_NAME, "endpoint": "network_analysis", "query": query, "intent": intent, "steps": steps, "result": response, "tools_used": selected_tools})
         elif path == "/v1/agent/risk-score":
@@ -698,7 +804,12 @@ class Handler(BaseHTTPRequestHandler):
             response = self.synthesize(query, tool_results)
             steps.append({"step": len(steps) + 1, "action": "synthesize", "result": "complete"})
             
-            db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps)})
+            try:
+                db_insert(SERVICE_NAME, {"query": query, "intent": intent, "steps": len(steps), "tenant_id": self.get_tenant_id()})
+            except RuntimeError as e:
+                inc_errors()
+                self.respond(503, {"error": "database_unavailable", "detail": str(e)})
+                return
             cache_set(f"{self.get_tenant_id()}:{SERVICE_NAME}_last", json.dumps({"query": query}))
             self.respond(200, {"service": SERVICE_NAME, "endpoint": "risk_score", "query": query, "intent": intent, "steps": steps, "result": response, "tools_used": selected_tools})
 

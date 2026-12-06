@@ -935,10 +935,11 @@ func applyForMusharaka(c *gin.Context) {
 	}
 
 	var req struct {
-		BusinessName         string  `json:"business_name" binding:"required"`
-		CustomerContribution float64 `json:"customer_contribution" binding:"required"`
-		BankContribution     float64 `json:"bank_contribution" binding:"required"`
-		CustomerProfitShare  float64 `json:"customer_profit_share" binding:"required"`
+		BusinessName         string     `json:"business_name" binding:"required"`
+		CustomerContribution float64    `json:"customer_contribution" binding:"required"`
+		BankContribution     float64    `json:"bank_contribution" binding:"required"`
+		CustomerProfitShare  float64    `json:"customer_profit_share" binding:"required"`
+		PartnershipEndDate   *time.Time `json:"partnership_end_date"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -964,6 +965,7 @@ func applyForMusharaka(c *gin.Context) {
 		Status:               StatusPending,
 		ReferenceNumber:      generateReferenceNumber("MSH"),
 		ApplicationDate:      now,
+		PartnershipEndDate:   req.PartnershipEndDate,
 		CreatedAt:            now,
 	}
 

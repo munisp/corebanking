@@ -307,13 +307,13 @@ func saveMusharaka(product *MusharakaProduct) error {
 
 	query := `INSERT INTO musharaka_products (id, tenant_id, user_id, business_name, bank_contribution,
 			  customer_contribution, total_capital, bank_profit_share, customer_profit_share, status,
-			  reference_number, application_date, created_at) 
-			  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`
+			  reference_number, application_date, partnership_end_date, created_at)
+			  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`
 
 	_, err := db.Exec(query, product.ID, product.TenantID, product.UserID, product.BusinessName,
 		product.BankContribution, product.CustomerContribution, product.TotalCapital,
 		product.BankProfitShare, product.CustomerProfitShare, product.Status, product.ReferenceNumber,
-		product.ApplicationDate, product.CreatedAt)
+		product.ApplicationDate, product.PartnershipEndDate, product.CreatedAt)
 
 	return err
 }
