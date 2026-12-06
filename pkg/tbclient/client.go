@@ -27,6 +27,9 @@ type (
 	TransferFlags        = tb.TransferFlags
 	CreateAccountResult  = tb.CreateAccountResult
 	CreateTransferResult = tb.CreateTransferResult
+	QueryFilter          = tb.QueryFilter
+	AccountFilter        = tb.AccountFilter
+	AccountBalance       = tb.AccountBalance
 )
 
 // Re-export SDK functions.
@@ -34,6 +37,11 @@ var (
 	ToUint128      = tb.ToUint128
 	BytesToUint128 = tb.BytesToUint128
 )
+
+// DefaultConfig returns a Config with sensible defaults.
+func DefaultConfig() Config {
+	return Config{ClusterID: 0}
+}
 
 // Re-export SDK status constants.
 var (
@@ -346,6 +354,49 @@ func (c *Client) GetAccountBalance(ctx context.Context, id Uint128) (int64, erro
 	credits := Uint128Low(acct.CreditsPosted)
 	debits := Uint128Low(acct.DebitsPosted)
 	return int64(credits) - int64(debits), nil
+}
+
+// QueryAccounts queries accounts from TigerBeetle using the provided filter.
+func (c *Client) QueryAccounts(_ context.Context, filter QueryFilter) ([]Account, error) {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("tbclient: client closed")
+	}
+	c.mu.RUnlock()
+
+	accounts, err := c.tb.QueryAccounts(filter)
+	if err != nil {
+		return nil, fmt.Errorf("tbclient: query accounts: %w", err)
+	}
+	return accounts, nil
+}
+
+// QueryTransfers queries transfers from TigerBeetle using the provided filter.
+func (c *Client) QueryTransfers(_ context.Context, filter QueryFilter) ([]Transfer, error) {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return nil, fmt.Errorf("tbclient: client closed")
+	}
+	c.mu.RUnlock()
+
+	transfers, err := c.tb.QueryTransfers(filter)
+	if err != nil {
+		return nil, fmt.Errorf("tbclient: query transfers: %w", err)
+	}
+	return transfers, nil
+}
+
+// Nop sends a no-op request to verify TigerBeetle connectivity.
+func (c *Client) Nop() error {
+	c.mu.RLock()
+	if c.closed {
+		c.mu.RUnlock()
+		return fmt.Errorf("tbclient: client closed")
+	}
+	c.mu.RUnlock()
+	return c.tb.Nop()
 }
 
 // GetAccountBalanceFull returns detailed balance info for an account.

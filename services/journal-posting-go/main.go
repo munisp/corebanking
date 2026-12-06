@@ -552,7 +552,71 @@ type PostJournalRequest struct {
 	TransactionRef string       `json:"transactionRef"`
 	Narration      string       `json:"narration"`
 	Currency       string       `json:"currency"`
+	PostingDate    string       `json:"postingDate"`
 	Legs           []JournalLeg `json:"legs"`
+}
+
+// periodFromDate extracts a period string (YYYY-MM) from a date string.
+func periodFromDate(dateStr string) string {
+	if len(dateStr) >= 7 {
+		return dateStr[:7]
+	}
+	return dateStr
+}
+
+// isPeriodLocked checks if the given tenant/period is locked in gl_period_locks.
+func isPeriodLocked(tx *sql.Tx, tenantID, period string) (bool, string, error) {
+	var lockedBy string
+	err := tx.QueryRow(`
+		SELECT locked_by FROM gl_period_locks
+		WHERE tenant_id = $1 AND period = $2`, tenantID, period).Scan(&lockedBy)
+	if err == sql.ErrNoRows {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return true, lockedBy, nil
+}
+
+// adminFromClaims extracts admin role from JWT claims context.
+func adminFromClaims(r *http.Request) (string, bool) {
+	claims, ok := r.Context().Value("jwt_claims").(map[string]interface{})
+	if !ok {
+		return "", false
+	}
+	if ra, ok := claims["realm_access"].(map[string]interface{}); ok {
+		if roles, ok := ra["roles"].([]interface{}); ok {
+			for _, role := range roles {
+				if rstr, ok := role.(string); ok {
+					if rstr == "admin" || rstr == "super_admin" || rstr == "gl_admin" {
+						return rstr, true
+					}
+				}
+			}
+		}
+	}
+	if roles, ok := claims["roles"].([]interface{}); ok {
+		for _, role := range roles {
+			if rstr, ok := role.(string); ok {
+				if rstr == "admin" || rstr == "super_admin" || rstr == "gl_admin" {
+					return rstr, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func tenantFromRequest(r *http.Request) string {
+	if claims, ok := r.Context().Value("jwt_claims").(map[string]interface{}); ok {
+		for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
+			if s, ok := claims[k].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return r.Header.Get("x-tenant-id")
 }
 
 func handlePostJournal(w http.ResponseWriter, r *http.Request) {
@@ -697,7 +761,7 @@ func handlePostJournal(w http.ResponseWriter, r *http.Request) {
 	if db != nil {
 		payload, _ := json.Marshal(map[string]interface{}{
 			"journalId": journalID, "tenantId": req.TenantID, "transactionRef": req.TransactionRef,
-			"narration": req.Narration, "currency": req.Currency, "legs": req.Legs,
+			"narration": req.Narration, "currency": req.Currency, "postingDate": req.PostingDate, "legs": req.Legs,
 			"totalAmount": debits,
 		})
 		// Journal record + outbox event in ONE transaction: either both are
@@ -710,11 +774,37 @@ func handlePostJournal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer tx.Rollback()
+
+		// Period lock check: reject postings whose posting_date falls in a locked period.
+		// Checked in the same TX as the insert (fail-closed).
+		postingDate := req.PostingDate
+		if postingDate == "" {
+			postingDate = time.Now().UTC().Format("2006-01-02")
+		}
+		period := periodFromDate(postingDate)
+		locked, lockedBy, err := isPeriodLocked(tx, req.TenantID, period)
+		if err != nil {
+			log.Printf("[%s] period lock check failed (ledger posting DID commit): %v", serviceName, err)
+			w.WriteHeader(500)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "journal_persist_failed", "journalId": journalID})
+			return
+		}
+		if locked {
+			w.WriteHeader(423)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":     "period_locked",
+				"detail":    fmt.Sprintf("posting period %s is locked by %s", period, lockedBy),
+				"period":    period,
+				"locked_by": lockedBy,
+			})
+			return
+		}
+
 		if _, err := tx.ExecContext(r.Context(),
-			`INSERT INTO journal_postings (journal_id, tenant_id, transaction_ref, narration, currency, total_amount, leg_count, payload)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			`INSERT INTO journal_postings (journal_id, tenant_id, transaction_ref, narration, currency, total_amount, leg_count, posting_date, payload)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 			 ON CONFLICT (journal_id) DO NOTHING`,
-			journalID, req.TenantID, req.TransactionRef, req.Narration, req.Currency, int64(debits), len(req.Legs), string(payload)); err != nil {
+			journalID, req.TenantID, req.TransactionRef, req.Narration, req.Currency, int64(debits), len(req.Legs), postingDate, string(payload)); err != nil {
 			log.Printf("[%s] journal record persist failed (ledger posting DID commit): %v", serviceName, err)
 			w.WriteHeader(500)
 			json.NewEncoder(w).Encode(map[string]interface{}{"error": "journal_persist_failed", "journalId": journalID})
@@ -769,6 +859,154 @@ func handleGetJournal(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(payload))
 }
 
+// handleLockPeriod locks a GL period for a tenant. Admin-gated, audit-logged.
+func handleLockPeriod(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		json.NewEncoder(w).Encode(map[string]string{"error": "POST required"})
+		return
+	}
+	role, ok := adminFromClaims(r)
+	if !ok {
+		w.WriteHeader(403)
+		json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: admin role required"})
+		return
+	}
+	var req struct {
+		TenantID string `json:"tenantId"`
+		Period   string `json:"period"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if req.TenantID == "" || req.Period == "" {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "tenantId and period are required"})
+		return
+	}
+	if db == nil {
+		w.WriteHeader(503)
+		json.NewEncoder(w).Encode(map[string]string{"error": "database unavailable"})
+		return
+	}
+	lockedBy := r.Header.Get("x-keycloak-id")
+	if lockedBy == "" {
+		lockedBy = "admin"
+	}
+	_, err := db.Exec(`
+		INSERT INTO gl_period_locks (tenant_id, period, locked_by)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (tenant_id, period) DO NOTHING`,
+		req.TenantID, req.Period, lockedBy)
+	if err != nil {
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": "lock_failed", "detail": err.Error()})
+		return
+	}
+	log.Printf("[%s] period locked tenant=%s period=%s by=%s role=%s", serviceName, req.TenantID, req.Period, lockedBy, role)
+	w.WriteHeader(201)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"tenantId": req.TenantID,
+		"period":   req.Period,
+		"lockedBy": lockedBy,
+		"status":   "locked",
+	})
+}
+
+// handleUnlockPeriod unlocks (reopens) a GL period for a tenant. Admin-gated, audit-logged.
+func handleUnlockPeriod(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		json.NewEncoder(w).Encode(map[string]string{"error": "POST required"})
+		return
+	}
+	role, ok := adminFromClaims(r)
+	if !ok {
+		w.WriteHeader(403)
+		json.NewEncoder(w).Encode(map[string]string{"error": "forbidden: admin role required"})
+		return
+	}
+	var req struct {
+		TenantID string `json:"tenantId"`
+		Period   string `json:"period"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if req.TenantID == "" || req.Period == "" {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "tenantId and period are required"})
+		return
+	}
+	if db == nil {
+		w.WriteHeader(503)
+		json.NewEncoder(w).Encode(map[string]string{"error": "database unavailable"})
+		return
+	}
+	res, err := db.Exec(`DELETE FROM gl_period_locks WHERE tenant_id = $1 AND period = $2`, req.TenantID, req.Period)
+	if err != nil {
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unlock_failed", "detail": err.Error()})
+		return
+	}
+	rowsAffected, _ := res.RowsAffected()
+	unlockedBy := r.Header.Get("x-keycloak-id")
+	if unlockedBy == "" {
+		unlockedBy = "admin"
+	}
+	log.Printf("[%s] period unlocked tenant=%s period=%s by=%s role=%s rows=%d", serviceName, req.TenantID, req.Period, unlockedBy, role, rowsAffected)
+	w.WriteHeader(200)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"tenantId":     req.TenantID,
+		"period":       req.Period,
+		"unlockedBy":   unlockedBy,
+		"rowsAffected": rowsAffected,
+		"status":       "unlocked",
+	})
+}
+
+// handleListPeriodLocks returns all period locks for a tenant.
+func handleListPeriodLocks(w http.ResponseWriter, r *http.Request) {
+	tid := tenantFromRequest(r)
+	if tid == "" {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "tenant_id required"})
+		return
+	}
+	if db == nil {
+		w.WriteHeader(503)
+		json.NewEncoder(w).Encode(map[string]string{"error": "database unavailable"})
+		return
+	}
+	rows, err := db.Query(`SELECT period, locked_at, locked_by FROM gl_period_locks WHERE tenant_id = $1 ORDER BY locked_at DESC`, tid)
+	if err != nil {
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	var locks []map[string]interface{}
+	for rows.Next() {
+		var period, lockedBy string
+		var lockedAt time.Time
+		if err := rows.Scan(&period, &lockedAt, &lockedBy); err == nil {
+			locks = append(locks, map[string]interface{}{
+				"period":   period,
+				"lockedAt": lockedAt.Format(time.RFC3339),
+				"lockedBy": lockedBy,
+			})
+		}
+	}
+	if locks == nil {
+		locks = []map[string]interface{}{}
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"tenantId": tid, "locks": locks})
+}
+
 func initJournalSchema() {
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS journal_postings (
 		journal_id VARCHAR(96) PRIMARY KEY,
@@ -778,6 +1016,7 @@ func initJournalSchema() {
 		currency VARCHAR(8),
 		total_amount BIGINT,
 		leg_count INT,
+		posting_date DATE,
 		payload JSONB,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`)
@@ -794,6 +1033,16 @@ func initJournalSchema() {
 	)`)
 	if err != nil {
 		log.Printf("outbox table creation (may already exist): %v", err)
+	}
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS gl_period_locks (
+		tenant_id TEXT NOT NULL,
+		period TEXT NOT NULL,
+		locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		locked_by TEXT NOT NULL,
+		UNIQUE (tenant_id, period)
+	)`)
+	if err != nil {
+		log.Printf("gl_period_locks table creation (may already exist): %v", err)
 	}
 }
 
@@ -854,6 +1103,9 @@ func main() {
 	mux.HandleFunc("/metrics", metricsHandler)
 	mux.Handle("/v1/journals", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handlePostJournal)))
 	mux.Handle("/v1/journals/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleGetJournal)))
+	mux.Handle("/v1/periods/lock", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleLockPeriod)))
+	mux.Handle("/v1/periods/unlock", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleUnlockPeriod)))
+	mux.Handle("/v1/periods", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(handleListPeriodLocks)))
 
 	handler := otelkit.HTTPMiddleware(panicRecoveryMiddleware(securityMiddleware(mux)))
 

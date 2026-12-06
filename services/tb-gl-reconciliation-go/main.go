@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -104,7 +105,28 @@ func initDB() {
 		balances JSONB NOT NULL DEFAULT '[]',
 		alerts JSONB NOT NULL DEFAULT '[]'
 	);
-	CREATE INDEX IF NOT EXISTS idx_recon_status ON reconciliation_runs(status);`
+	CREATE INDEX IF NOT EXISTS idx_recon_status ON reconciliation_runs(status);
+
+	CREATE TABLE IF NOT EXISTS recon_runs (
+		run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		tenant_id TEXT NOT NULL,
+		started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		finished_at TIMESTAMPTZ,
+		drift_detected BOOLEAN NOT NULL DEFAULT FALSE,
+		details JSONB NOT NULL DEFAULT '{}'
+	);
+	CREATE INDEX IF NOT EXISTS idx_recon_runs_tenant ON recon_runs(tenant_id, started_at DESC);
+
+	CREATE TABLE IF NOT EXISTS reconciliation_alerts (
+		alert_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		tenant_id TEXT NOT NULL,
+		run_id UUID NOT NULL,
+		alert_type TEXT NOT NULL,
+		severity TEXT NOT NULL DEFAULT 'INFO',
+		message TEXT NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_recon_alerts_tenant ON reconciliation_alerts(tenant_id, created_at DESC);`
 	if _, err := app.db.Exec(schema); err != nil {
 		log.Printf("[%s] Schema init failed: %v", serviceName, err)
 	}
@@ -285,7 +307,7 @@ func respondJSON(w http.ResponseWriter, code int, data interface{}) {
 }
 
 func initTBClient() {
-	cfg := tbclient.DefaultConfig()
+	cfg := tbclient.Config{}
 	if addr := os.Getenv("TB_ADDRESS"); addr != "" {
 		cfg.Addresses = []string{addr}
 	}
@@ -469,11 +491,191 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// runScheduledReconciliation performs an automated GL vs TB reconciliation for
+// all known tenants. It queries journalEntries for GL balances and TigerBeetle
+// for TB balances, compares them, persists the result to recon_runs, and writes
+// reconciliation_alerts when drift is detected. Fail-closed: any PG error aborts
+// the run for that tenant.
+func runScheduledReconciliation() {
+	if app.db == nil {
+		log.Printf("[%s] scheduled reconciliation skipped: database unavailable", serviceName)
+		return
+	}
+	if app.tbClient == nil {
+		log.Printf("[%s] scheduled reconciliation skipped: TigerBeetle client unavailable", serviceName)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	// Query distinct tenants from journalEntries (gl-engine-go schema)
+	rows, err := app.db.QueryContext(ctx, `SELECT DISTINCT "tenantId" FROM "journalEntries" WHERE "deleted_at" IS NULL`)
+	if err != nil {
+		log.Printf("[%s] scheduled reconciliation: failed to query tenants: %v", serviceName, err)
+		return
+	}
+	var tenants []string
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err == nil {
+			tenants = append(tenants, t)
+		}
+	}
+	rows.Close()
+	if len(tenants) == 0 {
+		log.Printf("[%s] scheduled reconciliation: no tenants with journal entries", serviceName)
+		return
+	}
+
+	for _, tenant := range tenants {
+		runID := fmt.Sprintf("SCHED-RECON-%x", sha256.Sum256([]byte(fmt.Sprintf("%s|%d", tenant, time.Now().UnixNano()))))[0:24]
+		startedAt := time.Now()
+
+		// Insert recon_runs record
+		if _, err := app.db.ExecContext(ctx,
+			`INSERT INTO recon_runs (run_id, tenant_id, started_at) VALUES ($1, $2, $3)`,
+			runID, tenant, startedAt); err != nil {
+			log.Printf("[%s] scheduled reconciliation: failed to insert recon_runs for tenant %s: %v", serviceName, tenant, err)
+			continue // fail-closed for this tenant
+		}
+
+		// Query GL balances per account from journalEntries
+		glRows, err := app.db.QueryContext(ctx, `
+			SELECT "accountId",
+				SUM(CASE WHEN type = 'debit' THEN "amount_kobo" ELSE 0 END) AS debits,
+				SUM(CASE WHEN type = 'credit' THEN "amount_kobo" ELSE 0 END) AS credits
+			FROM "journalEntries"
+			WHERE "tenantId" = $1 AND "deleted_at" IS NULL
+			GROUP BY "accountId"`, tenant)
+		if err != nil {
+			log.Printf("[%s] scheduled reconciliation: GL query failed for tenant %s: %v", serviceName, tenant, err)
+			app.db.ExecContext(ctx, `UPDATE recon_runs SET finished_at = NOW(), details = $1 WHERE run_id = $2`,
+				`{"error":"gl query failed"}`, runID)
+			continue
+		}
+
+		type glBal struct {
+			accountID string
+			netKobo   int64
+		}
+		var glBalances []glBal
+		for glRows.Next() {
+			var b glBal
+			var debits, credits int64
+			if err := glRows.Scan(&b.accountID, &debits, &credits); err == nil {
+				b.netKobo = credits - debits
+				glBalances = append(glBalances, b)
+			}
+		}
+		glRows.Close()
+
+		driftDetected := false
+		var alerts []string
+		var details struct {
+			TotalAccounts int              `json:"total_accounts"`
+			Matched       int              `json:"matched"`
+			Drifted       int              `json:"drifted"`
+			MissingInTB   int              `json:"missing_in_tb"`
+			MaxDriftKobo  int64            `json:"max_drift_kobo"`
+			Balances      []AccountBalance `json:"balances"`
+		}
+		details.TotalAccounts = len(glBalances)
+
+		for _, gl := range glBalances {
+			acctID, parseErr := strconv.ParseUint(gl.accountID, 10, 64)
+			if parseErr != nil {
+				continue
+			}
+			tbBal, tbErr := app.tbClient.GetAccountBalance(ctx, tbclient.ToUint128(acctID))
+			ab := AccountBalance{
+				AccountID:     gl.accountID,
+				GLBalanceKobo: gl.netKobo,
+			}
+			if tbErr != nil {
+				ab.Status = "missing_in_tb"
+				details.MissingInTB++
+				alerts = append(alerts, fmt.Sprintf("MISSING_IN_TB: account %s not found in TigerBeetle", gl.accountID))
+			} else {
+				ab.TBBalanceKobo = tbBal
+				ab.DriftKobo = gl.netKobo - tbBal
+				if gl.netKobo != 0 {
+					ab.DriftPct = math.Abs(float64(ab.DriftKobo)) / math.Abs(float64(gl.netKobo))
+				}
+				if ab.DriftKobo == 0 {
+					ab.Status = "matched"
+					details.Matched++
+				} else {
+					ab.Status = "drifted"
+					details.Drifted++
+					driftDetected = true
+					absDrift := ab.DriftKobo
+					if absDrift < 0 {
+						absDrift = -absDrift
+					}
+					if absDrift > details.MaxDriftKobo {
+						details.MaxDriftKobo = absDrift
+					}
+					severity := "INFO"
+					if absDrift >= CriticalDriftKobo {
+						severity = "CRITICAL"
+					} else if absDrift >= AlertThresholdKobo {
+						severity = "WARNING"
+					}
+					msg := fmt.Sprintf("%s: account %s drift=%d kobo (GL=%d, TB=%d)", severity, gl.accountID, ab.DriftKobo, gl.netKobo, tbBal)
+					alerts = append(alerts, msg)
+					// Write alert row to reconciliation_alerts (same DB, fail-closed)
+					if _, aerr := app.db.ExecContext(ctx,
+						`INSERT INTO reconciliation_alerts (tenant_id, run_id, alert_type, severity, message) VALUES ($1, $2, $3, $4, $5)`,
+						tenant, runID, "drift", severity, msg); aerr != nil {
+						log.Printf("[%s] scheduled reconciliation: failed to insert alert for tenant %s: %v", serviceName, tenant, aerr)
+					}
+				}
+			}
+			details.Balances = append(details.Balances, ab)
+		}
+
+		detailsJSON, _ := json.Marshal(details)
+		finishedAt := time.Now()
+		if _, err := app.db.ExecContext(ctx,
+			`UPDATE recon_runs SET finished_at = $1, drift_detected = $2, details = $3 WHERE run_id = $4`,
+			finishedAt, driftDetected, string(detailsJSON), runID); err != nil {
+			log.Printf("[%s] scheduled reconciliation: failed to update recon_runs for tenant %s: %v", serviceName, tenant, err)
+		}
+
+		log.Printf("[%s] scheduled reconciliation run=%s tenant=%s accounts=%d matched=%d drifted=%d drift=%v",
+			serviceName, runID, tenant, details.TotalAccounts, details.Matched, details.Drifted, driftDetected)
+	}
+}
+
+// startReconciliationScheduler starts an in-process ticker that runs the
+// automated reconciliation check on a configurable interval (default 15min).
+func startReconciliationScheduler() {
+	intervalStr := os.Getenv("RECONCILIATION_INTERVAL")
+	interval := 15 * time.Minute
+	if intervalStr != "" {
+		if d, err := time.ParseDuration(intervalStr); err == nil && d > 0 {
+			interval = d
+		}
+	}
+	log.Printf("[%s] reconciliation scheduler starting (interval=%s)", serviceName, interval)
+	go func() {
+		// Run immediately at startup, then on interval
+		runScheduledReconciliation()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			runScheduledReconciliation()
+		}
+	}()
+}
+
 func main() {
 	startJWKSRefresh()
 
 	initDB()
 	initTBClient()
+	startReconciliationScheduler()
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "9043"

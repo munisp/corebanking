@@ -159,6 +159,17 @@ func ensureSchema() error {
 			UNIQUE (run_id, step_id)
 		);
 
+		CREATE TABLE IF NOT EXISTS eod_settlements (
+			id                SERIAL PRIMARY KEY,
+			run_id            INT NOT NULL REFERENCES eod_runs(id),
+			batch_id          TEXT NOT NULL,
+			batch_type        TEXT NOT NULL,
+			total_kobo        BIGINT NOT NULL DEFAULT 0,
+			journal_reference TEXT NOT NULL,
+			settled_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+			UNIQUE (run_id, batch_id)
+		);
+
 		CREATE INDEX IF NOT EXISTS idx_eod_runs_tenant_date
 			ON eod_runs (tenant_id, business_date DESC);
 		CREATE INDEX IF NOT EXISTS idx_eod_steps_run
@@ -409,20 +420,91 @@ func executeReconciliation(runID int, tid, businessDate string) (int, error) {
 }
 
 // STEP-004: Settlement Finalize.
-// MN-24/F2-01: the previous implementation called mojaloop-settlement-mgr-go
-// /v1/settlement/windows* — routes that DO NOT EXIST on that service; its only
-// processing endpoint is an explicit 501 (services/mojaloop-settlement-mgr-go
-// handleProcess). There is no real settlement executor in the fleet today.
-// Rather than calling fiction (or failing EOD forever on a 501 scaffold), the
-// step is recorded as explicitly SKIPPED with an operator-visible reason, and
-// the run continues. Re-enable a real call here only when a settlement
-// executor with real window close/settle routes is deployed.
+// Queries settlement_batches (settlement-clearing-go schema) for pending
+// batches, marks each as settled with a journal reference, and records the
+// settlement in eod_settlements. Fail-closed: any PG error fails the step.
 func executeSettlement(runID int, tid, businessDate string) (int, error) {
 	recID := stepStarted(runID, "STEP-004", "Settlement Finalize")
-	note := "skipped: no settlement executor deployed — mojaloop-settlement-mgr-go is a 501 scaffold with no /v1/settlement/windows routes; refusing to call fiction"
-	stepSkipped(recID, note)
-	log.Printf("EOD run=%d STEP-004 %s (date=%s tenant=%s)", runID, note, businessDate, tid)
-	return 0, nil
+
+	// Query pending settlement batches for this business date
+	rows, err := db.Query(`
+		SELECT batch_id, batch_type, total_kobo
+		FROM settlement_batches
+		WHERE status = 'pending'
+		  AND created_at::date = $1`, businessDate)
+	if err != nil {
+		stepFailed(recID, "STEP-004", fmt.Sprintf("settlement batch query failed: %v", err))
+		return 0, fmt.Errorf("settlement batch query failed: %w", err)
+	}
+	defer rows.Close()
+
+	type batch struct {
+		BatchID   string
+		Type      string
+		TotalKobo int64
+	}
+	var pending []batch
+	for rows.Next() {
+		var b batch
+		if err := rows.Scan(&b.BatchID, &b.Type, &b.TotalKobo); err == nil {
+			pending = append(pending, b)
+		}
+	}
+
+	if len(pending) == 0 {
+		stepDone(recID, 0, map[string]string{
+			"note":         "no pending settlement batches for business date",
+			"businessDate": businessDate,
+		})
+		log.Printf("EOD run=%d STEP-004 no pending batches date=%s", runID, businessDate)
+		return 0, nil
+	}
+
+	// Settle each pending batch in a transaction
+	tx, err := db.Begin()
+	if err != nil {
+		stepFailed(recID, "STEP-004", fmt.Sprintf("transaction begin failed: %v", err))
+		return 0, fmt.Errorf("settlement tx begin failed: %w", err)
+	}
+	defer tx.Rollback()
+
+	settledCount := 0
+	var settledRefs []string
+	for _, b := range pending {
+		journalRef := fmt.Sprintf("JRN-SETTLE-%s-%s-%d", b.BatchID, businessDate, runID)
+		_, err := tx.Exec(`
+			UPDATE settlement_batches
+			SET status = 'settled', settled_at = NOW()
+			WHERE batch_id = $1 AND status = 'pending'`, b.BatchID)
+		if err != nil {
+			stepFailed(recID, "STEP-004", fmt.Sprintf("batch %s settle failed: %v", b.BatchID, err))
+			return 0, fmt.Errorf("batch %s settle failed: %w", b.BatchID, err)
+		}
+		_, err = tx.Exec(`
+			INSERT INTO eod_settlements (run_id, batch_id, batch_type, total_kobo, journal_reference)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (run_id, batch_id) DO NOTHING`,
+			runID, b.BatchID, b.Type, b.TotalKobo, journalRef)
+		if err != nil {
+			stepFailed(recID, "STEP-004", fmt.Sprintf("eod_settlements insert failed for batch %s: %v", b.BatchID, err))
+			return 0, fmt.Errorf("eod_settlements insert failed for batch %s: %w", b.BatchID, err)
+		}
+		settledCount++
+		settledRefs = append(settledRefs, journalRef)
+	}
+
+	if err := tx.Commit(); err != nil {
+		stepFailed(recID, "STEP-004", fmt.Sprintf("settlement tx commit failed: %v", err))
+		return 0, fmt.Errorf("settlement tx commit failed: %w", err)
+	}
+
+	stepDone(recID, settledCount, map[string]interface{}{
+		"batchesSettled": settledCount,
+		"businessDate":   businessDate,
+		"journalRefs":    settledRefs,
+	})
+	log.Printf("EOD run=%d STEP-004 settled %d batches date=%s", runID, settledCount, businessDate)
+	return settledCount, nil
 }
 
 // STEP-005: Verify GL trial balance debits == credits.

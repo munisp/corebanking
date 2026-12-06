@@ -191,125 +191,363 @@ async fn transition_matrix(req: actix_web::HttpRequest, data: web::Data<AppState
     }
 }
 
-// ── Middleware integration: TigerBeetle ledger + Kafka events ──────────────
-// The IFRS9 impairment provision is posted to the ledger (Dr impairment charge
-// 5100, Cr loan-loss provision 2600) and an event is published. Fire-and-forget
-// raw HTTP (no extra crate dependency); an outage is logged, never fatal.
-fn mw_tigerbeetle_url() -> String {
-    std::env::var("TIGERBEETLE_URL").unwrap_or_else(|_| "http://tigerbeetle-adapter:3000".to_string())
-}
-fn mw_kafka_url() -> String {
-    std::env::var("KAFKA_REST_URL")
-        .or_else(|_| std::env::var("KAFKA_BROKER_URL"))
-        .unwrap_or_else(|_| "http://kafka-rest-proxy:8082".to_string())
+// ── DURABLE PROVISION POSTING (GL audit gap #2 remediation) ────────────────
+// Replaces the fire-and-forget raw-HTTP middleware (mw_post_provision /
+// mw_publish_provision_event) with a Postgres outbox pattern:
+//   1. ECL computation writes an outbox record in the SAME DB transaction
+//      as the computation result.
+//   2. An in-process relay polls the outbox and POSTs to journal-posting-go.
+//   3. On confirmed journal creation (HTTP 201/200), the relay marks the
+//      outbox record as posted with the returned journal ID.
+//   4. Retries use exponential backoff; after MAX_ATTEMPTS the record is
+//      marked failed.  No silently-dropped postings.
+//
+// Chart-of-Accounts mapping (verified in seed-gl-coa.sql):
+//   Stage 1 : Dr 5201 (Loan Impairment Charge - Stage 1)
+//             Cr 1355 (IFRS 9 ECL Stage 1 (12-month))
+//   Stage 2 : Dr 5202 (Loan Impairment Charge - Stage 2)
+//             Cr 1356 (IFRS 9 ECL Stage 2 (Lifetime))
+//   Stage 3 : Dr 5203 (Loan Impairment Charge - Stage 3)
+//             Cr 1357 (IFRS 9 ECL Stage 3 (Credit-impaired))
+
+fn journal_posting_url() -> String {
+    env_or("JOURNAL_POSTING_URL", "http://journal-posting-go:8080")
 }
 
-async fn mw_http_post(url: &str, body: String) {
-    use tokio::io::AsyncWriteExt;
-    let stripped = match url.strip_prefix("http://") {
-        Some(s) => s,
-        None => return,
+fn journal_posting_token() -> Option<String> {
+    std::env::var("JOURNAL_POSTING_TOKEN").ok().filter(|s| !s.is_empty())
+}
+
+fn provision_accounts_for_stage(stage: u8) -> Option<(u64, u64)> {
+    // Returns (debit_account_id, credit_account_id) in kobo.
+    match stage {
+        1 => Some((5201, 1355)),
+        2 => Some((5202, 1356)),
+        3 => Some((5203, 1357)),
+        _ => None,
+    }
+}
+
+async fn init_schema(db: &PgPool) {
+    let sql = r#"
+    CREATE TABLE IF NOT EXISTS ifrs9_provision_outbox (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id VARCHAR(64) NOT NULL,
+        period VARCHAR(32),
+        stage1_amount_kobo BIGINT NOT NULL DEFAULT 0,
+        stage2_amount_kobo BIGINT NOT NULL DEFAULT 0,
+        stage3_amount_kobo BIGINT NOT NULL DEFAULT 0,
+        payload JSONB NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'posted', 'failed')),
+        attempts INT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        posted_at TIMESTAMPTZ,
+        gl_journal_id VARCHAR(96)
+    );
+    CREATE INDEX IF NOT EXISTS idx_ifrs9_outbox_status_created
+        ON ifrs9_provision_outbox (status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_ifrs9_outbox_tenant_period
+        ON ifrs9_provision_outbox (tenant_id, period);
+    "#;
+    if let Err(e) = sqlx::query(sql).execute(db).await {
+        eprintln!("[ifrs9-engine-rs] schema init warning (table may already exist): {}", e);
+    }
+}
+
+async fn insert_provision_outbox(
+    db: &PgPool,
+    tenant_id: &str,
+    _exposure_id: &str,
+    stage: u8,
+    ecl_kobo: i64,
+    payload: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let (s1, s2, s3) = match stage {
+        1 => (ecl_kobo, 0i64, 0i64),
+        2 => (0i64, ecl_kobo, 0i64),
+        3 => (0i64, 0i64, ecl_kobo),
+        _ => (0i64, 0i64, 0i64),
     };
-    let (hostport, path) = match stripped.find('/') {
-        Some(i) => (&stripped[..i], &stripped[i..]),
-        None => (stripped, "/"),
-    };
-    let addr = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{}:80", hostport)
-    };
-    let connect = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect(&addr),
+    sqlx::query(
+        r#"INSERT INTO ifrs9_provision_outbox
+            (tenant_id, period, stage1_amount_kobo, stage2_amount_kobo, stage3_amount_kobo, payload, status, attempts)
+            VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0)"#,
     )
-    .await;
-    let mut stream = match connect {
-        Ok(Ok(s)) => s,
-        _ => {
-            eprintln!("[ifrs9-engine-rs] middleware post: connect failed {}", addr);
+    .bind(tenant_id)
+    .bind(None::<String>)
+    .bind(s1)
+    .bind(s2)
+    .bind(s3)
+    .bind(payload)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+#[derive(Serialize)]
+struct JournalLeg {
+    account_id: u64,
+    #[serde(rename = "type")]
+    leg_type: String,
+    amount: u64,
+}
+
+#[derive(Serialize)]
+struct PostJournalRequest {
+    tenant_id: String,
+    transaction_ref: String,
+    narration: String,
+    currency: String,
+    legs: Vec<JournalLeg>,
+}
+
+async fn relay_post_outbox_record(
+    record_id: &str,
+    tenant_id: &str,
+    stage: u8,
+    ecl_kobo: i64,
+) -> Result<String, String> {
+    if ecl_kobo <= 0 {
+        return Ok("SKIP_ZERO".into());
+    }
+    let (debit_acct, credit_acct) = match provision_accounts_for_stage(stage) {
+        Some(pair) => pair,
+        None => return Err(format!("invalid stage {}", stage)),
+    };
+    let req_body = PostJournalRequest {
+        tenant_id: tenant_id.to_string(),
+        transaction_ref: format!("IFRS9-ECL-{}-{}", record_id, stage),
+        narration: format!("IFRS9 ECL provision Stage {} — exposure {}", stage, record_id),
+        currency: "NGN".to_string(),
+        legs: vec![
+            JournalLeg {
+                account_id: debit_acct,
+                leg_type: "debit".to_string(),
+                amount: ecl_kobo as u64,
+            },
+            JournalLeg {
+                account_id: credit_acct,
+                leg_type: "credit".to_string(),
+                amount: ecl_kobo as u64,
+            },
+        ],
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return Err(format!("client init failed: {}", e)),
+    };
+    let url = format!("{}/v1/journals", journal_posting_url());
+    let mut req_builder = client.post(&url).json(&req_body);
+    if let Some(token) = journal_posting_token() {
+        req_builder = req_builder.header("Authorization", format!("Bearer {}", token));
+    }
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => return Err(format!("post failed: {}", e)),
+    };
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        let journal_id: String = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|v| v.get("journalId").and_then(|j| j.as_str()).map(String::from))
+            .unwrap_or_else(|| format!("unknown-{}", record_id));
+        Ok(journal_id)
+    } else {
+        Err(format!("journal-posting returned {}: {}", status, body_text))
+    }
+}
+
+const RELAY_MAX_ATTEMPTS: i32 = 10;
+const RELAY_BATCH_SIZE: i64 = 100;
+
+async fn relay_outbox_batch(db: &PgPool) {
+    let rows = match sqlx::query(
+        r#"SELECT id, tenant_id, stage1_amount_kobo, stage2_amount_kobo, stage3_amount_kobo, attempts
+           FROM ifrs9_provision_outbox
+           WHERE status = 'pending' AND attempts < $1
+           ORDER BY created_at
+           LIMIT $2"#,
+    )
+    .bind(RELAY_MAX_ATTEMPTS)
+    .bind(RELAY_BATCH_SIZE)
+    .fetch_all(db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[ifrs9-engine-rs] outbox relay fetch failed: {}", e);
             return;
         }
     };
-    let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        path, hostport, body.len(), body
-    );
-    let _ = stream.write_all(req.as_bytes()).await;
-    let _ = stream.flush().await;
-}
 
-async fn mw_post_provision(exposure_id: &str, ecl_kobo: i64) {
-    if ecl_kobo <= 0 {
-        return;
+    for row in &rows {
+        let id: String = row.get("id");
+        let tenant_id: String = row.get("tenant_id");
+        let s1: i64 = row.get("stage1_amount_kobo");
+        let s2: i64 = row.get("stage2_amount_kobo");
+        let s3: i64 = row.get("stage3_amount_kobo");
+        let attempts: i32 = row.get("attempts");
+
+        // Determine stage and amount from the non-zero column.
+        let (stage, amount) = if s1 > 0 {
+            (1u8, s1)
+        } else if s2 > 0 {
+            (2u8, s2)
+        } else if s3 > 0 {
+            (3u8, s3)
+        } else {
+            (0u8, 0i64)
+        };
+
+        if amount <= 0 {
+            // Nothing to post; mark as posted to clear the record.
+            let _ = sqlx::query(
+                r#"UPDATE ifrs9_provision_outbox
+                   SET status = 'posted', posted_at = NOW()
+                   WHERE id = $1"#,
+            )
+            .bind(&id)
+            .execute(db)
+            .await;
+            continue;
+        }
+
+        // Exponential backoff: skip if attempts > 0 and not enough time has passed.
+        if attempts > 0 {
+            let backoff_secs = 2u64.saturating_pow(attempts as u32);
+            let created_at: Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>> =
+                match sqlx::query("SELECT created_at FROM ifrs9_provision_outbox WHERE id = $1")
+                    .bind(&id)
+                    .fetch_one(db)
+                    .await
+                {
+                    Ok(r) => r.get("created_at"),
+                    Err(_) => None,
+                };
+            if let Some(ca) = created_at {
+                let elapsed = sqlx::types::chrono::Utc::now().signed_duration_since(ca);
+                if elapsed.num_seconds() < backoff_secs as i64 {
+                    continue;
+                }
+            }
+        }
+
+        match relay_post_outbox_record(&id, &tenant_id, stage, amount).await {
+            Ok(journal_id) => {
+                if let Err(e) = sqlx::query(
+                    r#"UPDATE ifrs9_provision_outbox
+                       SET status = 'posted', posted_at = NOW(), gl_journal_id = $1, attempts = attempts + 1
+                       WHERE id = $2"#,
+                )
+                .bind(&journal_id)
+                .bind(&id)
+                .execute(db)
+                .await
+                {
+                    eprintln!("[ifrs9-engine-rs] outbox mark-posted failed for {}: {}", id, e);
+                }
+            }
+            Err(err) => {
+                eprintln!("[ifrs9-engine-rs] outbox relay post failed for {}: {}", id, err);
+                let new_status = if attempts + 1 >= RELAY_MAX_ATTEMPTS {
+                    "failed"
+                } else {
+                    "pending"
+                };
+                if let Err(e) = sqlx::query(
+                    r#"UPDATE ifrs9_provision_outbox
+                       SET status = $1, attempts = attempts + 1
+                       WHERE id = $2"#,
+                )
+                .bind(new_status)
+                .bind(&id)
+                .execute(db)
+                .await
+                {
+                    eprintln!("[ifrs9-engine-rs] outbox mark-failed failed for {}: {}", id, e);
+                }
+            }
+        }
     }
-    let body = serde_json::json!({
-        "transfers": [{
-            "id": format!("ECL-{}", exposure_id),
-            "debitAccount": "5100",
-            "creditAccount": "2600",
-            "amount": ecl_kobo,
-            "currency": "NGN",
-            "ledger": 1,
-            "code": 5001,
-            "flags": 0,
-        }]
-    })
-    .to_string();
-    mw_http_post(&format!("{}/transfers", mw_tigerbeetle_url()), body).await;
 }
 
-async fn mw_publish_provision_event(exposure_id: &str, ecl_kobo: i64, stage: u8) {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let body = serde_json::json!({
-        "eventType": "ifrs9.provision.posted",
-        "service": "ifrs9-engine-rs",
-        "exposureId": exposure_id,
-        "eclKobo": ecl_kobo,
-        "stage": stage,
-        "timestampMs": ts,
-    })
-    .to_string();
-    mw_http_post(&format!("{}/topics/ifrs9.provisions", mw_kafka_url()), body).await;
+async fn start_outbox_relay(db: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            relay_outbox_batch(&db).await;
+        }
+    });
 }
 
-async fn calculate_ecl(req: actix_web::HttpRequest, body: web::Json<EclCalcRequest>) -> HttpResponse {
+async fn calculate_ecl(req: actix_web::HttpRequest, body: web::Json<EclCalcRequest>, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     let ecl_entity = body.exposure_id.clone().unwrap_or_else(|| "ecl-engine".to_string());
     if let Err(resp) = permify_check(&req, "regulatory_scenario", &ecl_entity, "run").await { return resp; }
-    let req = body.into_inner();
-    if req.outstanding_kobo <= 0 {
+    let tenant_id = req.headers()
+        .get("X-Tenant-Id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("bpmgd");
+    let calc_req = body.into_inner();
+    if calc_req.outstanding_kobo <= 0 {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "outstanding_kobo must be positive"}));
     }
-    if req.pd_12m < 0.0 || req.pd_12m > 100.0 {
+    if calc_req.pd_12m < 0.0 || calc_req.pd_12m > 100.0 {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "pd_12m must be 0-100"}));
     }
-    if req.lgd < 0.0 || req.lgd > 100.0 {
+    if calc_req.lgd < 0.0 || calc_req.lgd > 100.0 {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "lgd must be 0-100"}));
     }
-    if req.stage < 1 || req.stage > 3 {
+    if calc_req.stage < 1 || calc_req.stage > 3 {
         return HttpResponse::BadRequest().json(serde_json::json!({"error": "stage must be 1, 2, or 3"}));
     }
-    let (ecl_12m_kobo, ecl_lifetime_kobo) = calc_ecl_kobo(req.outstanding_kobo, req.pd_12m, req.lgd, req.stage, req.remaining_years);
-    let ecl_kobo = if req.stage == 1 { ecl_12m_kobo } else { ecl_lifetime_kobo };
-    let coverage_ratio_bps = if req.outstanding_kobo > 0 {
-        (ecl_kobo as f64 / req.outstanding_kobo as f64 * 10000.0).round() / 100.0
+    let (ecl_12m_kobo, ecl_lifetime_kobo) = calc_ecl_kobo(calc_req.outstanding_kobo, calc_req.pd_12m, calc_req.lgd, calc_req.stage, calc_req.remaining_years);
+    let ecl_kobo = if calc_req.stage == 1 { ecl_12m_kobo } else { ecl_lifetime_kobo };
+    let coverage_ratio_bps = if calc_req.outstanding_kobo > 0 {
+        (ecl_kobo as f64 / calc_req.outstanding_kobo as f64 * 10000.0).round() / 100.0
     } else { 0.0 };
-    let exposure_id = req.exposure_id.clone().unwrap_or_else(|| "unknown".to_string());
-    mw_post_provision(&exposure_id, ecl_kobo).await;
-    mw_publish_provision_event(&exposure_id, ecl_kobo, req.stage).await;
+    let exposure_id = calc_req.exposure_id.clone().unwrap_or_else(|| "unknown".to_string());
+
+    // ── DURABLE POSTING: outbox write in DB transaction ────────────────
+    // Fail-closed: if the outbox cannot be written, the computation endpoint
+    // returns 503 — no silently-dropped postings.
+    let db = match &data.db {
+        Some(d) => d,
+        None => {
+            return source_unavailable("DATABASE_URL not configured; cannot durably record provision posting");
+        }
+    };
+    let payload = serde_json::json!({
+        "exposureId": exposure_id,
+        "stage": calc_req.stage,
+        "eclKobo": ecl_kobo,
+        "ecl12mKobo": ecl_12m_kobo,
+        "eclLifetimeKobo": ecl_lifetime_kobo,
+        "outstandingKobo": calc_req.outstanding_kobo,
+        "pd12m": calc_req.pd_12m,
+        "lgd": calc_req.lgd,
+        "remainingYears": calc_req.remaining_years,
+    });
+    if let Err(e) = insert_provision_outbox(db, tenant_id, &exposure_id, calc_req.stage, ecl_kobo, payload).await {
+        eprintln!("[ifrs9-engine-rs] outbox insert failed (fail-closed): {}", e);
+        return source_unavailable("provision outbox write failed; computation NOT recorded");
+    }
+
     HttpResponse::Ok().json(serde_json::json!({
-        "outstanding_kobo": req.outstanding_kobo,
-        "stage": req.stage, "pd_12m": req.pd_12m, "lgd": req.lgd,
-        "remaining_years": req.remaining_years,
+        "outstanding_kobo": calc_req.outstanding_kobo,
+        "stage": calc_req.stage, "pd_12m": calc_req.pd_12m, "lgd": calc_req.lgd,
+        "remaining_years": calc_req.remaining_years,
         "ecl_12m_kobo": ecl_12m_kobo,
         "ecl_lifetime_kobo": ecl_lifetime_kobo,
         "ecl_kobo": ecl_kobo,
         "coverage_ratio_pct": coverage_ratio_bps,
-        "measurement_basis": if req.stage == 1 { "12-month ECL" } else { "Lifetime ECL" },
+        "measurement_basis": if calc_req.stage == 1 { "12-month ECL" } else { "Lifetime ECL" },
     }))
 }
 
@@ -635,6 +873,11 @@ async fn main() -> std::io::Result<()> {
             None
         }
     };
+    // Initialise schema (outbox table) and start the relay when DB is available.
+    if let Some(ref pool) = db {
+        init_schema(pool).await;
+        start_outbox_relay(pool.clone()).await;
+    }
     let _ = env_or("PORT", "8164");
     let state = web::Data::new(AppState { db });
     println!("IFRS 9 Engine on :8164");

@@ -174,6 +174,17 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_settlements_status ON settlements(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_settlements_created ON settlements(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
+
+        cur.execute("""CREATE TABLE IF NOT EXISTS reconciliation_alerts (
+            alert_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id TEXT NOT NULL,
+            run_id UUID NOT NULL,
+            alert_type TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'INFO',
+            message TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_recon_alerts_tenant ON reconciliation_alerts(tenant_id, created_at DESC)")
     conn.commit()
     logger.info("Schema initialized")
 
