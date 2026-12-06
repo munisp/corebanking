@@ -223,10 +223,10 @@ def list_zakat_reports(x_tenant_id: Optional[str] = Header(None)):
     return {"data": [{"id": str(r["id"]), "period_start": str(r["report_period_start"]), "period_end": str(r["report_period_end"]), "total_eligible": float(r["total_eligible_amount"]), "nisab": float(r["nisab_threshold"]), "zakat_due": float(r["zakat_due"]), "status": r["status"], "created_at": r["created_at"].isoformat()} for r in rows]}
 
 @app.get("/api/v1/zakat/reports/{report_id}")
-def get_zakat_report(report_id: str):
+def get_zakat_report(report_id: str, x_tenant_id: str = Header(...)):
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT * FROM zakat_reports WHERE id = %s::uuid", (report_id,))
+        cur.execute("SELECT * FROM zakat_reports WHERE id = %s::uuid AND tenant_id = %s::uuid", (report_id, x_tenant_id))
         row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="not found")
@@ -319,10 +319,10 @@ def screen_counterparty(body: CounterpartyScreenRequest, x_tenant_id: Optional[s
         raise HTTPException(status_code=503, detail=f"database error: {e}")
 
 @app.get("/api/v1/sharia/screen/{screening_id}")
-def get_screening_result(screening_id: str):
+def get_screening_result(screening_id: str, x_tenant_id: str = Header(...)):
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT * FROM counterparty_screenings WHERE id = %s::uuid", (screening_id,))
+        cur.execute("SELECT * FROM counterparty_screenings WHERE id = %s::uuid AND tenant_id = %s::uuid", (screening_id, x_tenant_id))
         row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="not found")

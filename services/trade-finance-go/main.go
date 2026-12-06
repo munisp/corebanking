@@ -1038,77 +1038,89 @@ func apiV1RouterHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func listTradeTransactions(w http.ResponseWriter, r *http.Request) {
-	if db != nil {
-		rows, err := db.Query("SELECT id, status, data, created_at FROM trade_transactions ORDER BY created_at DESC LIMIT 100")
-		if err == nil {
-			defer rows.Close()
-			var items []map[string]interface{}
-			for rows.Next() {
-				var id, status, dataStr string
-				var createdAt time.Time
-				if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
-					var data map[string]interface{}
-					json.Unmarshal([]byte(dataStr), &data)
-					items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
-				}
-			}
-			respondJSON(w, 200, map[string]interface{}{"transactions": items, "total": len(items)})
-			return
-		}
-		log.Printf("[%s] trade_transactions query failed: %v", serviceName, err)
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
 	}
-	respondJSON(w, 200, map[string]interface{}{"transactions": []interface{}{}, "total": 0})
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := db.Query("SELECT id, status, data, created_at FROM trade_transactions WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100", tenantID)
+	if err != nil {
+		log.Printf("[%s] trade_transactions query failed: %v", serviceName, err)
+		respondJSON(w, 503, map[string]string{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, status, dataStr string
+		var createdAt time.Time
+		if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
+			var data map[string]interface{}
+			json.Unmarshal([]byte(dataStr), &data)
+			items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"transactions": items, "total": len(items)})
 }
 
 func listLC(w http.ResponseWriter, r *http.Request) {
-	if db != nil {
-		rows, err := db.Query("SELECT id, status, data, created_at FROM letters_of_credit ORDER BY created_at DESC LIMIT 100")
-		if err == nil {
-			defer rows.Close()
-			var items []map[string]interface{}
-			for rows.Next() {
-				var id, status, dataStr string
-				var createdAt time.Time
-				if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
-					var data map[string]interface{}
-					json.Unmarshal([]byte(dataStr), &data)
-					items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
-				}
-			}
-			respondJSON(w, 200, map[string]interface{}{"letters_of_credit": items, "total": len(items)})
-			return
-		}
-		log.Printf("[%s] letters_of_credit query failed: %v", serviceName, err)
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
 	}
-	respondJSON(w, 200, map[string]interface{}{"letters_of_credit": []interface{}{}, "total": 0})
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := db.Query("SELECT id, status, data, created_at FROM letters_of_credit WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100", tenantID)
+	if err != nil {
+		log.Printf("[%s] letters_of_credit query failed: %v", serviceName, err)
+		respondJSON(w, 503, map[string]string{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, status, dataStr string
+		var createdAt time.Time
+		if rows.Scan(&id, &status, &dataStr, &createdAt) == nil {
+			var data map[string]interface{}
+			json.Unmarshal([]byte(dataStr), &data)
+			items = append(items, map[string]interface{}{"id": id, "status": status, "data": data, "created_at": createdAt})
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"letters_of_credit": items, "total": len(items)})
 }
 
 func getLCByID(w http.ResponseWriter, r *http.Request, lcID string) {
-	if db != nil {
-		var status, dataStr string
-		var createdAt time.Time
-		err := db.QueryRow("SELECT status, data, created_at FROM letters_of_credit WHERE id = $1", lcID).Scan(&status, &dataStr, &createdAt)
-		if err == nil {
-			var data map[string]interface{}
-			json.Unmarshal([]byte(dataStr), &data)
-			respondJSON(w, 200, map[string]interface{}{"id": lcID, "status": status, "data": data, "created_at": createdAt})
-			return
-		}
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
 	}
-	respondJSON(w, 404, map[string]string{"error": "LC not found"})
+	tenantID := r.Header.Get("X-Tenant-ID")
+	var status, dataStr string
+	var createdAt time.Time
+	err := db.QueryRow("SELECT status, data, created_at FROM letters_of_credit WHERE id = $1 AND tenant_id = $2", lcID, tenantID).Scan(&status, &dataStr, &createdAt)
+	if err != nil {
+		respondJSON(w, 404, map[string]string{"error": "LC not found"})
+		return
+	}
+	var data map[string]interface{}
+	json.Unmarshal([]byte(dataStr), &data)
+	respondJSON(w, 200, map[string]interface{}{"id": lcID, "status": status, "data": data, "created_at": createdAt})
 }
 
 func createLC(w http.ResponseWriter, r *http.Request) {
 	var body map[string]interface{}
 	json.NewDecoder(r.Body).Decode(&body)
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
 	lcID := fmt.Sprintf("LC-%d", time.Now().UnixNano())
-	if db != nil {
-		dataBytes, _ := json.Marshal(body)
-		_, err := db.Exec("INSERT INTO letters_of_credit (id, status, data, created_at) VALUES ($1, $2, $3, NOW())", lcID, "pending", string(dataBytes))
-		if err != nil {
-			respondJSON(w, 503, map[string]string{"error": "db unavailable: LC not created"})
-			return
-		}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	dataBytes, _ := json.Marshal(body)
+	_, err := db.Exec("INSERT INTO letters_of_credit (id, status, data, tenant_id, created_at) VALUES ($1, $2, $3, $4, NOW())", lcID, "pending", string(dataBytes), tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable: LC not created"})
+		return
 	}
 	respondJSON(w, 201, map[string]interface{}{"id": lcID, "status": "pending", "message": "LC created"})
 }

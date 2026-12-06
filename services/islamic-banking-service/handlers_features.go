@@ -186,7 +186,15 @@ func generateMusharakaScheduleHandler(c *gin.Context) {
 		SendError(c.Writer, "not_found", "Musharaka product not found", http.StatusNotFound, nil)
 		return
 	}
-	if err := generateMusharakaSchedule(id, tenantID, product.TotalCapital, product.BankContribution, product.CustomerContribution, 12); err != nil {
+	// Tenure derived from partnership window; default 12 months when no end date is set.
+	tenureMonths := 12
+	if product.PartnershipEndDate != nil {
+		m := int(product.PartnershipEndDate.Sub(product.CreatedAt).Hours() / (24 * 30))
+		if m > 0 {
+			tenureMonths = m
+		}
+	}
+	if err := generateMusharakaSchedule(id, tenantID, product.TotalCapital, product.BankContribution, product.CustomerContribution, tenureMonths); err != nil {
 		SendError(c.Writer, "internal_error", "Failed to generate schedule: "+err.Error(), http.StatusServiceUnavailable, nil)
 		return
 	}

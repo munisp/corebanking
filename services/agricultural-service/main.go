@@ -2066,9 +2066,13 @@ func (s *AgriculturalService) GetPortfolioAnalytics(w http.ResponseWriter, r *ht
 		`SELECT COUNT(*) FROM agricultural_loans WHERE tenant_id = $1 AND status = 'completed'`, tenantID).Scan(&completedLoans)
 
 	// Get crop distribution
-	rows, _ := s.db.QueryContext(r.Context(),
+	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT crop_type, COUNT(*), SUM(loan_amount) FROM agricultural_loans 
 		WHERE tenant_id = $1 GROUP BY crop_type`, tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database error"})
+		return
+	}
 	defer rows.Close()
 
 	cropDistribution := make([]map[string]interface{}, 0)
@@ -2096,9 +2100,13 @@ func (s *AgriculturalService) GetRiskAnalytics(w http.ResponseWriter, r *http.Re
 	tenantID := r.Header.Get("X-Tenant-ID")
 
 	// Get risk distribution
-	rows, _ := s.db.QueryContext(r.Context(),
+	rows, err := s.db.QueryContext(r.Context(),
 		`SELECT weather_risk, COUNT(*), SUM(outstanding_amount) FROM agricultural_loans 
 		WHERE tenant_id = $1 AND status = 'active' GROUP BY weather_risk`, tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "database error"})
+		return
+	}
 	defer rows.Close()
 
 	riskDistribution := make([]map[string]interface{}, 0)
@@ -2359,7 +2367,8 @@ func (s *AgriculturalService) ListCooperativeFinancials(w http.ResponseWriter, r
 		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, cooperative_id, reporting_period, total_revenue, total_expenses, net_income, member_equity, outstanding_loans, loan_repayment_rate, created_at FROM cooperative_financials ORDER BY created_at DESC LIMIT 100`)
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, cooperative_id, reporting_period, total_revenue, total_expenses, net_income, member_equity, outstanding_loans, loan_repayment_rate, created_at FROM cooperative_financials WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`, tenantID)
 	if err != nil {
 		respondJSON(w, 503, map[string]string{"error": "db query failed"})
 		return
@@ -2367,11 +2376,11 @@ func (s *AgriculturalService) ListCooperativeFinancials(w http.ResponseWriter, r
 	defer rows.Close()
 	var items []map[string]interface{}
 	for rows.Next() {
-		var id, tenantID, coopID, period string
+		var id, rowTenantID, coopID, period string
 		var revenue, expenses, netIncome, equity, outstanding, repaymentRate float64
 		var createdAt time.Time
-		if rows.Scan(&id, &tenantID, &coopID, &period, &revenue, &expenses, &netIncome, &equity, &outstanding, &repaymentRate, &createdAt) == nil {
-			items = append(items, map[string]interface{}{"id": id, "tenant_id": tenantID, "cooperative_id": coopID, "reporting_period": period, "total_revenue": revenue, "total_expenses": expenses, "net_income": netIncome, "member_equity": equity, "outstanding_loans": outstanding, "loan_repayment_rate": repaymentRate, "created_at": createdAt})
+		if rows.Scan(&id, &rowTenantID, &coopID, &period, &revenue, &expenses, &netIncome, &equity, &outstanding, &repaymentRate, &createdAt) == nil {
+			items = append(items, map[string]interface{}{"id": id, "tenant_id": rowTenantID, "cooperative_id": coopID, "reporting_period": period, "total_revenue": revenue, "total_expenses": expenses, "net_income": netIncome, "member_equity": equity, "outstanding_loans": outstanding, "loan_repayment_rate": repaymentRate, "created_at": createdAt})
 		}
 	}
 	respondJSON(w, 200, map[string]interface{}{"items": items, "total": len(items)})
@@ -2383,7 +2392,8 @@ func (s *AgriculturalService) ListMultiPerilCropInsurance(w http.ResponseWriter,
 		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, farmer_id, crop_type, coverage_area, sum_insured, premium, policy_start, policy_end, status, created_at FROM multi_peril_crop_insurance ORDER BY created_at DESC LIMIT 100`)
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, tenant_id, farmer_id, crop_type, coverage_area, sum_insured, premium, policy_start, policy_end, status, created_at FROM multi_peril_crop_insurance WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`, tenantID)
 	if err != nil {
 		respondJSON(w, 503, map[string]string{"error": "db query failed"})
 		return
@@ -2391,12 +2401,12 @@ func (s *AgriculturalService) ListMultiPerilCropInsurance(w http.ResponseWriter,
 	defer rows.Close()
 	var items []map[string]interface{}
 	for rows.Next() {
-		var id, tenantID, farmerID, cropType, status string
+		var id, rowTenantID, farmerID, cropType, status string
 		var coverageArea, sumInsured, premium float64
 		var policyStart, policyEnd string
 		var createdAt time.Time
-		if rows.Scan(&id, &tenantID, &farmerID, &cropType, &coverageArea, &sumInsured, &premium, &policyStart, &policyEnd, &status, &createdAt) == nil {
-			items = append(items, map[string]interface{}{"id": id, "tenant_id": tenantID, "farmer_id": farmerID, "crop_type": cropType, "coverage_area": coverageArea, "sum_insured": sumInsured, "premium": premium, "policy_start": policyStart, "policy_end": policyEnd, "status": status, "created_at": createdAt})
+		if rows.Scan(&id, &rowTenantID, &farmerID, &cropType, &coverageArea, &sumInsured, &premium, &policyStart, &policyEnd, &status, &createdAt) == nil {
+			items = append(items, map[string]interface{}{"id": id, "tenant_id": rowTenantID, "farmer_id": farmerID, "crop_type": cropType, "coverage_area": coverageArea, "sum_insured": sumInsured, "premium": premium, "policy_start": policyStart, "policy_end": policyEnd, "status": status, "created_at": createdAt})
 		}
 	}
 	respondJSON(w, 200, map[string]interface{}{"items": items, "total": len(items)})
@@ -2467,8 +2477,18 @@ func (s *AgriculturalService) CreateAgricultureLoan(w http.ResponseWriter, r *ht
 
 func (s *AgriculturalService) GetAgricultureAnalytics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	var totalFarmers, totalLoans, activeLoans int
+	var totalLoanValue float64
+	s.db.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(SUM(loan_amount), 0) FROM agricultural_loans WHERE tenant_id = $1`, tenantID).Scan(&totalLoans, &totalLoanValue)
+	s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM agricultural_loans WHERE tenant_id = $1 AND status = 'active'`, tenantID).Scan(&activeLoans)
+	s.db.QueryRowContext(r.Context(), `SELECT COUNT(DISTINCT farmer_id) FROM agricultural_loans WHERE tenant_id = $1`, tenantID).Scan(&totalFarmers)
 	respondJSON(w, 200, map[string]interface{}{
-		"total_farmers": 0, "total_loans": 0, "total_loan_value": 0, "active_loans": 0,
+		"total_farmers": totalFarmers, "total_loans": totalLoans, "total_loan_value": totalLoanValue, "active_loans": activeLoans,
 		"total_farms": 0, "total_hectares": 0, "crop_distribution": map[string]int{},
 		"risk_distribution": map[string]int{}, "period": "current",
 	})

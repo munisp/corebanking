@@ -1677,21 +1677,21 @@ func adminEntityInsert(id, entityType, status string, data []byte, tenantID stri
 	return err
 }
 
-func adminEntityUpdate(id string, data []byte, status string) error {
+func adminEntityUpdate(id string, data []byte, status string, tenantID string) error {
 	if db == nil {
 		return fmt.Errorf("no db")
 	}
-	_, err := db.Exec("UPDATE admin_entities SET data = $1, status = $2, updated_at = NOW() WHERE id = $3", string(data), status, id)
+	_, err := db.Exec("UPDATE admin_entities SET data = $1, status = $2, updated_at = NOW() WHERE id = $3 AND tenant_id = $4", string(data), status, id, tenantID)
 	return err
 }
 
-func adminEntityGetByID(id string) (map[string]interface{}, error) {
+func adminEntityGetByID(id string, tenantID string) (map[string]interface{}, error) {
 	if db == nil {
 		return nil, fmt.Errorf("no db")
 	}
-	var entityType, status, dataStr, tenantID string
+	var entityType, status, dataStr, rowTenantID string
 	var createdAt, updatedAt time.Time
-	err := db.QueryRow("SELECT entity_type, status, data, tenant_id, created_at, updated_at FROM admin_entities WHERE id = $1", id).Scan(&entityType, &status, &dataStr, &tenantID, &createdAt, &updatedAt)
+	err := db.QueryRow("SELECT entity_type, status, data, tenant_id, created_at, updated_at FROM admin_entities WHERE id = $1 AND tenant_id = $2", id, tenantID).Scan(&entityType, &status, &dataStr, &rowTenantID, &createdAt, &updatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1699,34 +1699,34 @@ func adminEntityGetByID(id string) (map[string]interface{}, error) {
 	json.Unmarshal([]byte(dataStr), &data)
 	return map[string]interface{}{
 		"id": id, "entity_type": entityType, "status": status, "data": data,
-		"tenant_id": tenantID, "created_at": createdAt, "updated_at": updatedAt,
+		"tenant_id": rowTenantID, "created_at": createdAt, "updated_at": updatedAt,
 	}, nil
 }
 
-func adminEntityList(entityType string, limit, offset int) ([]map[string]interface{}, int, error) {
+func adminEntityList(entityType string, limit, offset int, tenantID string) ([]map[string]interface{}, int, error) {
 	if db == nil {
 		return nil, 0, fmt.Errorf("no db")
 	}
-	rows, err := db.Query("SELECT id, status, data, tenant_id, created_at, updated_at FROM admin_entities WHERE entity_type = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3", entityType, limit, offset)
+	rows, err := db.Query("SELECT id, status, data, tenant_id, created_at, updated_at FROM admin_entities WHERE entity_type = $1 AND tenant_id = $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4", entityType, tenantID, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	var items []map[string]interface{}
 	for rows.Next() {
-		var id, status, dataStr, tenantID string
+		var id, status, dataStr, rowTenantID string
 		var createdAt, updatedAt time.Time
-		if rows.Scan(&id, &status, &dataStr, &tenantID, &createdAt, &updatedAt) == nil {
+		if rows.Scan(&id, &status, &dataStr, &rowTenantID, &createdAt, &updatedAt) == nil {
 			var data map[string]interface{}
 			json.Unmarshal([]byte(dataStr), &data)
 			items = append(items, map[string]interface{}{
 				"id": id, "status": status, "data": data,
-				"tenant_id": tenantID, "created_at": createdAt, "updated_at": updatedAt,
+				"tenant_id": rowTenantID, "created_at": createdAt, "updated_at": updatedAt,
 			})
 		}
 	}
 	var total int
-	db.QueryRow("SELECT COUNT(*) FROM admin_entities WHERE entity_type = $1", entityType).Scan(&total)
+	db.QueryRow("SELECT COUNT(*) FROM admin_entities WHERE entity_type = $1 AND tenant_id = $2", entityType, tenantID).Scan(&total)
 	return items, total, nil
 }
 
@@ -1781,16 +1781,17 @@ func adminRouterHandler(w http.ResponseWriter, r *http.Request) {
 func adminDevelopersHandler(w http.ResponseWriter, r *http.Request, segments []string) {
 	if r.Method == "GET" && len(segments) == 1 {
 		limit, offset := parsePageParams(r, 25, 100)
-		if db != nil {
-			items, total, err := adminEntityList("developer", limit, offset)
-			if err != nil {
-				respondJSON(w, 503, map[string]string{"error": "db unavailable"})
-				return
-			}
-			respondJSON(w, 200, map[string]interface{}{"developers": items, "total": total, "page": offset/limit + 1, "limit": limit})
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 			return
 		}
-		respondJSON(w, 200, map[string]interface{}{"developers": []interface{}{}, "total": 0, "page": 1, "limit": 25})
+		tenantID := r.Header.Get("X-Tenant-ID")
+		items, total, err := adminEntityList("developer", limit, offset, tenantID)
+		if err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
+		respondJSON(w, 200, map[string]interface{}{"developers": items, "total": total, "page": offset/limit + 1, "limit": limit})
 		return
 	}
 	respondJSON(w, 404, map[string]string{"error": "not found"})
@@ -1799,16 +1800,17 @@ func adminDevelopersHandler(w http.ResponseWriter, r *http.Request, segments []s
 func adminOrganizationsHandler(w http.ResponseWriter, r *http.Request, segments []string) {
 	if r.Method == "GET" && len(segments) == 1 {
 		limit, offset := parsePageParams(r, 25, 100)
-		if db != nil {
-			items, total, err := adminEntityList("organization", limit, offset)
-			if err != nil {
-				respondJSON(w, 503, map[string]string{"error": "db unavailable"})
-				return
-			}
-			respondJSON(w, 200, map[string]interface{}{"organizations": items, "total": total, "page": offset/limit + 1, "limit": limit})
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 			return
 		}
-		respondJSON(w, 200, map[string]interface{}{"organizations": []interface{}{}, "total": 0, "page": 1, "limit": 25})
+		tenantID := r.Header.Get("X-Tenant-ID")
+		items, total, err := adminEntityList("organization", limit, offset, tenantID)
+		if err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
+		respondJSON(w, 200, map[string]interface{}{"organizations": items, "total": total, "page": offset/limit + 1, "limit": limit})
 		return
 	}
 	respondJSON(w, 404, map[string]string{"error": "not found"})
@@ -1817,22 +1819,17 @@ func adminOrganizationsHandler(w http.ResponseWriter, r *http.Request, segments 
 func adminKybHandler(w http.ResponseWriter, r *http.Request, segments []string) {
 	if r.Method == "GET" && len(segments) == 3 && segments[2] == "review" {
 		orgID := segments[1]
-		if db != nil {
-			item, err := adminEntityGetByID(orgID)
-			if err != nil {
-				respondJSON(w, 404, map[string]string{"error": "KYB application not found"})
-				return
-			}
-			respondJSON(w, 200, item)
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 			return
 		}
-		respondJSON(w, 200, map[string]interface{}{
-			"organization_id": orgID, "organization_name": "Demo Org", "legal_name": "Demo Legal",
-			"registration_number": "REG-001", "country": "NG", "address": "Lagos", "website": "https://demo.ng",
-			"contact_email": "demo@demo.ng", "contact_phone": "+234", "submitted_at": time.Now().Format(time.RFC3339),
-			"documents": []interface{}{}, "verification_checks": map[string]interface{}{},
-			"risk_score": nil,
-		})
+		tenantID := r.Header.Get("X-Tenant-ID")
+		item, err := adminEntityGetByID(orgID, tenantID)
+		if err != nil {
+			respondJSON(w, 404, map[string]string{"error": "KYB application not found"})
+			return
+		}
+		respondJSON(w, 200, item)
 		return
 	}
 	respondJSON(w, 404, map[string]string{"error": "not found"})
@@ -1841,22 +1838,17 @@ func adminKybHandler(w http.ResponseWriter, r *http.Request, segments []string) 
 func adminAppsHandler(w http.ResponseWriter, r *http.Request, segments []string) {
 	if r.Method == "GET" && len(segments) == 3 && segments[2] == "review" {
 		appID := segments[1]
-		if db != nil {
-			item, err := adminEntityGetByID(appID)
-			if err != nil {
-				respondJSON(w, 404, map[string]string{"error": "App not found"})
-				return
-			}
-			respondJSON(w, 200, item)
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
 			return
 		}
-		respondJSON(w, 200, map[string]interface{}{
-			"app_id": appID, "name": "Demo App", "description": "A demo app", "developer_id": "dev-1",
-			"organization_id": "org-1", "version": "1.0.0", "category": "Finance", "submitted_at": time.Now().Format(time.RFC3339),
-			"api_scopes": []string{}, "webhook_url": "", "redirect_uris": []string{}, "screenshots": []string{},
-			"privacy_policy_url": "", "terms_url": "", "review_checklist": map[string]interface{}{},
-			"risk_assessment": map[string]interface{}{"risk_level": "low", "data_sensitivity": "low", "requires_additional_review": false},
-		})
+		tenantID := r.Header.Get("X-Tenant-ID")
+		item, err := adminEntityGetByID(appID, tenantID)
+		if err != nil {
+			respondJSON(w, 404, map[string]string{"error": "App not found"})
+			return
+		}
+		respondJSON(w, 200, item)
 		return
 	}
 	respondJSON(w, 404, map[string]string{"error": "not found"})
@@ -1866,13 +1858,16 @@ func adminSecurityHandler(w http.ResponseWriter, r *http.Request, segments []str
 	if r.Method == "POST" && len(segments) == 2 && segments[1] == "scans" {
 		var body map[string]interface{}
 		json.NewDecoder(r.Body).Decode(&body)
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
 		scanID := fmt.Sprintf("SCAN-%08X", secureUint32())
-		if db != nil {
-			dataBytes, _ := json.Marshal(body)
-			if err := adminEntityInsert(scanID, "security_scan", "pending", dataBytes, ""); err != nil {
-				respondJSON(w, 503, map[string]string{"error": "db unavailable: scan not created"})
-				return
-			}
+		dataBytes, _ := json.Marshal(body)
+		tenantID := r.Header.Get("X-Tenant-ID")
+		if err := adminEntityInsert(scanID, "security_scan", "pending", dataBytes, tenantID); err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable: scan not created"})
+			return
 		}
 		respondJSON(w, 201, map[string]interface{}{"scan_id": scanID, "status": "pending", "message": "Scan initiated"})
 		return
@@ -1905,13 +1900,16 @@ func adminFeesHandler(w http.ResponseWriter, r *http.Request, segments []string)
 	if r.Method == "POST" && len(segments) == 2 && segments[1] == "configs" {
 		var body map[string]interface{}
 		json.NewDecoder(r.Body).Decode(&body)
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
 		configID := fmt.Sprintf("FEE-%08X", secureUint32())
-		if db != nil {
-			dataBytes, _ := json.Marshal(body)
-			if err := adminEntityInsert(configID, "fee_config", "active", dataBytes, ""); err != nil {
-				respondJSON(w, 503, map[string]string{"error": "db unavailable: config not created"})
-				return
-			}
+		tenantID := r.Header.Get("X-Tenant-ID")
+		dataBytes, _ := json.Marshal(body)
+		if err := adminEntityInsert(configID, "fee_config", "active", dataBytes, tenantID); err != nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable: config not created"})
+			return
 		}
 		respondJSON(w, 201, map[string]interface{}{"id": configID, "message": "Fee config created"})
 		return
@@ -1964,15 +1962,18 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request, segments []strin
 	if r.Method == "PUT" && len(segments) == 2 && segments[1] == "platform" {
 		var body map[string]interface{}
 		json.NewDecoder(r.Body).Decode(&body)
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
 		configID := "platform-config"
-		if db != nil {
-			dataBytes, _ := json.Marshal(body)
-			if err := adminEntityUpdate(configID, dataBytes, "active"); err != nil {
-				// Try insert if update fails
-				if err := adminEntityInsert(configID, "platform_config", "active", dataBytes, ""); err != nil {
-					respondJSON(w, 503, map[string]string{"error": "db unavailable: config not saved"})
-					return
-				}
+		tenantID := r.Header.Get("X-Tenant-ID")
+		dataBytes, _ := json.Marshal(body)
+		if err := adminEntityUpdate(configID, dataBytes, "active", tenantID); err != nil {
+			// Try insert if update fails
+			if err := adminEntityInsert(configID, "platform_config", "active", dataBytes, tenantID); err != nil {
+				respondJSON(w, 503, map[string]string{"error": "db unavailable: config not saved"})
+				return
 			}
 		}
 		respondJSON(w, 200, map[string]interface{}{"message": "Platform settings updated"})
@@ -1983,6 +1984,10 @@ func adminConfigHandler(w http.ResponseWriter, r *http.Request, segments []strin
 
 func adminSystemHandler(w http.ResponseWriter, r *http.Request, segments []string) {
 	if r.Method == "GET" && len(segments) == 2 && segments[1] == "health" {
+		if db == nil {
+			respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+			return
+		}
 		respondJSON(w, 200, map[string]interface{}{
 			"status": "healthy", "services": map[string]string{"database": "healthy", "redis": "healthy", "apisix": "healthy", "storage": "healthy"},
 			"metrics": map[string]interface{}{"uptime_seconds": int(time.Since(startTime).Seconds()), "cpu_usage_percent": 0, "memory_usage_percent": 0, "disk_usage_percent": 0},

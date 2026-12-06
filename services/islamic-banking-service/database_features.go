@@ -53,7 +53,12 @@ func generateMurabahaSchedule(murabahaID, tenantID string, costPrice, sellingPri
 	if db == nil {
 		return fmt.Errorf("database not available")
 	}
-	if _, err := db.Exec(`DELETE FROM murabaha_installments WHERE murabaha_id = $1`, murabahaID); err != nil {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM murabaha_installments WHERE murabaha_id = $1`, murabahaID); err != nil {
 		return err
 	}
 	costKobo := int64(costPrice * 100)
@@ -78,7 +83,7 @@ func generateMurabahaSchedule(murabahaID, tenantID string, costPrice, sellingPri
 			remaining = 0
 		}
 		dueDate := now.AddDate(0, i, 0)
-		_, err := db.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO murabaha_installments (murabaha_id, tenant_id, installment_number, due_date, principal_amount, profit_amount, total_amount, remaining_balance, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			murabahaID, tenantID, i, dueDate, principal, profit, total, remaining, "pending",
 		)
@@ -86,7 +91,7 @@ func generateMurabahaSchedule(murabahaID, tenantID string, costPrice, sellingPri
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func fetchMurabahaSchedule(murabahaID, tenantID string) ([]MurabahaInstallment, error) {
@@ -324,7 +329,12 @@ func generateMusharakaSchedule(musharakaID, tenantID string, totalCapital, bankC
 	if db == nil {
 		return fmt.Errorf("database not available")
 	}
-	_, err := db.Exec(`DELETE FROM musharaka_equity_schedules WHERE musharaka_id = $1`, musharakaID)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`DELETE FROM musharaka_equity_schedules WHERE musharaka_id = $1`, musharakaID)
 	if err != nil {
 		return err
 	}
@@ -353,7 +363,7 @@ func generateMusharakaSchedule(musharakaID, tenantID string, totalCapital, bankC
 		}
 		start := now.AddDate(0, i-1, 0)
 		end := now.AddDate(0, i, 0)
-		_, err := db.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO musharaka_equity_schedules (musharaka_id, tenant_id, period_number, period_start, period_end, bank_equity_before, customer_equity_before, bank_buyback_amount, bank_equity_after, customer_equity_after, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
 			musharakaID, tenantID, i, start, end,
 			float64(beforeBank)/100.0, float64(beforeCustomer)/100.0, float64(bb)/100.0,
@@ -363,7 +373,7 @@ func generateMusharakaSchedule(musharakaID, tenantID string, totalCapital, bankC
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func fetchMusharakaSchedule(musharakaID, tenantID string) ([]MusharakaEquitySchedule, error) {
@@ -488,7 +498,12 @@ func generateIjaraRentalSchedule(ijaraID, tenantID string, assetValue float64, t
 	if db == nil {
 		return fmt.Errorf("database not available")
 	}
-	_, err := db.Exec(`DELETE FROM ijara_rental_schedules WHERE ijara_id = $1`, ijaraID)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`DELETE FROM ijara_rental_schedules WHERE ijara_id = $1`, ijaraID)
 	if err != nil {
 		return err
 	}
@@ -505,7 +520,7 @@ func generateIjaraRentalSchedule(ijaraID, tenantID string, assetValue float64, t
 		start := now.AddDate(0, i-1, 0)
 		end := now.AddDate(0, i, 0)
 		totalDueKobo := monthlyRentalKobo + maintenanceKobo
-		_, err := db.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO ijara_rental_schedules (ijara_id, tenant_id, period_number, period_start, period_end, rental_amount, maintenance_reserve, total_due, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 			ijaraID, tenantID, i, start, end, float64(monthlyRentalKobo)/100.0, float64(maintenanceKobo)/100.0, float64(totalDueKobo)/100.0, "pending",
 		)
@@ -513,7 +528,7 @@ func generateIjaraRentalSchedule(ijaraID, tenantID string, assetValue float64, t
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func fetchIjaraRentalSchedule(ijaraID, tenantID string) ([]IjaraRentalSchedule, error) {
@@ -653,26 +668,42 @@ func recordSalamDelivery(salamID, tenantID string, qtyDelivered float64, deliver
 	if db == nil {
 		return nil, fmt.Errorf("database not available")
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	var maxBatch int
-	db.QueryRow(`SELECT COALESCE(MAX(delivery_batch), 0) FROM salam_delivery_tracking WHERE salam_id = $1`, salamID).Scan(&maxBatch)
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(delivery_batch), 0) FROM salam_delivery_tracking WHERE salam_id = $1`, salamID).Scan(&maxBatch); err != nil {
+		return nil, err
+	}
 	d := &SalamDelivery{
 		ID: uuid.New().String(), SalamID: salamID, TenantID: tenantID,
 		DeliveryBatch: maxBatch + 1, QuantityDelivered: qtyDelivered,
 		DeliveryDate: deliveryDate, QualityGrade: qualityGrade, Notes: notes,
 		Status: "partial", CreatedAt: time.Now(),
 	}
-	_, err := db.Exec(`INSERT INTO salam_delivery_tracking (id, salam_id, tenant_id, delivery_batch, quantity_delivered, delivery_date, quality_grade, status, notes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+	_, err = tx.Exec(`INSERT INTO salam_delivery_tracking (id, salam_id, tenant_id, delivery_batch, quantity_delivered, delivery_date, quality_grade, status, notes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		d.ID, d.SalamID, d.TenantID, d.DeliveryBatch, d.QuantityDelivered, d.DeliveryDate, d.QualityGrade, d.Status, d.Notes, d.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	var totalDelivered float64
-	db.QueryRow(`SELECT COALESCE(SUM(quantity_delivered), 0) FROM salam_delivery_tracking WHERE salam_id = $1`, salamID).Scan(&totalDelivered)
+	if err := tx.QueryRow(`SELECT COALESCE(SUM(quantity_delivered), 0) FROM salam_delivery_tracking WHERE salam_id = $1`, salamID).Scan(&totalDelivered); err != nil {
+		return nil, err
+	}
 	var contractQty float64
-	db.QueryRow(`SELECT quantity FROM salam_contracts WHERE id = $1`, salamID).Scan(&contractQty)
+	if err := tx.QueryRow(`SELECT quantity FROM salam_contracts WHERE id = $1 AND tenant_id = $2`, salamID, tenantID).Scan(&contractQty); err != nil {
+		return nil, err
+	}
 	if totalDelivered >= contractQty {
-		db.Exec(`UPDATE salam_contracts SET status = 'delivered', updated_at = $1 WHERE id = $2`, time.Now(), salamID)
+		if _, err := tx.Exec(`UPDATE salam_contracts SET status = 'delivered', updated_at = $1 WHERE id = $2 AND tenant_id = $3`, time.Now(), salamID, tenantID); err != nil {
+			return nil, err
+		}
 		d.Status = "completed"
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return d, nil
 }
@@ -817,14 +848,19 @@ func createIstisnaMilestones(istisnaID, tenantID string, totalValue float64, mil
 	if db == nil {
 		return fmt.Errorf("database not available")
 	}
-	_, err := db.Exec(`DELETE FROM istisna_milestones WHERE istisna_id = $1`, istisnaID)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`DELETE FROM istisna_milestones WHERE istisna_id = $1`, istisnaID)
 	if err != nil {
 		return err
 	}
 	totalKobo := int64(totalValue * 100)
 	for i, m := range milestones {
 		paymentKobo := totalKobo * int64(m.Percentage*100) / 10000
-		_, err := db.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO istisna_milestones (istisna_id, tenant_id, milestone_number, description, payment_percentage, payment_amount, due_date, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 			istisnaID, tenantID, i+1, m.Description, m.Percentage, float64(paymentKobo)/100.0, m.DueDate, "pending",
 		)
@@ -832,7 +868,7 @@ func createIstisnaMilestones(istisnaID, tenantID string, totalValue float64, mil
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func payIstisnaMilestone(istisnaID, tenantID string, milestoneNumber int) error {
@@ -963,7 +999,12 @@ func generateSukukCouponSchedule(sukukID, tenantID string, investmentAmount, pro
 	if db == nil {
 		return fmt.Errorf("database not available")
 	}
-	_, err := db.Exec(`DELETE FROM sukuk_coupon_schedules WHERE sukuk_id = $1`, sukukID)
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`DELETE FROM sukuk_coupon_schedules WHERE sukuk_id = $1`, sukukID)
 	if err != nil {
 		return err
 	}
@@ -985,7 +1026,7 @@ func generateSukukCouponSchedule(sukukID, tenantID string, investmentAmount, pro
 		if investmentAmount > 0 {
 			ppu = float64(payoutKobo) / 100.0 / investmentAmount
 		}
-		_, err := db.Exec(
+		_, err := tx.Exec(
 			`INSERT INTO sukuk_coupon_schedules (sukuk_id, tenant_id, coupon_number, coupon_date, profit_rate, profit_per_unit, total_payout, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 			sukukID, tenantID, i, couponDate, profitRate, ppu, float64(payoutKobo)/100.0, "scheduled",
 		)
@@ -993,7 +1034,7 @@ func generateSukukCouponSchedule(sukukID, tenantID string, investmentAmount, pro
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func fetchSukukCouponSchedule(sukukID, tenantID string) ([]SukukCouponSchedule, error) {

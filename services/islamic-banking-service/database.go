@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -213,7 +214,7 @@ func fetchMurabahaByID(id, tenantID, userID string) (*MurabahaProduct, error) {
 
 func saveMurabaha(product *MurabahaProduct) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `INSERT INTO murabaha_products (id, tenant_id, user_id, asset_name, cost_price, selling_price,
@@ -230,7 +231,7 @@ func saveMurabaha(product *MurabahaProduct) error {
 
 func updateMurabahaStatusDB(id, tenantID, userID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `UPDATE murabaha_products SET status = $1, updated_at = $2 
@@ -301,7 +302,7 @@ func fetchMusharakaByID(id, tenantID, userID string) (*MusharakaProduct, error) 
 
 func saveMusharaka(product *MusharakaProduct) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `INSERT INTO musharaka_products (id, tenant_id, user_id, business_name, bank_contribution,
@@ -319,7 +320,7 @@ func saveMusharaka(product *MusharakaProduct) error {
 
 func updateMusharakaStatusDB(id, tenantID, userID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `UPDATE musharaka_products SET status = $1, updated_at = $2 
@@ -388,7 +389,7 @@ func fetchIjaraByID(id, tenantID, userID string) (*IjaraProduct, error) {
 
 func saveIjara(product *IjaraProduct) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `INSERT INTO ijara_products (id, tenant_id, user_id, asset_name, asset_value, monthly_rental,
@@ -404,7 +405,7 @@ func saveIjara(product *IjaraProduct) error {
 
 func updateIjaraStatusDB(id, tenantID, userID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `UPDATE ijara_products SET status = $1, updated_at = $2 
@@ -473,7 +474,7 @@ func fetchTakafulByID(id, tenantID, userID string) (*TakafulProduct, error) {
 
 func saveTakaful(product *TakafulProduct) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `INSERT INTO takaful_products (id, tenant_id, user_id, policy_type, policy_name, contribution_amount,
@@ -489,7 +490,7 @@ func saveTakaful(product *TakafulProduct) error {
 
 func updateTakafulStatusDB(id, tenantID, userID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `UPDATE takaful_products SET status = $1, updated_at = $2 
@@ -558,7 +559,7 @@ func fetchSukukByID(id, tenantID, userID string) (*SukukProduct, error) {
 
 func saveSukuk(product *SukukProduct) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `INSERT INTO sukuk_products (id, tenant_id, user_id, sukuk_type, sukuk_name, investment_amount,
@@ -574,7 +575,7 @@ func saveSukuk(product *SukukProduct) error {
 
 func updateSukukStatusDB(id, tenantID, userID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	query := `UPDATE sukuk_products SET status = $1, updated_at = $2 
@@ -783,7 +784,7 @@ func fetchProductByIDFromAllTypes(id, tenantID string) (interface{}, error) {
 
 func updateProductStatusInAllTypes(id, tenantID string, status ProductStatus) error {
 	if db == nil {
-		return nil
+		return fmt.Errorf("database not available")
 	}
 
 	// Try updating in each table
