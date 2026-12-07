@@ -324,7 +324,7 @@ class TemporalAccessService {
 
     // Fetch admins from admin service
     try {
-      const adminResponse = await api.get(`/admin/admin`);
+      const adminResponse = await api.get(`/admin`);
       const adminData = adminResponse.data;
 
       const rawAdmins = Array.isArray(adminData)

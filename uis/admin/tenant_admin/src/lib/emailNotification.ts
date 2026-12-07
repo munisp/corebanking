@@ -1,4 +1,5 @@
 import type { Alert } from './anomalyDetection';
+import { notificationApi } from '../api/notificationsWorkflowApi';
 
 /**
  * Generate HTML email template for alert notifications
@@ -194,21 +195,13 @@ export async function sendEmailNotification(
   recipients: string[]
 ): Promise<boolean> {
   try {
-    const htmlContent = generateAlertEmailHTML(alert);
-    const textContent = generateAlertEmailText(alert);
-
-    //   to: recipients,
-    //   subject: `[${alert.severity.toUpperCase()}] ${alert.title}`,
-    //   html: htmlContent,
-    //   text: textContent,
-    // });
-
-    // Mock implementation for demo
-    console.log('Email notification would be sent to:', recipients);
-    console.log('Subject:', `[${alert.severity.toUpperCase()}] ${alert.title}`);
-    console.log('HTML length:', htmlContent.length);
-    console.log('Text length:', textContent.length);
-
+    await notificationApi.sendBroadcast({
+      recipientType: "staff",
+      channel: "email",
+      title: `[${alert.severity.toUpperCase()}] ${alert.title}`,
+      body: alert.message,
+      category: alert.metric,
+    });
     return true;
   } catch (error) {
     console.error('Failed to send email notification:', error);

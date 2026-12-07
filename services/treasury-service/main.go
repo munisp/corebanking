@@ -326,6 +326,10 @@ func main() {
 	router.HandleFunc("/health", healthHandler).Methods("GET")
 	router.Handle("/metrics", promhttp.Handler()).Methods("GET")
 
+	// Root-level investment endpoints (frontend-facing, no gateway prefix)
+	router.HandleFunc("/investments", server.listInvestmentsHandler).Methods("GET")
+	router.HandleFunc("/investments", server.createInvestmentHandler).Methods("POST")
+
 	// API routes
 	api := router.PathPrefix("/api/v1").Subrouter()
 

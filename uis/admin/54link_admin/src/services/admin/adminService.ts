@@ -1,7 +1,7 @@
 import apiClient from '../api';
 import { BACKEND_URL } from '../../const';
 
-const API_BASE = `${BACKEND_URL}/admin/admin`;
+const API_BASE = `${BACKEND_URL}/admin`;
 const ORCHESTRATOR_ADMIN_API = `${BACKEND_URL}/orchestrator/admin`;
 
 export async function createAdmin(payload: {

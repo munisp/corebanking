@@ -228,15 +228,12 @@ export default function Dashboard() {
   const totalTransactions = metrics?.total_count || 0;
   const totalVolume = metrics?.total_volume || 0;
 
-  // Top branches by transaction count (mock: just show first 5 branches)
-  const topBranches = branches.slice(0, 5).map((b, i) => ({
+  // Top branches by transaction count — only show real branch data
+  const topBranches = branches.slice(0, 5).map((b) => ({
     name: b.name,
     code: b.code,
     location: b.location,
     status: b.status,
-    customers: Math.floor(Math.random() * 2000 + 500),
-    spend: `₦${Math.floor(Math.random() * 100000 + 10000).toLocaleString()}`,
-    tier: ["Enterprise", "Professional", "Basic"][i % 3],
   }));
 
   // Only show loading if any are loading

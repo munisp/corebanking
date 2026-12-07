@@ -86,7 +86,7 @@ function SCFCreateDialog({ open, onClose, onSuccess }: { open: boolean; onClose:
     if (!open) return;
     setBizLoading(true);
     kybService.getAllBusinesses()
-      .then(setBusinesses)
+      .then((res) => setBusinesses(res.businesses))
       .catch(() => setBusinesses([]))
       .finally(() => setBizLoading(false));
   }, [open]);

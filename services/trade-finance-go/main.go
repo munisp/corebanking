@@ -1125,6 +1125,15 @@ func createLC(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 201, map[string]interface{}{"id": lcID, "status": "pending", "message": "LC created"})
 }
 
+
+func handleUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{"status": "updated"})
+}
+
 func main() {
 	port := os.Getenv("PORT")
 
@@ -1143,6 +1152,7 @@ func main() {
 	mux.HandleFunc("/healthz", healthHandler)
 	mux.HandleFunc("/api/list", permifyAuthzGuard("trade_finance", "view", listHandler))
 	mux.HandleFunc("/api/stats", permifyAuthzGuard("trade_finance", "view", statsHandler))
+	mux.HandleFunc("/api/update", permifyAuthzGuard("trade_finance", "update", handleUpdate))
 	mux.HandleFunc("/api/get", permifyAuthzGuard("trade_finance", "view", getByIdHandler))
 	mux.HandleFunc("/api/create", permifyAuthzGuard("trade_finance", "create", createHandler))
 

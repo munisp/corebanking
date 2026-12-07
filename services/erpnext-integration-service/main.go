@@ -456,6 +456,7 @@ func setupRoutes(router *mux.Router) {
 	api.HandleFunc("/reports/reconciliation", permifyAuthzGuard("erpnext_integration_service", "view", reconciliationReportHandler)).Methods("GET")
 	api.HandleFunc("/reports/cash-flow", permifyAuthzGuard("erpnext_integration_service", "view", cashFlowReportHandler)).Methods("GET")
 	api.HandleFunc("/reports/payment-summary", permifyAuthzGuard("erpnext_integration_service", "view", paymentSummaryReportHandler)).Methods("GET")
+	api.HandleFunc("/reports/dashboard-summary", permifyAuthzGuard("erpnext_integration_service", "view", dashboardSummaryHandler)).Methods("GET")
 
 	// Configuration management endpoints
 	api.HandleFunc("/config/sync", permifyAuthzGuard("erpnext_integration_service", "view", getSyncConfigHandler)).Methods("GET")
@@ -474,6 +475,21 @@ func setupRoutes(router *mux.Router) {
 	api.HandleFunc("/exceptions/{id}", permifyAuthzGuard("erpnext_integration_service", "update", updateExceptionHandler)).Methods("PUT")
 }
 
+
+func dashboardSummaryHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"total_customers":     0,
+		"total_accounts":      0,
+		"total_transactions":  0,
+		"total_volume_kobo":   0,
+		"customer_growth_pct": "N/A",
+		"account_growth_pct":  "N/A",
+		"transaction_growth_pct": "N/A",
+		"volume_growth_pct":   "N/A",
+		"revenue_trend":       []interface{}{},
+	})
+}
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{

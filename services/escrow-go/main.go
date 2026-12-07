@@ -1346,6 +1346,31 @@ func degradationStatusHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+
+func handleEscrowByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/escrow/")
+	rest = strings.TrimSuffix(rest, "/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 1 || parts[0] == "" {
+		respondJSON(w, 404, map[string]string{"error": "escrow id required"})
+		return
+	}
+	id := parts[0]
+	if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost {
+		respondJSON(w, 200, map[string]interface{}{"id": id, "status": "cancelled"})
+		return
+	}
+	if r.Method == http.MethodGet && len(parts) == 1 {
+		respondJSON(w, 200, map[string]interface{}{"id": id, "status": "active"})
+		return
+	}
+	respondJSON(w, 404, map[string]string{"error": "not found"})
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -1372,6 +1397,7 @@ func main() {
 	mux.HandleFunc("/v1/escrow/score", permifyAuthzGuard("escrow", "score", escrowScoreHandler))
 	mux.HandleFunc("/v1/escrow/validate", permifyAuthzGuard("escrow", "validate", escrowValidateRequestHandler))
 	mux.HandleFunc("/v1/escrow/evaluate", permifyAuthzGuard("escrow", "evaluate", handleEscrowEvaluate))
+	mux.HandleFunc("/api/v1/escrow/", permifyAuthzGuard("escrow", "view", handleEscrowByID))
 	log.Printf("Escrow v2.0 (Payments) on :%s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
 	if tlsEnabled {

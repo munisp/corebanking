@@ -344,6 +344,16 @@ async def startup():
             -- MN-06: expand-only — track provisional credit lifecycle.
             ALTER TABLE disputes ADD COLUMN IF NOT EXISTS provisional_credit BOOLEAN NOT NULL DEFAULT FALSE;
             ALTER TABLE disputes ADD COLUMN IF NOT EXISTS provisional_reversed BOOLEAN NOT NULL DEFAULT FALSE;
+            CREATE TABLE IF NOT EXISTS dispute_comments (
+                id SERIAL PRIMARY KEY, comment_id VARCHAR(50) UNIQUE NOT NULL, dispute_id VARCHAR(50) NOT NULL,
+                author_id VARCHAR(50) NOT NULL, comment TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_comments_dispute ON dispute_comments(dispute_id);
+            CREATE TABLE IF NOT EXISTS dispute_attachments (
+                id SERIAL PRIMARY KEY, attachment_id VARCHAR(50) UNIQUE NOT NULL, dispute_id VARCHAR(50) NOT NULL,
+                file_url TEXT NOT NULL, uploaded_by VARCHAR(50) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_attachments_dispute ON dispute_attachments(dispute_id);
         """)
 
 @app.on_event("shutdown")
@@ -673,6 +683,113 @@ async def resolve_dispute(
         metadata={"resolution": resolution_norm},
     )
     return {"status": "resolved", "dispute_id": dispute_id}
+
+@app.put("/api/v1/disputes/{dispute_id}")
+async def update_dispute(
+    dispute_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        dispute = await conn.fetchrow("SELECT * FROM disputes WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        if not dispute:
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        updates = []
+        vals = []
+        idx = 3
+        for k, v in payload.items():
+            if k in ("status", "description", "resolution"):
+                updates.append(f"{k} = ${idx}")
+                vals.append(v)
+                idx += 1
+        if updates:
+            vals.extend([dispute_id, tenant_id])
+            await conn.execute(f"UPDATE disputes SET {', '.join(updates)} WHERE dispute_id = ${idx} AND tenant_id = ${idx+1}", *vals)
+        return {"status": "updated", "dispute_id": dispute_id}
+
+@app.delete("/api/v1/disputes/{dispute_id}")
+async def delete_dispute(
+    dispute_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        result = await conn.execute("DELETE FROM disputes WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        if result == "DELETE 0":
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        return {"status": "deleted", "dispute_id": dispute_id}
+
+@app.post("/api/v1/disputes/{dispute_id}/comments")
+async def add_dispute_comment(
+    dispute_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        dispute = await conn.fetchrow("SELECT * FROM disputes WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        if not dispute:
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        comment_id = f"DSC{int(datetime.now().timestamp())}"
+        await conn.execute(
+            "INSERT INTO dispute_comments (comment_id, dispute_id, author_id, comment) VALUES ($1, $2, $3, $4)",
+            comment_id, dispute_id, keycloak_id, payload.get("comment", "")
+        )
+        return {"status": "created", "comment_id": comment_id}
+
+@app.get("/api/v1/disputes/{dispute_id}/comments")
+async def get_dispute_comments(
+    dispute_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        comments = await conn.fetch("SELECT * FROM dispute_comments WHERE dispute_id = $1 ORDER BY created_at DESC", dispute_id)
+        return {"comments": [dict(c) for c in comments], "total": len(comments)}
+
+@app.post("/api/v1/disputes/{dispute_id}/cancel")
+async def cancel_dispute(
+    dispute_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        dispute = await conn.fetchrow("SELECT * FROM disputes WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        if not dispute:
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        if dispute["status"] == "resolved":
+            raise HTTPException(status_code=409, detail="Cannot cancel resolved dispute")
+        await conn.execute("UPDATE disputes SET status = 'cancelled' WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        kafka_client.publish_dispute_event(
+            event_type=DisputeEventTypes.DISPUTE_CREATED,
+            dispute_id=dispute_id,
+            tenant_id=tenant_id,
+            status="cancelled",
+            metadata={},
+        )
+        return {"status": "cancelled", "dispute_id": dispute_id}
+
+@app.post("/api/v1/disputes/{dispute_id}/attachments")
+async def add_dispute_attachment(
+    dispute_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        dispute = await conn.fetchrow("SELECT * FROM disputes WHERE dispute_id = $1 AND tenant_id = $2", dispute_id, tenant_id)
+        if not dispute:
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        attachment_id = f"DSA{int(datetime.now().timestamp())}"
+        file_url = payload.get("file_path", "")
+        await conn.execute(
+            "INSERT INTO dispute_attachments (attachment_id, dispute_id, file_url, uploaded_by) VALUES ($1, $2, $3, $4)",
+            attachment_id, dispute_id, file_url, keycloak_id
+        )
+        return {"status": "created", "attachment_id": attachment_id, "url": file_url}
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8019")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))

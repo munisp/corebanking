@@ -285,3 +285,40 @@ def get_kafka_metrics():
         "status": "connected" if KafkaClientInstance.is_connected() else "disconnected",
         "metrics": KafkaClientInstance.get_metrics(),
     }
+
+
+@app.get("/user")
+async def get_user(
+    keycloak_id: str = Query(..., alias="keycloak_id"),
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        user = await conn.fetchrow("SELECT * FROM users WHERE keycloak_id = $1 AND tenant_id = $2", keycloak_id, tenant_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+        return dict(user)
+
+@app.post("/user/profile-image")
+async def upload_profile_image(
+    keycloak_id: str = Query(..., alias="keycloak_id"),
+    payload: dict = Body(...),
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        image_url = payload.get("image_url", "")
+        await conn.execute("UPDATE users SET profile_image = $1, updated_at = CURRENT_TIMESTAMP WHERE keycloak_id = $2 AND tenant_id = $3", image_url, keycloak_id, tenant_id)
+        return {"status": "updated", "keycloak_id": keycloak_id, "image_url": image_url}
+
+@app.delete("/user")
+async def delete_user(
+    keycloak_id: str = Query(..., alias="keycloak_id"),
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        result = await conn.execute("DELETE FROM users WHERE keycloak_id = $1 AND tenant_id = $2", keycloak_id, tenant_id)
+        if result == "DELETE 0":
+            raise HTTPException(status_code=404, detail="User not found")
+        return {"status": "deleted", "keycloak_id": keycloak_id}

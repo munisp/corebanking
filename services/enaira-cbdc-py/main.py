@@ -881,6 +881,49 @@ def sanitize_input(s):
     s = s.replace("\\", "")
     return s[:10000] if len(s) > 10000 else s
 
+
+@app.get("/v1/wallets/{wallet_id}")
+async def get_wallet(
+    wallet_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        wallet = await conn.fetchrow("SELECT * FROM wallets WHERE wallet_id = $1 AND tenant_id = $2", wallet_id, tenant_id)
+        if not wallet:
+            raise HTTPException(status_code=404, detail="Wallet not found")
+        return dict(wallet)
+
+@app.post("/v1/wallets", status_code=201)
+async def create_wallet(
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        wallet_id = f"WLT{int(datetime.now().timestamp())}"
+        await conn.execute("""
+            INSERT INTO wallets (wallet_id, tenant_id, customer_id, balance, currency, status)
+            VALUES ($1, $2, $3, 0, 'NGN', 'active')
+        """, wallet_id, tenant_id, keycloak_id)
+        return {"status": "created", "wallet_id": wallet_id}
+
+@app.post("/v1/wallets/{wallet_id}/fund")
+async def fund_wallet(
+    wallet_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        wallet = await conn.fetchrow("SELECT * FROM wallets WHERE wallet_id = $1 AND tenant_id = $2", wallet_id, tenant_id)
+        if not wallet:
+            raise HTTPException(status_code=404, detail="Wallet not found")
+        amount = payload.get("amount", 0)
+        await conn.execute("UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE wallet_id = $2", amount, wallet_id)
+        return {"status": "funded", "wallet_id": wallet_id, "amount": amount}
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)

@@ -119,7 +119,7 @@ export class LoanService {
   // =================== GET REPAYMENT SCHEDULE ===================
   async getRepaymentSchedule(loanId: string): Promise<any[]> {
     try {
-      const response = await apiService.get(`${AppConfig.loanEndpoint}/loans/${loanId}/schedule`);
+      const response = await apiService.get(`${AppConfig.loanEndpoint}/${loanId}/schedule`);
       if (response.status === 200) {
         return (response.data as any[]) || [];
       }

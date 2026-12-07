@@ -14,17 +14,6 @@ import (
 	"shared/otel/go/otelkit"
 )
 
-// sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
-// (replaces per-call &http.Client{} construction).
-var sharedHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 25,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
-
 var (
 	auditSvcURL      = os.Getenv("AUDIT_SVC_URL")
 	auditIngestToken = os.Getenv("AUDIT_INGEST_TOKEN") // AU-01

@@ -383,6 +383,13 @@ export class TenantRepository {
   async createBillingProfile(tenantId: string, plan: string, billingPeriod: string) {
     return await billingService.createBillingProfile(tenantId, plan, billingPeriod);
   }
+
+  async deleteTenant(tenant_id: string) {
+    const result = await this.manager.delete(this.entity, {
+      where: { tenant_id },
+    });
+    return result.affected && result.affected > 0;
+  }
 }
 
 export const tenantRepository = new TenantRepository();

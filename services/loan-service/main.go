@@ -30,16 +30,6 @@ import (
 	"shared/otel/go/otelkit"
 )
 
-// sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
-// (replaces per-call &http.Client{} construction).
-var sharedHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 25,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
 
 var (
 	db              *sql.DB
@@ -527,6 +517,7 @@ func registerRoutes(router *gin.Engine) {
 		api.POST("/:id/disburse", disburseLoan)
 		api.GET("/:id/schedule", getRepaymentSchedule)
 		api.POST("/:id/record-payment", recordPayment)
+		api.POST("/:id/repay", recordPayment)
 	}
 	registerCalculatorRoutes(api)
 

@@ -894,6 +894,32 @@ def sanitize_input(s):
     s = s.replace("\\", "")
     return s[:10000] if len(s) > 10000 else s
 
+
+@app.get("/v1/portfolios/{portfolio_id}/holdings")
+async def get_portfolio_holdings(
+    portfolio_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        holdings = await conn.fetch("""
+            SELECT h.* FROM portfolio_holdings h
+            JOIN portfolios p ON h.portfolio_id = p.portfolio_id
+            WHERE p.portfolio_id = $1 AND p.tenant_id = $2
+        """, portfolio_id, tenant_id)
+        return {"holdings": [dict(h) for h in holdings], "total": len(holdings)}
+
+@app.get("/v1/investment-options")
+async def get_investment_options(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        options = await conn.fetch("""
+            SELECT * FROM investment_options WHERE tenant_id = $1 AND status = 'active'
+        """, tenant_id)
+        return {"options": [dict(o) for o in options], "total": len(options)}
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)

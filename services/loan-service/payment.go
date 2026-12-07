@@ -8,19 +8,8 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"time"
 )
 
-// sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
-// (replaces per-call &http.Client{} construction).
-var sharedHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 25,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
 
 // LN-03 (L3): PAYMENT_URL is REQUIRED. It is resolved once at boot via
 // InitPaymentConfig (fail-fast); an empty value previously meant every

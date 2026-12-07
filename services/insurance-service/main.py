@@ -1175,5 +1175,52 @@ async def renew_policy(
     }
 
 
+
+@app.get("/premium-payments", dependencies=[Depends(require_permify("insurance_policy", "view"))])
+async def get_premium_payments(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        payments = await conn.fetch("""
+            SELECT p.id, p.policy_id, p.amount, p.payment_date, p.payment_method, p.status, p.transaction_reference, p.next_payment_date
+            FROM premium_payments p
+            JOIN insurance_policies pol ON p.policy_id = pol.policy_id
+            WHERE pol.customer_id = $1 AND pol.tenant_id = $2
+            ORDER BY p.payment_date DESC
+        """, keycloak_id, tenant_id)
+        return {"payments": [dict(p) for p in payments], "total": len(payments)}
+
+@app.get("/claims", dependencies=[Depends(require_permify("insurance_claim", "view"))])
+async def get_claims_root(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        claims = await conn.fetch("""
+            SELECT c.* FROM insurance_claims c
+            JOIN insurance_policies pol ON c.policy_id = pol.policy_id
+            WHERE pol.customer_id = $1 AND pol.tenant_id = $2
+            ORDER BY c.created_at DESC
+        """, keycloak_id, tenant_id)
+        return {"claims": [dict(c) for c in claims], "total": len(claims)}
+
+@app.post("/claims", status_code=201, dependencies=[Depends(require_permify("insurance_claim", "create"))])
+async def create_claim_root(
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        claim_id = f"CLM{int(datetime.now().timestamp())}"
+        await conn.execute("""
+            INSERT INTO insurance_claims (claim_id, policy_id, claim_amount, incident_date, incident_description, status, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, 'submitted', $6)
+        """, claim_id, payload.get("policy_id"), payload.get("claim_amount", 0), payload.get("incident_date"), payload.get("incident_description"), tenant_id)
+        return {"status": "created", "claim_id": claim_id}
+
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", 8016)), workers=int(os.environ.get("UVICORN_WORKERS", "4")))

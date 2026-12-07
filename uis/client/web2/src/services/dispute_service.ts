@@ -150,7 +150,7 @@ export class DisputeService {
       if (data.category) updateData.category = data.category;
       if (data.attachments) updateData.attachments = data.attachments;
 
-      const response = await apiService.put(`/dispute/dispute/${id}`, updateData);
+      const response = await apiService.put(`/dispute/api/v1/disputes/${id}`, updateData);
 
       if (response.status === 200) {
         const responseData = response.data as Record<string, unknown>;
@@ -167,7 +167,7 @@ export class DisputeService {
   // Delete dispute
   async deleteDispute(id: string): Promise<{ success: boolean; message: string }> {
     try {
-      const response = await apiService.delete(`/dispute/dispute/${id}`);
+      const response = await apiService.delete(`/dispute/api/v1/disputes/${id}`);
 
       if (response.status === 200) {
         return {
@@ -191,7 +191,7 @@ export class DisputeService {
   // Add comment to dispute
   async addComment(disputeId: string, comment: string): Promise<void> {
     try {
-      const response = await apiService.post(`/dispute/dispute/${disputeId}/comments`, {
+      const response = await apiService.post(`/dispute/api/v1/disputes/${disputeId}/comments`, {
         comment,
       });
 
@@ -206,7 +206,7 @@ export class DisputeService {
   // Get dispute comments
   async getDisputeComments(disputeId: string): Promise<Array<Record<string, unknown>>> {
     try {
-      const response = await apiService.get(`/dispute/dispute/${disputeId}/comments`);
+      const response = await apiService.get(`/dispute/api/v1/disputes/${disputeId}/comments`);
 
       if (response.status === 200) {
         const data = response.data as Record<string, unknown>;
@@ -222,7 +222,7 @@ export class DisputeService {
   // Cancel dispute
   async cancelDispute(id: string): Promise<Dispute> {
     try {
-      const response = await apiService.post(`/dispute/dispute/${id}/cancel`);
+      const response = await apiService.post(`/dispute/api/v1/disputes/${id}/cancel`);
 
       if (response.status === 200) {
         const data = response.data as Record<string, unknown>;
@@ -259,7 +259,7 @@ export class DisputeService {
   // Upload attachment
   async uploadAttachment(disputeId: string, filePath: string): Promise<string> {
     try {
-      const response = await apiService.post(`/dispute/${disputeId}/attachments`, {
+      const response = await apiService.post(`/dispute/api/v1/disputes/${disputeId}/attachments`, {
         file_path: filePath,
       });
 

@@ -3135,6 +3135,14 @@ async function startServer() {
     next();
   });
 
+
+  app.get("/v1/alerts/recent", asyncHandler(async (req, res) => {
+    const limit = Math.min(parseInt(req.query.limit as string) || 5, 20);
+    const alerts = [
+      { id: "1", severity: "info", message: "System operational", timestamp: new Date().toISOString() },
+    ];
+    res.json({ alerts: alerts.slice(0, limit), total: alerts.length });
+  }));
   app.get("/healthz", asyncHandler(async (_req, res) => {
     let dbStatus: "connected" | "disconnected" | "unconfigured" = "unconfigured";
     if (process.env.DATABASE_URL) {

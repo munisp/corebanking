@@ -156,3 +156,87 @@ func getStats(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"total_transactions": n, "completed": c, "total_receive_ngn": s})
 }
+
+
+func listTransfers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if pgDB == nil {
+		storeUnavailable(w)
+		return
+	}
+	rows, err := pgDB.Query(`SELECT id, corridor, sender_name, receiver_name, send_amount, send_currency, receive_amount, receive_currency, fx_rate, channel, status FROM remittance_transactions ORDER BY id`)
+	if err != nil {
+		storeUnavailable(w)
+		return
+	}
+	defer rows.Close()
+	items := []RemittanceTransaction{}
+	for rows.Next() {
+		var t RemittanceTransaction
+		if err := rows.Scan(&t.ID, &t.Corridor, &t.SenderName, &t.ReceiverName, &t.SendAmount, &t.SendCurrency, &t.ReceiveAmount, &t.ReceiveCurrency, &t.FXRate, &t.Channel, &t.Status); err != nil {
+			storeUnavailable(w)
+			return
+		}
+		items = append(items, t)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"transfers": items, "total": len(items)})
+}
+
+func getExchangeRates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if pgDB == nil {
+		storeUnavailable(w)
+		return
+	}
+	rows, err := pgDB.Query(`SELECT DISTINCT corridor, fx_rate FROM remittance_transactions WHERE fx_rate > 0 ORDER BY corridor`)
+	if err != nil {
+		storeUnavailable(w)
+		return
+	}
+	defer rows.Close()
+	rates := []map[string]interface{}{}
+	for rows.Next() {
+		var corridor string
+		var rate float64
+		if err := rows.Scan(&corridor, &rate); err != nil {
+			continue
+		}
+		rates = append(rates, map[string]interface{}{"corridor": corridor, "rate": rate})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"rates": rates, "total": len(rates)})
+}
+
+func listCorridors(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if pgDB == nil {
+		storeUnavailable(w)
+		return
+	}
+	rows, err := pgDB.Query(`SELECT DISTINCT corridor FROM remittance_transactions ORDER BY corridor`)
+	if err != nil {
+		storeUnavailable(w)
+		return
+	}
+	defer rows.Close()
+	corridors := []string{}
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			continue
+		}
+		corridors = append(corridors, c)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"corridors": corridors, "total": len(corridors)})
+}

@@ -298,7 +298,7 @@ export default function Institutions() {
         <Card>
           <div className="flex items-center justify-between px-6 pt-6 pb-2">
             <h2 className="text-xl font-semibold">Institution List</h2>
-            <Button size="sm" onClick={fetchAll} disabled={fetching}>
+            <Button size="sm" onClick={() => fetchAll()} disabled={fetching}>
               Refresh
             </Button>
           </div>

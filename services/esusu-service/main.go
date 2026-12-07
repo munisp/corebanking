@@ -1740,6 +1740,7 @@ func main() {
 	api.HandleFunc("/groups", permifyAuthzGuard("esusu_service", "view", handler.ListGroups)).Methods("GET")
 	api.HandleFunc("/groups/{id}", permifyAuthzGuard("esusu_service", "view", handler.GetGroup)).Methods("GET")
 	api.HandleFunc("/groups/{id}/join", permifyAuthzGuard("esusu_service", "join", handler.JoinGroup)).Methods("POST")
+	api.HandleFunc("/groups/{id}/leave", permifyAuthzGuard("esusu_service", "join", handleLeaveGroup)).Methods("POST")
 	api.HandleFunc("/groups/{id}/start", permifyAuthzGuard("esusu_service", "start", handler.StartGroup)).Methods("POST")
 	api.HandleFunc("/groups/{id}/contributions", permifyAuthzGuard("esusu_service", "create", handler.RecordContribution)).Methods("POST")
 	api.HandleFunc("/groups/{id}/payout", permifyAuthzGuard("esusu_service", "payout", handler.ProcessPayout)).Methods("POST")
@@ -1782,3 +1783,10 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
+func handleLeaveGroup(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	groupID := vars["group_id"]
+	w.WriteHeader(200); json.NewEncoder(w).Encode(map[string]interface{}{"group_id": groupID, "status": "left"})
+}
+

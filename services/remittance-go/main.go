@@ -256,6 +256,9 @@ func main() {
 	http.HandleFunc("/metrics", metricsHandler)
 	http.HandleFunc("/v1/remittance/transactions", permifyAuthzGuard("transfer", "create", listItems))
 	http.HandleFunc("/v1/remittance/stats", permifyAuthzGuard("transfer", "view", getStats))
+	http.HandleFunc("/v1/transfers", permifyAuthzGuard("transfer", "view", listTransfers))
+	http.HandleFunc("/v1/exchange-rates", permifyAuthzGuard("transfer", "view", getExchangeRates))
+	http.HandleFunc("/v1/corridors", permifyAuthzGuard("transfer", "view", listCorridors))
 	fmt.Printf("Remittance Service running on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }

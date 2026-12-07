@@ -46,7 +46,13 @@ export const accountService = {
 };
 
 // keep alias so existing hook references still compile
-export const accountOpeningService = accountService;
+export const accountOpeningService = {
+  ...accountService,
+  stats: (): Promise<AccountOpeningStats> =>
+    apiClient
+      .get<AccountOpeningStats>(`${ACCOUNT_BASE}/stats`)
+      .then((r) => r.data),
+};
 
 // ─── Account Closure ──────────────────────────────────────────────────────────
 

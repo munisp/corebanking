@@ -261,19 +261,8 @@ export default function TenantManagement() {
         error?.message ||
         "Failed to fetch global features";
       toast.error(errorMessage);
-      // Fallback to hardcoded features if API fails
-      setGlobalFeatures([
-        "auth",
-        "user_management",
-        "accounts",
-        "payments",
-        "reporting",
-        "notifications",
-        "loans",
-        "insurance",
-        "lpo",
-        "carbon_credits",
-      ]);
+      // Fail closed — no hardcoded fallback
+      setGlobalFeatures([]);
       setFeaturesFetched(true);
     } finally {
       setFeaturesLoading(false);
@@ -535,22 +524,8 @@ export default function TenantManagement() {
     }
   };
 
-  // Use global features from API, fallback to hardcoded if not loaded
-  const availableFeatures =
-    globalFeatures.length > 0
-      ? globalFeatures
-      : [
-          "auth",
-          "user_management",
-          "accounts",
-          "payments",
-          "reporting",
-          "notifications",
-          "loans",
-          "insurance",
-          "lpo",
-          "carbon_credits",
-        ];
+  // Use global features from API only — no hardcoded fallback
+  const availableFeatures = globalFeatures;
 
   return (
     <div className="min-h-screen bg-linear-to-br from-background via-background to-background ">

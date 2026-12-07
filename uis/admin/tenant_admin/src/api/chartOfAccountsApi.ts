@@ -582,16 +582,16 @@ export const reconciliationApi = {
     return response.data;
   },
 
-  // Placeholder for resolving discrepancies
+  // Resolve discrepancy — wired to real POST endpoint
   resolveDiscrepancy: async (
     tenantId: string,
     accountId: string,
     action: string,
   ): Promise<void> => {
-    console.log(
-      `Resolving discrepancy for ${accountId} with action: ${action}`,
+    await apiClient.post(
+      `/chart-of-accounts/api/v1/coa/discrepancies/resolve`,
+      { tenantId, accountId, action },
     );
-    // Implementation depends on backend support
   },
 };
 

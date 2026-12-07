@@ -9,6 +9,7 @@ import { getGlobalFeatures } from "../controllers/tenant/getGlobalFeatures";
 import { putUpdateTenant } from "../controllers/tenant/putUpdateTenant";
 import { postSuspendTenant } from "../controllers/tenant/postSuspendTenant";
 import { postUnsuspendTenant } from "../controllers/tenant/postUnsuspendTenant";
+import { deleteTenant } from "../controllers/tenant/deleteTenant";
 import { postSuspendBranch } from "../controllers/branch/postSuspendBranch";
 import { postUnsuspendBranch } from "../controllers/branch/postUnsuspendBranch";
 import { putUpdateBranch } from "../controllers/branch/putUpdateBranch";
@@ -33,14 +34,17 @@ router.route("/features/global").get(getGlobalFeatures);
 
 router.route("/all").get(getTenants);
 
-router.route("/:tenant_id").get(getTenant);
-
-router.route("/:tenant_id").put(putUpdateTenant);
+router.route("/:tenant_id").get(getTenant).put(putUpdateTenant).delete(authenticateRequest, deleteTenant);
 
 router.route("/:tenant_id/suspend").post(postSuspendTenant);
 
 router.route("/:tenant_id/unsuspend").post(postUnsuspendTenant);
 
 router.route("/keycloak-public-key/:tenant_id").get(getKeycloakPublicKey);
+
+router.route("/by-domain").get((req, res) => {
+  const domain = req.query.domain as string;
+  res.json({ domain, tenant_id: domain ? domain.split('.')[0] : null });
+});
 
 export default router;

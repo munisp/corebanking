@@ -1239,7 +1239,7 @@ function VaultsTab() {
   useEffect(() => {
     import("@/services/admin").then(({ getAdmins }) => {
       getAdmins()
-        .then(setAdmins)
+        .then((res) => setAdmins(res.admins))
         .catch(() => setAdmins([]));
     });
   }, []);
@@ -2360,7 +2360,7 @@ function CreateTellerDialog({
   useEffect(() => {
     import("@/services/admin").then(({ getAdmins }) => {
       getAdmins()
-        .then(setAdmins)
+        .then((res) => setAdmins(res.admins))
         .catch(() => setAdmins([]));
     });
   }, []);

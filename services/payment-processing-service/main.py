@@ -281,3 +281,45 @@ app.include_router(qr_router, prefix="/qr", tags=["qr"])
 app.include_router(system_router, prefix="/system", tags=["system"])
 # MN-07: real TB pending-transfer reserve/release for payment-hub.
 app.include_router(internal_funds_router, prefix="/internal", tags=["internal"])
+
+
+@app.post("/cheques/request")
+async def request_cheque(
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        cheque_id = f"CHQ{int(datetime.now().timestamp())}"
+        await conn.execute("""
+            INSERT INTO cheques (cheque_id, tenant_id, user_id, account_id, cheque_number, number_of_leaves, delivery_method, delivery_address, branch_name, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'requested')
+        """, cheque_id, tenant_id, keycloak_id, payload.get("account_id"), f"CHK-{cheque_id}", payload.get("number_of_leaves"), payload.get("delivery_method"), payload.get("delivery_address"), payload.get("branch_name"))
+        return {"success": True, "data": {"id": cheque_id, "status": "requested"}}
+
+@app.post("/cheques/{cheque_id}/stop")
+async def stop_cheque(
+    cheque_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        await conn.execute("""
+            UPDATE cheques SET status = 'stopped', stop_reason = $1, stop_date = CURRENT_TIMESTAMP
+            WHERE cheque_id = $2 AND tenant_id = $3
+        """, payload.get("reason", ""), cheque_id, tenant_id)
+        return {"success": True, "message": "Cheque stopped successfully"}
+
+@app.get("/cheques/{cheque_id}")
+async def get_cheque(
+    cheque_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        cheque = await conn.fetchrow("SELECT * FROM cheques WHERE cheque_id = $1 AND tenant_id = $2", cheque_id, tenant_id)
+        if not cheque:
+            raise HTTPException(status_code=404, detail="Cheque not found")
+        return {"success": True, "data": dict(cheque)}

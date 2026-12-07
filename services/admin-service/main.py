@@ -5,7 +5,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy import text
 
 from database import Base, engine
-from api.v1 import health_router, admin_router
+from api.v1 import health_router, admin_router, developer_platform_router
 from utils import get_config
 from middlewares import RequiredHeadersMiddleware, AuditMiddleware
 from utils.kafka_instance import KafkaClientInstance
@@ -288,6 +288,7 @@ except Exception as _e:
 
 app.include_router(health_router, prefix="", tags=["health"])
 app.include_router(admin_router, prefix="/admin", tags=["admin"])
+app.include_router(developer_platform_router, prefix="/api/v1/admin", tags=["developer_platform"])
 
 
 # Kafka metrics endpoint

@@ -104,7 +104,7 @@ const LpoApplicationScreen: React.FC = () => {
   useEffect(() => {
     setBusinessesLoading(true);
     kybService.getAllBusinesses()
-      .then(setBusinesses)
+      .then((res) => setBusinesses(res.businesses))
       .catch(() => setBusinesses([]))
       .finally(() => setBusinessesLoading(false));
   }, []);

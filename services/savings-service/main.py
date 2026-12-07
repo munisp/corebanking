@@ -606,5 +606,54 @@ async def resume_savings_goal(
         )
         return {"data": dict(updated_row)}
 
+
+@app.get("/api/v1/savings/{savings_id}")
+async def get_savings(
+    savings_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    async with db.acquire() as conn:
+        savings = await conn.fetchrow("SELECT * FROM savings_accounts WHERE savings_id = $1 AND tenant_id = $2", savings_id, tenant_id)
+        if not savings:
+            raise HTTPException(status_code=404, detail="Savings account not found")
+        return dict(savings)
+
+@app.post("/api/v1/savings/{savings_id}/contribute")
+async def contribute_savings(
+    savings_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        savings = await conn.fetchrow("SELECT * FROM savings_accounts WHERE savings_id = $1 AND tenant_id = $2", savings_id, tenant_id)
+        if not savings:
+            raise HTTPException(status_code=404, detail="Savings account not found")
+        amount = payload.get("amount", 0)
+        await conn.execute("UPDATE savings_accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE savings_id = $2", amount, savings_id)
+        kafka_client.publish_savings_event(SavingsEventTypes.SAVINGS_DEPOSIT, savings_id, tenant_id, amount, keycloak_id)
+        return {"status": "contributed", "savings_id": savings_id, "amount": amount}
+
+@app.post("/api/v1/savings/{savings_id}/withdraw")
+async def withdraw_savings(
+    savings_id: str,
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        savings = await conn.fetchrow("SELECT * FROM savings_accounts WHERE savings_id = $1 AND tenant_id = $2", savings_id, tenant_id)
+        if not savings:
+            raise HTTPException(status_code=404, detail="Savings account not found")
+        amount = payload.get("amount", 0)
+        if savings["balance"] < amount:
+            raise HTTPException(status_code=400, detail="Insufficient balance")
+        await conn.execute("UPDATE savings_accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE savings_id = $2", amount, savings_id)
+        kafka_client.publish_savings_event(SavingsEventTypes.SAVINGS_WITHDRAWAL, savings_id, tenant_id, amount, keycloak_id)
+        return {"status": "withdrawn", "savings_id": savings_id, "amount": amount}
+
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8018")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))

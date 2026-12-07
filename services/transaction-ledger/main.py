@@ -288,3 +288,38 @@ app.include_router(transaction_router, prefix="/txn", tags=["transactions"])
 app.include_router(investigation_router, prefix="/v1/investigations", tags=["investigations"])
 
 subscribe(dapr_app)
+
+
+@app.get("/my-wallet/balance")
+async def get_wallet_balance(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        balance = await conn.fetchval("""
+            SELECT COALESCE(SUM(amount), 0) FROM transactions 
+            WHERE tenant_id = $1 AND account_id = $2
+        """, tenant_id, keycloak_id)
+        return {"balance": float(balance), "currency": "NGN"}
+
+@app.get("/my-wallet/statistics")
+async def get_wallet_statistics(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    async with db.acquire() as conn:
+        total_in = await conn.fetchval("""
+            SELECT COALESCE(SUM(amount), 0) FROM transactions 
+            WHERE tenant_id = $1 AND account_id = $2 AND amount > 0
+        """, tenant_id, keycloak_id)
+        total_out = await conn.fetchval("""
+            SELECT COALESCE(SUM(ABS(amount)), 0) FROM transactions 
+            WHERE tenant_id = $1 AND account_id = $2 AND amount < 0
+        """, tenant_id, keycloak_id)
+        count = await conn.fetchval("""
+            SELECT COUNT(*) FROM transactions 
+            WHERE tenant_id = $1 AND account_id = $2
+        """, tenant_id, keycloak_id)
+        return {"total_in": float(total_in), "total_out": float(total_out), "transaction_count": count}

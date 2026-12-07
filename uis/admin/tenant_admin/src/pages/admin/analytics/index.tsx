@@ -29,21 +29,9 @@ function groupByMonth(transactions: any[]) {
   return result;
 }
 
-// Helper: channel distribution (mocked, as real channel data may not be available)
-const channelData = [
-  { name: 'Mobile App', value: 45, color: '#3b82f6' },
-  { name: 'Web Portal', value: 30, color: '#8b5cf6' },
-  { name: 'USSD', value: 15, color: '#06b6d4' },
-];
-
-// Helper: product performance (mocked, as real product data may not be available)
-const productData = [
-  { product: 'Savings', customers: 25420, growth: '+12%' },
-  { product: 'Current', customers: 18750, growth: '+8%' },
-  { product: 'Loans', customers: 12340, growth: '+15%' },
-  { product: 'Cards', customers: 31200, growth: '+20%' },
-  { product: 'Investments', customers: 8950, growth: '+25%' },
-];
+// No mock data — real channel/product data not yet available
+const channelData: { name: string; value: number; color: string }[] = [];
+const productData: { product: string; customers: number; growth: string }[] = [];
 
 export default function AdminAnalytics() {
   const [timeRange, setTimeRange] = useState('6m');
@@ -248,25 +236,31 @@ export default function AdminAnalytics() {
               <CardDescription>Distribution by channel type</CardDescription>
             </CardHeader>
             <CardContent>
-              <ResponsiveContainer width="100%" height={300}>
-                <PieChart>
-                  <Pie
-                    data={channelData}
-                    cx="50%"
-                    cy="50%"
-                    labelLine={false}
-                    label={(props: any) => props.percent !== undefined ? `${props.name}: ${(props.percent * 100).toFixed(0)}%` : props.name}
-                    outerRadius={80}
-                    fill="#8884d8"
-                    dataKey="value"
-                  >
-                    {channelData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
+              {channelData.length === 0 ? (
+                <div className="flex items-center justify-center h-[300px] text-muted-foreground text-sm">
+                  Channel data unavailable
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height={300}>
+                  <PieChart>
+                    <Pie
+                      data={channelData}
+                      cx="50%"
+                      cy="50%"
+                      labelLine={false}
+                      label={(props: any) => props.percent !== undefined ? `${props.name}: ${(props.percent * 100).toFixed(0)}%` : props.name}
+                      outerRadius={80}
+                      fill="#8884d8"
+                      dataKey="value"
+                    >
+                      {channelData.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={entry.color} />
+                      ))}
+                    </Pie>
+                    <Tooltip />
+                  </PieChart>
+                </ResponsiveContainer>
+              )}
             </CardContent>
           </Card>
 
@@ -277,26 +271,32 @@ export default function AdminAnalytics() {
               <CardDescription>Customer distribution by product</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="space-y-4">
-                {productData.map((item) => (
-                  <div key={item.product} className="flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className="w-2 h-2 rounded-full bg-blue-600"></div>
-                      <span className="font-medium text-foreground">
-                        {item.product}
-                      </span>
+              {productData.length === 0 ? (
+                <div className="flex items-center justify-center h-[120px] text-muted-foreground text-sm">
+                  Product data unavailable
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {productData.map((item) => (
+                    <div key={item.product} className="flex items-center justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className="w-2 h-2 rounded-full bg-blue-600"></div>
+                        <span className="font-medium text-foreground">
+                          {item.product}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-4">
+                        <span className="text-muted-foreground">
+                          {item.customers.toLocaleString()}
+                        </span>
+                        <span className="text-green-600 text-sm font-medium">
+                          {item.growth}
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-4">
-                      <span className="text-muted-foreground">
-                        {item.customers.toLocaleString()}
-                      </span>
-                      <span className="text-green-600 text-sm font-medium">
-                        {item.growth}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         </div>

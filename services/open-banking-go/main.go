@@ -460,6 +460,33 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+
+func handleDeleteConsent(w http.ResponseWriter, r *http.Request) {
+	if !consentDBOr503(w) {
+		return
+	}
+	if r.Method != http.MethodDelete {
+		respondJSON(w, 405, map[string]string{"error": "DELETE required"})
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/consents/")
+	id := strings.TrimSuffix(rest, "/")
+	if id == "" {
+		respondJSON(w, 404, map[string]string{"error": "consent id required"})
+		return
+	}
+	res, err := consentDB.Exec(`DELETE FROM ob_consents WHERE id=$1`, id)
+	if err != nil {
+		respondJSON(w, 500, map[string]string{"error": "delete failed"})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, 404, map[string]string{"error": "consent not found"})
+		return
+	}
+	respondJSON(w, 200, map[string]string{"id": id, "status": "deleted"})
+}
+
 func main() {
 	startJWKSRefresh()
 	initConsentStore() // CP-09
@@ -473,6 +500,8 @@ func main() {
 	mux.HandleFunc("/v1/open-banking/consents", permifyAuthzGuard("open_banking", "manage", handleConsents))
 	// CP-09: consent lifecycle sub-actions (authorize / revoke).
 	mux.HandleFunc("/v1/open-banking/consents/", permifyAuthzGuard("open_banking", "manage", handleConsentAction))
+	// Gateway-stripped consent routes
+	mux.HandleFunc("/v1/consents/", permifyAuthzGuard("open_banking", "manage", handleDeleteConsent))
 
 	// CP-09: AIS/PIS data endpoints behind real consent enforcement. The
 	// account/payment DATA source is not implemented in this service, so

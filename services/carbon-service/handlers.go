@@ -44,6 +44,14 @@ func registerRoutes(router *gin.Engine) {
 		api.POST("/footprints", calculateFootprint)
 		api.GET("/footprints", listFootprints)
 		api.GET("/footprints/:id", getFootprint)
+
+		// Root endpoints (frontend-facing)
+		api.GET("", listCarbonCreditsRoot)
+		api.GET("/:id", getCarbonCreditRoot)
+		api.POST("/purchase", purchaseCarbonCredits)
+		api.GET("/footprint", getCarbonFootprintRoot)
+		api.GET("/stats", getCarbonStats)
+		api.POST("/offset", offsetCarbonEmissions)
 	}
 }
 
@@ -953,4 +961,202 @@ func generateID(prefix string) string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return fmt.Sprintf("%s%s%d", prefix, hex.EncodeToString(b)[:8], time.Now().Unix()%10000)
+}
+
+
+// --- Frontend-facing carbon root endpoints ---
+
+func listCarbonCreditsRoot(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	rows, err := db.Query(`SELECT credit_id, project_id, serial_number, quantity, unit, status, owner_id, price_per_unit, currency, issued_at FROM carbon_credits WHERE tenant_id = $1 ORDER BY issued_at DESC LIMIT 100`, tenantID)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var creditID, projectID, serial, unit, status, ownerID, currency string
+		var quantity, price float64
+		var issuedAt time.Time
+		if rows.Scan(&creditID, &projectID, &serial, &quantity, &unit, &status, &ownerID, &price, &currency, &issuedAt) == nil {
+			items = append(items, map[string]interface{}{
+				"id": creditID, "project_id": projectID, "serial_number": serial,
+				"quantity": quantity, "unit": unit, "status": status,
+				"owner_id": ownerID, "price_per_unit": price, "currency": currency,
+				"issued_at": issuedAt,
+			})
+		}
+	}
+	c.JSON(200, gin.H{"credits": items, "total": len(items)})
+}
+
+func getCarbonCreditRoot(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	creditID := c.Param("id")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	var projectID, serial, unit, status, ownerID, currency string
+	var quantity, price float64
+	var issuedAt time.Time
+	err := db.QueryRow(`SELECT project_id, serial_number, quantity, unit, status, owner_id, price_per_unit, currency, issued_at FROM carbon_credits WHERE credit_id = $1 AND tenant_id = $2`, creditID, tenantID).Scan(
+		&projectID, &serial, &quantity, &unit, &status, &ownerID, &price, &currency, &issuedAt)
+	if err == sql.ErrNoRows {
+		c.JSON(404, gin.H{"error": "credit not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db query failed"})
+		return
+	}
+	c.JSON(200, gin.H{
+		"id": creditID, "project_id": projectID, "serial_number": serial,
+		"quantity": quantity, "unit": unit, "status": status,
+		"owner_id": ownerID, "price_per_unit": price, "currency": currency,
+		"issued_at": issuedAt,
+	})
+}
+
+func purchaseCarbonCredits(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	var req struct {
+		CreditID string  `json:"credit_id" binding:"required"`
+		Quantity float64 `json:"quantity" binding:"required"`
+		BuyerID  string  `json:"buyer_id" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	var available float64
+	err := db.QueryRow(`SELECT quantity FROM carbon_credits WHERE credit_id = $1 AND tenant_id = $2`, req.CreditID, tenantID).Scan(&available)
+	if err == sql.ErrNoRows {
+		c.JSON(404, gin.H{"error": "credit not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	if req.Quantity > available {
+		c.JSON(400, gin.H{"error": "insufficient credits"})
+		return
+	}
+	tradeID := generateID("TRD")
+	_, err = db.Exec(`INSERT INTO carbon_trades (trade_id, tenant_id, credit_id, seller_id, buyer_id, quantity, price_per_unit, total_amount, status) VALUES ($1, $2, $3, 'market', $4, $5, 0, 0, 'pending')`, tradeID, tenantID, req.CreditID, req.BuyerID, req.Quantity)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db insert failed"})
+		return
+	}
+	c.JSON(201, gin.H{"trade_id": tradeID, "status": "pending"})
+}
+
+func getCarbonFootprintRoot(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	entityID := c.Query("entity_id")
+	query := `SELECT footprint_id, entity_id, entity_type, total_emissions, unit, calculation_method, reporting_period_start, reporting_period_end, verified, created_at FROM carbon_footprints WHERE tenant_id = $1`
+	args := []interface{}{tenantID}
+	if entityID != "" {
+		query += " AND entity_id = $2"
+		args = append(args, entityID)
+	}
+	query += " ORDER BY created_at DESC LIMIT 100"
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var fpID, entID, entType, unit, method string
+		var totalEmissions float64
+		var periodStart, periodEnd string
+		var verified bool
+		var createdAt time.Time
+		if rows.Scan(&fpID, &entID, &entType, &totalEmissions, &unit, &method, &periodStart, &periodEnd, &verified, &createdAt) == nil {
+			items = append(items, map[string]interface{}{
+				"footprint_id": fpID, "entity_id": entID, "entity_type": entType,
+				"total_emissions": totalEmissions, "unit": unit, "calculation_method": method,
+				"reporting_period_start": periodStart, "reporting_period_end": periodEnd,
+				"verified": verified, "created_at": createdAt,
+			})
+		}
+	}
+	c.JSON(200, gin.H{"footprints": items, "total": len(items)})
+}
+
+func getCarbonStats(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	var totalCredits, retiredCredits, activeProjects int
+	var totalOffset float64
+	db.QueryRow(`SELECT COUNT(*) FROM carbon_credits WHERE tenant_id = $1`, tenantID).Scan(&totalCredits)
+	db.QueryRow(`SELECT COUNT(*) FROM carbon_credits WHERE tenant_id = $1 AND status = 'retired'`, tenantID).Scan(&retiredCredits)
+	db.QueryRow(`SELECT COUNT(*) FROM carbon_projects WHERE tenant_id = $1 AND status = 'active'`, tenantID).Scan(&activeProjects)
+	db.QueryRow(`SELECT COALESCE(SUM(quantity),0) FROM carbon_retirements WHERE tenant_id = $1`, tenantID).Scan(&totalOffset)
+	c.JSON(200, gin.H{
+		"total_credits": totalCredits,
+		"retired_credits": retiredCredits,
+		"active_projects": activeProjects,
+		"total_offset": totalOffset,
+	})
+}
+
+func offsetCarbonEmissions(c *gin.Context) {
+	tenantID := c.GetHeader("X-Tenant-ID")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	var req struct {
+		CreditID         string  `json:"credit_id" binding:"required"`
+		Quantity         float64 `json:"quantity" binding:"required"`
+		RetiredBy        string  `json:"retired_by" binding:"required"`
+		RetirementReason string  `json:"retirement_reason"`
+		Beneficiary      string  `json:"beneficiary"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	var available float64
+	err := db.QueryRow(`SELECT quantity FROM carbon_credits WHERE credit_id = $1 AND tenant_id = $2`, req.CreditID, tenantID).Scan(&available)
+	if err == sql.ErrNoRows {
+		c.JSON(404, gin.H{"error": "credit not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db unavailable"})
+		return
+	}
+	if req.Quantity > available {
+		c.JSON(400, gin.H{"error": "insufficient credits"})
+		return
+	}
+	retirementID := generateID("RET")
+	_, err = db.Exec(`INSERT INTO carbon_retirements (retirement_id, tenant_id, credit_id, quantity, retired_by, retirement_reason, beneficiary) VALUES ($1, $2, $3, $4, $5, $6, $7)`, retirementID, tenantID, req.CreditID, req.Quantity, req.RetiredBy, req.RetirementReason, req.Beneficiary)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "db insert failed"})
+		return
+	}
+	_, _ = db.Exec(`UPDATE carbon_credits SET status = 'retired', retired_at = CURRENT_TIMESTAMP WHERE credit_id = $1`, req.CreditID)
+	c.JSON(201, gin.H{"retirement_id": retirementID, "status": "retired"})
 }
