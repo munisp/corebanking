@@ -443,7 +443,7 @@ func listAccountsHandler(w http.ResponseWriter, r *http.Request) {
 
 	accounts, err := coaService.ListAccounts(ctx, tenantID, accountType, parentID, activeOnly)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -477,7 +477,7 @@ func createAccountHandler(w http.ResponseWriter, r *http.Request) {
 
 	account, err := coaService.CreateAccount(ctx, tenantID, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -522,7 +522,11 @@ func updateAccountHandler(w http.ResponseWriter, r *http.Request) {
 
 	account, err := coaService.UpdateAccount(ctx, tenantID, accountID, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "account not found") {
+			http.Error(w, `{"error":"account not found"}`, http.StatusNotFound)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -540,7 +544,15 @@ func deleteAccountHandler(w http.ResponseWriter, r *http.Request) {
 	accountID := vars["id"]
 
 	if err := coaService.DeleteAccount(ctx, tenantID, accountID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "account not found") {
+			http.Error(w, `{"error":"account not found"}`, http.StatusNotFound)
+			return
+		}
+		if strings.Contains(err.Error(), "cannot delete system account") {
+			http.Error(w, `{"error":"cannot delete system account"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -559,7 +571,7 @@ func getAccountBalanceHandler(w http.ResponseWriter, r *http.Request) {
 
 	balance, err := coaService.GetAccountBalance(ctx, tenantID, accountID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -578,7 +590,7 @@ func getAccountHistoryHandler(w http.ResponseWriter, r *http.Request) {
 
 	history, err := coaService.GetAccountHistory(ctx, tenantID, accountID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -612,7 +624,7 @@ func getHierarchyHandler(w http.ResponseWriter, r *http.Request) {
 
 	hierarchy, err := coaService.GetAccountHierarchy(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -631,7 +643,7 @@ func getChildrenHandler(w http.ResponseWriter, r *http.Request) {
 
 	children, err := coaService.GetChildAccounts(ctx, tenantID, parentID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -654,7 +666,11 @@ func createJournalEntryHandler(w http.ResponseWriter, r *http.Request) {
 
 	entry, err := coaService.CreateJournalEntry(ctx, tenantID, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "not balanced") || strings.Contains(err.Error(), "at least 2 lines") || strings.Contains(err.Error(), "not found") {
+			http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -671,7 +687,7 @@ func listJournalEntriesHandler(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := coaService.ListJournalEntries(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -709,7 +725,11 @@ func reverseJournalEntryHandler(w http.ResponseWriter, r *http.Request) {
 
 	reversal, err := coaService.ReverseJournalEntry(ctx, tenantID, entryID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "already reversed") {
+			http.Error(w, `{"error":"journal entry already reversed"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -731,7 +751,7 @@ func getTrialBalanceHandler(w http.ResponseWriter, r *http.Request) {
 
 	trialBalance, err := coaService.GetTrialBalance(ctx, tenantID, asOfDate)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -752,7 +772,7 @@ func getBalanceSheetHandler(w http.ResponseWriter, r *http.Request) {
 
 	balanceSheet, err := coaService.GetBalanceSheet(ctx, tenantID, asOfDate)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -778,7 +798,7 @@ func getIncomeStatementHandler(w http.ResponseWriter, r *http.Request) {
 
 	incomeStatement, err := coaService.GetIncomeStatement(ctx, tenantID, startDate, endDate)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -807,7 +827,11 @@ func generateCBNReturnHandler(w http.ResponseWriter, r *http.Request) {
 
 	cbnReturn, err := coaService.GenerateCBNReturn(ctx, tenantID, returnType, reportingDate)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "unknown return type") {
+			http.Error(w, `{"error":"unknown return type"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -823,7 +847,7 @@ func reconcileWithTigerBeetleHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := coaService.ReconcileWithTigerBeetle(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -839,7 +863,7 @@ func getReconciliationStatusHandler(w http.ResponseWriter, r *http.Request) {
 
 	status, err := coaService.GetReconciliationStatus(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -873,7 +897,7 @@ func createTenantCoAHandler(w http.ResponseWriter, r *http.Request) {
 
 	coa, err := coaService.CreateTenantCoA(ctx, tenantID, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -927,7 +951,7 @@ func initializeDefaultsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := coaService.initializeTenantCoA(ctx, tenantID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -993,7 +1017,11 @@ func cloneTenantCoAHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := coaService.CloneTenantCoA(ctx, req.SourceTenantID, targetTenantID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "has no accounts") {
+			http.Error(w, `{"error":"source tenant has no accounts"}`, http.StatusNotFound)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1044,7 +1072,7 @@ func (s *ChartOfAccountsService) CreateTenant(tenantID, name, tenantType string)
 			log.Printf("Successfully saved tenant %s to PostgreSQL", tenantID)
 		}
 	} else {
-		log.Printf("WARNING: PostgreSQL not available", tenantID)
+		log.Printf("WARNING: PostgreSQL not available for tenant %s", tenantID)
 	}
 
 	return tenant
@@ -1122,7 +1150,11 @@ func generateCBNReportHandler(w http.ResponseWriter, r *http.Request) {
 
 	report, err := cbnReportService.GenerateReport(ctx, tenantID, reportType, asOfDate)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "unknown report type") {
+			http.Error(w, `{"error":"unknown report type"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1138,7 +1170,7 @@ func listMappingsHandler(w http.ResponseWriter, r *http.Request) {
 
 	mappings, err := coaService.postgres.ListCOAMappings(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if mappings == nil {
@@ -1157,7 +1189,7 @@ func getMappingHandler(w http.ResponseWriter, r *http.Request) {
 	key := mux.Vars(r)["key"]
 	mapping, err := coaService.postgres.GetCOAMapping(ctx, tenantID, key)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if mapping == nil {
@@ -1196,7 +1228,7 @@ func upsertMappingHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := coaService.postgres.UpsertCOAMapping(ctx, m); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1219,7 +1251,7 @@ func deleteMappingHandler(w http.ResponseWriter, r *http.Request) {
 
 	key := mux.Vars(r)["key"]
 	if err := coaService.postgres.DeleteCOAMapping(ctx, tenantID, key); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1239,7 +1271,7 @@ func listWorkflowsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	workflows, err := coaService.postgres.ListApprovalWorkflows(ctx, tenantID)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if workflows == nil {
@@ -1261,7 +1293,7 @@ func getWorkflowHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	wf, err := approvalService.GetWorkflow(ctx, tenantID, id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if wf == nil {
@@ -1288,7 +1320,11 @@ func createWorkflowHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	wf, err := approvalService.CreateWorkflow(ctx, tenantID, req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "at least one") {
+			http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
@@ -1306,7 +1342,7 @@ func createDefaultWorkflowsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := approvalService.CreateDefaultWorkflows(ctx, tenantID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "default workflows created"})
@@ -1326,7 +1362,7 @@ func listApprovalRequestsHandler(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	requests, err := coaService.postgres.ListApprovalRequests(ctx, tenantID, entityType, status)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if requests == nil {
@@ -1348,7 +1384,7 @@ func getApprovalRequestHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	req, err := approvalService.GetApprovalRequest(ctx, tenantID, id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if req == nil {
@@ -1495,7 +1531,11 @@ func getJournalWithApprovalHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := approvalService.GetJournalEntryWithApproval(ctx, tenantID, entryID, userID, userRole)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "not found") {
+			http.Error(w, `{"error":"journal entry not found"}`, http.StatusNotFound)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	json.NewEncoder(w).Encode(result)
@@ -1521,7 +1561,7 @@ func listPeriodsHandler(w http.ResponseWriter, r *http.Request) {
 
 	periods, err := periodService.ListPeriods(ctx, tenantID, fiscalYear)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if periods == nil {
@@ -1543,7 +1583,7 @@ func getPeriodHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	period, err := coaService.postgres.GetAccountingPeriod(ctx, tenantID, id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	if period == nil {
@@ -1566,7 +1606,11 @@ func getPeriodSummaryHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	summary, err := periodService.GetPeriodSummary(ctx, tenantID, id)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if strings.Contains(err.Error(), "period not found") {
+			http.Error(w, `{"error":"period not found"}`, http.StatusNotFound)
+			return
+		}
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	json.NewEncoder(w).Encode(summary)
@@ -1598,7 +1642,7 @@ func createFiscalYearHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	periods, err := periodService.CreateFiscalYear(ctx, tenantID, req.Year, req.StartMonth)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, `{"error":"service unavailable"}`, http.StatusServiceUnavailable)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
