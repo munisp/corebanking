@@ -1589,6 +1589,7 @@ func main() {
 	}
 	initDB()
 	ensureRecordsSchemaW12()
+	ensureW35QueueSchema()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", readyzHandler)
 
@@ -1607,6 +1608,9 @@ func main() {
 	mux.Handle("/v1/branch-operations/stats", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "view", http.HandlerFunc(handleStats))))
 	mux.Handle("/v1/branch-operations/score", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "score", http.HandlerFunc(branch_operationsScoreHandler))))
 	mux.Handle("/v1/branch-operations/validate", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "validate", http.HandlerFunc(branch_operationsValidateRequestHandler))))
+	mux.Handle("/v1/queue/tickets/", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "manage", http.HandlerFunc(w35QueueTicketActionHandler))))
+	mux.Handle("/v1/queue/call-next", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "manage", http.HandlerFunc(w35QueueCallNextHandler))))
+	mux.Handle("/v1/queue/windows", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("branch_operations", "view", http.HandlerFunc(w35QueueWindowsHandler))))
 	log.Printf("Branch Operations v2.0 (Banking Ops) on :%s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
 	_ = tlsCert

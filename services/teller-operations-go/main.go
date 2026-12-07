@@ -1980,6 +1980,7 @@ func main() {
 	}
 	initDB()
 	ensureW35BranchSchema()
+	ensureW35TransfersSchema()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", readyzHandler)
 
@@ -2011,6 +2012,7 @@ func main() {
 	mux.Handle("/v1/tills/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(tillSubHandler)))
 	mux.Handle("/v1/vaults", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(vaultsHandler)))
 	mux.Handle("/v1/vaults/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(vaultSubHandler)))
+	mux.Handle("/v1/transfers", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(w35TransfersHandler)))
 
 	log.Printf("teller-operations-go listening on port %s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()

@@ -122,6 +122,7 @@ func initDB() {
 	if err = ensureSchema(); err != nil {
 		log.Fatalf("Schema setup: %v", err)
 	}
+	ensureW35VerifySchema()
 	log.Println("PostgreSQL connected and schema ready")
 }
 
@@ -1147,6 +1148,10 @@ func main() {
 		runIDStr := strings.TrimPrefix(r.URL.Path, "/v1/eod/runs/")
 		if runIDStr == "" {
 			handleListRuns(w, r)
+			return
+		}
+		if strings.HasSuffix(runIDStr, "/verify") && r.Method == http.MethodPost {
+			handleW35VerifyRun(w, r, strings.TrimSuffix(runIDStr, "/verify"))
 			return
 		}
 		handleGetRun(w, r, runIDStr)

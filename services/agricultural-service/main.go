@@ -575,6 +575,11 @@ func (s *AgriculturalService) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/api/v1/multi-peril-crop-insurance/list", s.ListMultiPerilCropInsurance).Methods("GET")
 	r.HandleFunc("/api/v1/agtech/sensors/{sensor_id}", s.UpdateAgtechSensor).Methods("PUT")
 	r.HandleFunc("/api/v1/agtech/sensors/{sensor_id}", s.DeleteAgtechSensor).Methods("DELETE")
+	// W35g: mobile extended-agriculture endpoints
+	r.HandleFunc("/api/v1/agriculture/partners/{partner_id}", s.DeletePartner).Methods("DELETE")
+	r.HandleFunc("/api/v1/agriculture/farms/{farm_id}/risks/{risk_id}/resolve", s.ResolveFarmRisk).Methods("PATCH")
+	r.HandleFunc("/api/v1/agtech/sensors/{sensor_id}/deactivate", s.DeactivateAgtechSensor).Methods("PATCH")
+	r.HandleFunc("/api/v1/agriculture/commodity-listings/{listing_id}/close", s.CloseCommodityListing).Methods("PATCH")
 	r.HandleFunc("/api/v1/agriculture/loans", s.CreateAgricultureLoan).Methods("POST")
 	r.HandleFunc("/v1/analytics", s.GetAgricultureAnalytics).Methods("GET")
 
@@ -2761,6 +2766,7 @@ func main() {
 	// Initialize and register core agricultural service
 	service := NewAgriculturalService(db)
 	service.ensureLoanLedgerSchema()
+	service.ensureW35ExtendedSchema()
 	service.ensureMissingSchemasW15()
 	service.ensureW24Schemas()
 	service.RegisterRoutes(r)
