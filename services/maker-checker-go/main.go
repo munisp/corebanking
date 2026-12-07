@@ -6,7 +6,6 @@
 // Approval lifecycle:
 //   pending → (approve at each level) → approved
 //   pending → rejected (any checker at any level)
-//   pending → escalated (SLA breach with auto_escalate=true)
 //   pending → cancelled (maker cancels before resolution)
 //   pending → expired (SLA breach with auto_escalate=false)
 //
@@ -28,10 +27,6 @@
 //   ALLOWED_ORIGINS  — CORS origins
 
 package main
-
-// DEPRECATED: This service is a template-clone scaffold with no real business logic.
-// It was identified as part of the W15 template-clone remediation sweep.
-// Health endpoint reports deprecated:true. Do not deploy for production use.
 
 import (
 	"bytes"
@@ -58,8 +53,9 @@ import (
 	"shared/otel/go/otelkit"
 )
 
+var serviceName = "maker-checker-go"
+
 // sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
-// (replaces per-call &http.Client{} construction).
 var sharedHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
@@ -113,49 +109,8 @@ func initDB() {
 }
 
 func ensureSchema() error {
-	// Add columns that may be missing from tables created by an older schema version.
-	if _, err := db.Exec(`
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS created_at     TIMESTAMPTZ NOT NULL DEFAULT now();
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS levels_required INT NOT NULL DEFAULT 1;
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS required_roles  TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS sla_minutes     INT NOT NULL DEFAULT 120;
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS auto_escalate   BOOLEAN NOT NULL DEFAULT true;
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS is_active       BOOLEAN NOT NULL DEFAULT true;
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS min_amount_kobo BIGINT NOT NULL DEFAULT 0;
-		ALTER TABLE IF EXISTS approval_rules ADD COLUMN IF NOT EXISTS max_amount_kobo BIGINT NOT NULL DEFAULT 9223372036854775807;
-
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS reference     TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS operation     TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS entity_type   TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS entity_id     TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS amount_kobo   BIGINT NOT NULL DEFAULT 0;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS currency      TEXT NOT NULL DEFAULT 'NGN';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS payload       TEXT NOT NULL DEFAULT '{}';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS callback_url  TEXT;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS status        TEXT NOT NULL DEFAULT 'pending';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS maker_id      TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS maker_name    TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS current_level INT NOT NULL DEFAULT 1;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS max_level     INT NOT NULL DEFAULT 1;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS risk_score    INT NOT NULL DEFAULT 0;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS sla_deadline  TIMESTAMPTZ NOT NULL DEFAULT now();
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS created_at    TIMESTAMPTZ NOT NULL DEFAULT now();
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS resolved_at   TIMESTAMPTZ;
-		ALTER TABLE IF EXISTS approval_requests ADD COLUMN IF NOT EXISTS remarks       TEXT;
-
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS tenant_id   TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS action      TEXT NOT NULL DEFAULT 'comment';
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS actor_id    TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS actor_name  TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS actor_role  TEXT NOT NULL DEFAULT '';
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS level       INT NOT NULL DEFAULT 1;
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS remarks     TEXT;
-		ALTER TABLE IF EXISTS approval_actions ADD COLUMN IF NOT EXISTS created_at  TIMESTAMPTZ NOT NULL DEFAULT now();
-	`); err != nil {
-		return fmt.Errorf("schema migration: %w", err)
-	}
 	_, err := db.Exec(`
-		CREATE TABLE IF NOT EXISTS approval_rules (
+		CREATE TABLE IF NOT EXISTS mc_policies (
 			id               SERIAL PRIMARY KEY,
 			tenant_id        TEXT NOT NULL,
 			operation        TEXT NOT NULL,
@@ -170,7 +125,7 @@ func ensureSchema() error {
 			UNIQUE (tenant_id, operation, min_amount_kobo)
 		);
 
-		CREATE TABLE IF NOT EXISTS approval_requests (
+		CREATE TABLE IF NOT EXISTS mc_requests (
 			id               SERIAL PRIMARY KEY,
 			tenant_id        TEXT NOT NULL,
 			reference        TEXT NOT NULL,
@@ -195,9 +150,9 @@ func ensureSchema() error {
 			UNIQUE (tenant_id, reference)
 		);
 
-		CREATE TABLE IF NOT EXISTS approval_actions (
+		CREATE TABLE IF NOT EXISTS mc_approvers (
 			id               SERIAL PRIMARY KEY,
-			request_id       INT NOT NULL REFERENCES approval_requests(id),
+			request_id       INT NOT NULL REFERENCES mc_requests(id),
 			tenant_id        TEXT NOT NULL,
 			action           TEXT NOT NULL CHECK (action IN ('approve','reject','escalate','cancel','comment')),
 			actor_id         TEXT NOT NULL,
@@ -208,17 +163,32 @@ func ensureSchema() error {
 			created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
 
-		CREATE INDEX IF NOT EXISTS idx_ar_tenant_status
-			ON approval_requests (tenant_id, status, created_at DESC);
-		CREATE INDEX IF NOT EXISTS idx_ar_tenant_ref
-			ON approval_requests (tenant_id, reference);
-		CREATE INDEX IF NOT EXISTS idx_aa_request
-			ON approval_actions (request_id, created_at);
-		CREATE INDEX IF NOT EXISTS idx_rules_tenant_op
-			ON approval_rules (tenant_id, operation, is_active);
+		CREATE TABLE IF NOT EXISTS mc_audit_events (
+			id               SERIAL PRIMARY KEY,
+			request_id       INT NOT NULL REFERENCES mc_requests(id),
+			tenant_id        TEXT NOT NULL,
+			event_type       TEXT NOT NULL CHECK (event_type IN ('submitted','approved','rejected','escalated','expired','cancelled','level_advanced')),
+			actor_id         TEXT NOT NULL,
+			actor_name       TEXT NOT NULL,
+			actor_role       TEXT NOT NULL DEFAULT '',
+			level            INT NOT NULL DEFAULT 0,
+			remarks          TEXT,
+			created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+		);
 
-		-- Seed default CBN-compliant approval rules
-		INSERT INTO approval_rules
+		CREATE INDEX IF NOT EXISTS idx_mc_req_tenant_status
+			ON mc_requests (tenant_id, status, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_mc_req_tenant_ref
+			ON mc_requests (tenant_id, reference);
+		CREATE INDEX IF NOT EXISTS idx_mc_app_request
+			ON mc_approvers (request_id, created_at);
+		CREATE INDEX IF NOT EXISTS idx_mc_pol_tenant_op
+			ON mc_policies (tenant_id, operation, is_active);
+		CREATE INDEX IF NOT EXISTS idx_mc_audit_request
+			ON mc_audit_events (request_id, created_at DESC);
+
+		-- Seed default CBN-compliant approval policies
+		INSERT INTO mc_policies
 			(tenant_id, operation, min_amount_kobo, max_amount_kobo,
 			 levels_required, required_roles, sla_minutes, auto_escalate)
 		VALUES
@@ -253,11 +223,19 @@ func errorJSON(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
-// lookupRule finds the most specific matching rule for an operation + amount.
-func lookupRule(tid, operation string, amountKobo int64) (levelsRequired, slaMinutes int, autoEscalate bool, err error) {
+func failClosed(w http.ResponseWriter, err error) {
+	log.Printf("[%s] DB error (fail-closed): %v", serviceName, err)
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "service_unavailable",
+		"detail": err.Error(),
+	})
+}
+
+// lookupPolicy finds the most specific matching policy for an operation + amount.
+func lookupPolicy(tid, operation string, amountKobo int64) (levelsRequired, slaMinutes int, autoEscalate bool, err error) {
 	err = db.QueryRow(`
 		SELECT levels_required, sla_minutes, auto_escalate
-		FROM approval_rules
+		FROM mc_policies
 		WHERE tenant_id IN ($1,'default')
 		  AND operation=$2
 		  AND is_active=true
@@ -336,6 +314,17 @@ func publishEvent(topic string, payload interface{}) {
 	resp.Body.Close()
 }
 
+// recordAuditEvent records an audit event for a request.
+func recordAuditEvent(requestID int, tid, eventType, actorID, actorName, actorRole string, level int, remarks string) {
+	_, err := db.Exec(`
+		INSERT INTO mc_audit_events (request_id, tenant_id, event_type, actor_id, actor_name, actor_role, level, remarks)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		requestID, tid, eventType, actorID, actorName, actorRole, level, remarks)
+	if err != nil {
+		log.Printf("WARN audit event insert failed id=%d: %v", requestID, err)
+	}
+}
+
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 func handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -349,14 +338,14 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 	var pendingCount int
 	if dbOK {
-		db.QueryRow("SELECT COUNT(*) FROM approval_requests WHERE status='pending'").Scan(&pendingCount)
+		db.QueryRow("SELECT COUNT(*) FROM mc_requests WHERE status='pending'").Scan(&pendingCount)
 	}
 
 	writeJSON(w, code, map[string]interface{}{
-		"service":    "maker-checker-go",
+		"service":    serviceName,
 		"status":     status,
 		"scaffold":   false,
-		"deprecated": true,
+		"deprecated": false,
 		"checks":     map[string]string{"postgres": boolStatus(dbOK)},
 		"queue":      map[string]int{"pending": pendingCount},
 	})
@@ -399,7 +388,6 @@ func handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, http.StatusBadRequest, "reference, operation, entityType, entityId, makerId required")
 		return
 	}
-	// PBAC: maker must hold approval:create permission
 	if !pbacCheck(tid, body.MakerID, "approval:create", "approval_request") {
 		errorJSON(w, http.StatusForbidden, "forbidden: approval:create permission required")
 		return
@@ -411,15 +399,14 @@ func handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 		body.Payload = json.RawMessage("{}")
 	}
 
-	// Look up applicable rule
-	levelsRequired, slaMinutes, _, err := lookupRule(tid, body.Operation, body.AmountKobo)
+	levelsRequired, slaMinutes, _, err := lookupPolicy(tid, body.Operation, body.AmountKobo)
 	if err == sql.ErrNoRows {
 		errorJSON(w, http.StatusUnprocessableEntity,
-			fmt.Sprintf("no approval rule configured for operation=%s amount=%d", body.Operation, body.AmountKobo))
+			fmt.Sprintf("no approval policy configured for operation=%s amount=%d", body.Operation, body.AmountKobo))
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 
@@ -428,7 +415,7 @@ func handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 
 	var reqID int
 	err = db.QueryRow(`
-		INSERT INTO approval_requests
+		INSERT INTO mc_requests
 		  (tenant_id, reference, operation, entity_type, entity_id,
 		   amount_kobo, currency, payload, callback_url,
 		   maker_id, maker_name, max_level, risk_score, sla_deadline)
@@ -440,16 +427,17 @@ func handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 		body.MakerID, body.MakerName, levelsRequired, body.RiskScore, slaDeadline,
 	).Scan(&reqID)
 	if err == sql.ErrNoRows {
-		// Idempotent: return existing
-		db.QueryRow("SELECT id FROM approval_requests WHERE tenant_id=$1 AND reference=$2",
+		db.QueryRow("SELECT id FROM mc_requests WHERE tenant_id=$1 AND reference=$2",
 			tid, body.Reference).Scan(&reqID)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"id": reqID, "status": "already_exists"})
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
+
+	recordAuditEvent(reqID, tid, "submitted", body.MakerID, body.MakerName, "maker", 0, "Request submitted")
 
 	publishEvent("approval.requested", map[string]interface{}{
 		"requestId": reqID, "tenantId": tid,
@@ -480,7 +468,7 @@ func handleListApprovals(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT id, reference, operation, entity_type, entity_id,
 		amount_kobo, currency, status, maker_id, maker_name,
 		current_level, max_level, risk_score, sla_deadline, created_at, resolved_at, remarks
-		FROM approval_requests WHERE tenant_id=$1`
+		FROM mc_requests WHERE tenant_id=$1`
 	args := []interface{}{tid}
 	n := 2
 	if statusFilter != "" {
@@ -502,7 +490,7 @@ func handleListApprovals(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	defer rows.Close()
@@ -563,7 +551,7 @@ func handleGetApproval(w http.ResponseWriter, r *http.Request, id int) {
 		       amount_kobo, currency, payload, callback_url, status,
 		       maker_id, maker_name, current_level, max_level, risk_score,
 		       sla_deadline, created_at, resolved_at, remarks
-		FROM approval_requests WHERE id=$1 AND tenant_id=$2`, id, tid,
+		FROM mc_requests WHERE id=$1 AND tenant_id=$2`, id, tid,
 	).Scan(&reqID, &ref, &op, &entityType, &entityID, &amountKobo, &currency,
 		&payloadStr, &callbackURL, &status, &makerID, &makerName,
 		&currentLevel, &maxLevel, &riskScore, &slaDeadline, &createdAt, &resolvedAt, &remarks)
@@ -572,14 +560,14 @@ func handleGetApproval(w http.ResponseWriter, r *http.Request, id int) {
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 
-	// Load action history
+	// Load approver history
 	actRows, _ := db.Query(`
 		SELECT action, actor_id, actor_name, actor_role, level, remarks, created_at
-		FROM approval_actions WHERE request_id=$1 ORDER BY created_at`, id)
+		FROM mc_approvers WHERE request_id=$1 ORDER BY created_at`, id)
 	defer actRows.Close()
 
 	var actions []map[string]interface{}
@@ -602,6 +590,32 @@ func handleGetApproval(w http.ResponseWriter, r *http.Request, id int) {
 		actions = []map[string]interface{}{}
 	}
 
+	// Load audit events
+	auditRows, _ := db.Query(`
+		SELECT event_type, actor_id, actor_name, actor_role, level, remarks, created_at
+		FROM mc_audit_events WHERE request_id=$1 ORDER BY created_at`, id)
+	defer auditRows.Close()
+
+	var auditEvents []map[string]interface{}
+	for auditRows.Next() {
+		var eventType, actorID, actorName, actorRole string
+		var level int
+		var auditRemarks sql.NullString
+		var auditAt time.Time
+		auditRows.Scan(&eventType, &actorID, &actorName, &actorRole, &level, &auditRemarks, &auditAt)
+		e := map[string]interface{}{
+			"eventType": eventType, "actorId": actorID, "actorName": actorName,
+			"actorRole": actorRole, "level": level, "at": auditAt.Format(time.RFC3339),
+		}
+		if auditRemarks.Valid {
+			e["remarks"] = auditRemarks.String
+		}
+		auditEvents = append(auditEvents, e)
+	}
+	if auditEvents == nil {
+		auditEvents = []map[string]interface{}{}
+	}
+
 	result := map[string]interface{}{
 		"id": reqID, "reference": ref, "operation": op,
 		"entityType": entityType, "entityId": entityID,
@@ -613,6 +627,7 @@ func handleGetApproval(w http.ResponseWriter, r *http.Request, id int) {
 		"slaBreached": time.Now().After(slaDeadline) && status == "pending",
 		"createdAt":   createdAt.Format(time.RFC3339),
 		"actions":     actions,
+		"auditEvents": auditEvents,
 	}
 	if callbackURL.Valid {
 		result["callbackUrl"] = callbackURL.String
@@ -644,7 +659,6 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 	if checkerName == "" {
 		checkerName = checkerID
 	}
-	// PBAC: user must hold approval:check permission to act as checker
 	if !pbacCheck(tid, checkerID, "approval:check", "approval_request") {
 		errorJSON(w, http.StatusForbidden, "forbidden: approval:check permission required")
 		return
@@ -655,19 +669,16 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 	}
 	json.NewDecoder(r.Body).Decode(&body)
 
-	// GCM (AP-14): per-request 5s deadline + 2s lock_timeout so a wedged DB
-	// or lock queue cannot hang the approve/reject handler forever.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	defer tx.Rollback()
-	// Bound the FOR UPDATE lock wait below.
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 
@@ -676,7 +687,7 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 	var slaDeadline time.Time
 	err = tx.QueryRowContext(ctx, `
 		SELECT maker_id, status, current_level, max_level, sla_deadline, payload, COALESCE(callback_url,'')
-		FROM approval_requests WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+		FROM mc_requests WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
 		reqID, tid,
 	).Scan(&makerID, &status, &currentLevel, &maxLevel, &slaDeadline, &payloadStr, &callbackURL)
 	if err == sql.ErrNoRows {
@@ -684,7 +695,7 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	if status != "pending" {
@@ -702,27 +713,28 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 
-	// Record action
-	tx.ExecContext(ctx, `INSERT INTO approval_actions
+	tx.ExecContext(ctx, `INSERT INTO mc_approvers
 		(request_id, tenant_id, action, actor_id, actor_name, actor_role, level, remarks)
 		VALUES ($1,$2,'approve',$3,$4,$5,$6,$7)`,
 		reqID, tid, checkerID, checkerName, checkerRole, currentLevel, body.Remarks)
 
 	var newStatus string
 	if currentLevel >= maxLevel {
-		// Final approval
 		newStatus = "approved"
-		tx.ExecContext(ctx, `UPDATE approval_requests SET status='approved', resolved_at=now(),
+		tx.ExecContext(ctx, `UPDATE mc_requests SET status='approved', resolved_at=now(),
 			remarks=$1 WHERE id=$2`, body.Remarks, reqID)
 	} else {
-		// Advance to next level
 		newStatus = "pending"
-		tx.ExecContext(ctx, `UPDATE approval_requests SET current_level=current_level+1 WHERE id=$1`, reqID)
+		tx.ExecContext(ctx, `UPDATE mc_requests SET current_level=current_level+1 WHERE id=$1`, reqID)
 	}
 
-	tx.Commit()
+	if err := tx.Commit(); err != nil {
+		failClosed(w, err)
+		return
+	}
 
 	if newStatus == "approved" {
+		recordAuditEvent(reqID, tid, "approved", checkerID, checkerName, checkerRole, currentLevel, body.Remarks)
 		go fireCallback(callbackURL, "approved", reqID, payloadStr)
 		publishEvent("approval.completed", map[string]interface{}{
 			"requestId": reqID, "tenantId": tid, "status": "approved",
@@ -730,11 +742,12 @@ func handleApprove(w http.ResponseWriter, r *http.Request, reqID int) {
 		})
 		log.Printf("APPROVED id=%d by=%s at level %d/%d", reqID, checkerID, currentLevel, maxLevel)
 	} else {
+		recordAuditEvent(reqID, tid, "level_advanced", checkerID, checkerName, checkerRole, currentLevel, fmt.Sprintf("Advanced to level %d", currentLevel+1))
 		publishEvent("approval.level-advanced", map[string]interface{}{
 			"requestId": reqID, "tenantId": tid,
 			"fromLevel": currentLevel, "toLevel": currentLevel + 1,
 		})
-		log.Printf("LEVEL ADVANCED id=%d by=%s level %d→%d", reqID, checkerID, currentLevel, currentLevel+1)
+		log.Printf("LEVEL ADVANCED id=%d by=%s level %d->%d", reqID, checkerID, currentLevel, currentLevel+1)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -770,19 +783,16 @@ func handleReject(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 
-	// GCM (AP-14): per-request 5s deadline + 2s lock_timeout so a wedged DB
-	// or lock queue cannot hang the approve/reject handler forever.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	defer tx.Rollback()
-	// Bound the FOR UPDATE lock wait below.
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 
@@ -790,7 +800,7 @@ func handleReject(w http.ResponseWriter, r *http.Request, reqID int) {
 	var currentLevel int
 	err = tx.QueryRowContext(ctx, `
 		SELECT maker_id, status, current_level, COALESCE(callback_url,'')
-		FROM approval_requests WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+		FROM mc_requests WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
 		reqID, tid,
 	).Scan(&makerID, &status, &currentLevel, &callbackURL)
 	if err == sql.ErrNoRows {
@@ -798,7 +808,7 @@ func handleReject(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	if status != "pending" {
@@ -810,16 +820,20 @@ func handleReject(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 
-	tx.ExecContext(ctx, `INSERT INTO approval_actions
+	tx.ExecContext(ctx, `INSERT INTO mc_approvers
 		(request_id, tenant_id, action, actor_id, actor_name, actor_role, level, remarks)
 		VALUES ($1,$2,'reject',$3,$4,$5,$6,$7)`,
 		reqID, tid, checkerID, checkerName, checkerRole, currentLevel, body.Remarks)
 
-	tx.ExecContext(ctx, `UPDATE approval_requests SET status='rejected', resolved_at=now(), remarks=$1 WHERE id=$2`,
+	tx.ExecContext(ctx, `UPDATE mc_requests SET status='rejected', resolved_at=now(), remarks=$1 WHERE id=$2`,
 		body.Remarks, reqID)
 
-	tx.Commit()
+	if err := tx.Commit(); err != nil {
+		failClosed(w, err)
+		return
+	}
 
+	recordAuditEvent(reqID, tid, "rejected", checkerID, checkerName, checkerRole, currentLevel, body.Remarks)
 	go fireCallback(callbackURL, "rejected", reqID, "{}")
 	publishEvent("approval.rejected", map[string]interface{}{
 		"requestId": reqID, "tenantId": tid,
@@ -844,14 +858,14 @@ func handleCancel(w http.ResponseWriter, r *http.Request, reqID int) {
 	json.NewDecoder(r.Body).Decode(&body)
 
 	var makerID, status string
-	err := db.QueryRow(`SELECT maker_id, status FROM approval_requests WHERE id=$1 AND tenant_id=$2`,
+	err := db.QueryRow(`SELECT maker_id, status FROM mc_requests WHERE id=$1 AND tenant_id=$2`,
 		reqID, tid).Scan(&makerID, &status)
 	if err == sql.ErrNoRows {
 		errorJSON(w, http.StatusNotFound, "approval request not found")
 		return
 	}
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	if status != "pending" {
@@ -863,19 +877,68 @@ func handleCancel(w http.ResponseWriter, r *http.Request, reqID int) {
 		return
 	}
 
-	db.Exec(`UPDATE approval_requests SET status='cancelled', resolved_at=now(), remarks=$1 WHERE id=$2`,
+	db.Exec(`UPDATE mc_requests SET status='cancelled', resolved_at=now(), remarks=$1 WHERE id=$2`,
 		body.Remarks, reqID)
-	db.Exec(`INSERT INTO approval_actions
+	db.Exec(`INSERT INTO mc_approvers
 		(request_id, tenant_id, action, actor_id, actor_name, actor_role, level, remarks)
 		VALUES ($1,$2,'cancel',$3,$4,'maker',1,$5)`,
 		reqID, tid, userID, userID, body.Remarks)
 
+	recordAuditEvent(reqID, tid, "cancelled", userID, userID, "maker", 0, body.Remarks)
 	log.Printf("CANCELLED id=%d by maker=%s", reqID, userID)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"id": reqID, "status": "cancelled"})
 }
 
-// GET /v1/rules + POST /v1/rules
-func handleRules(w http.ResponseWriter, r *http.Request) {
+// POST /v1/approvals/{id}/expire — expire a pending request (system or admin)
+func handleExpire(w http.ResponseWriter, r *http.Request, reqID int) {
+	tid := tenantID(r)
+	userID := r.Header.Get("x-keycloak-id")
+	if tid == "" || userID == "" {
+		errorJSON(w, http.StatusBadRequest, "x-tenant-id and x-keycloak-id required")
+		return
+	}
+
+	var body struct {
+		Remarks string `json:"remarks"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	if body.Remarks == "" {
+		body.Remarks = "SLA expired"
+	}
+
+	var status string
+	err := db.QueryRow(`SELECT status FROM mc_requests WHERE id=$1 AND tenant_id=$2`,
+		reqID, tid).Scan(&status)
+	if err == sql.ErrNoRows {
+		errorJSON(w, http.StatusNotFound, "approval request not found")
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if status != "pending" {
+		errorJSON(w, http.StatusConflict, "only pending requests can be expired")
+		return
+	}
+
+	db.Exec(`UPDATE mc_requests SET status='expired', resolved_at=now(), remarks=$1 WHERE id=$2`,
+		body.Remarks, reqID)
+	db.Exec(`INSERT INTO mc_approvers
+		(request_id, tenant_id, action, actor_id, actor_name, actor_role, level, remarks)
+		VALUES ($1,$2,'escalate',$3,$4,'system',1,$5)`,
+		reqID, tid, userID, userID, body.Remarks)
+
+	recordAuditEvent(reqID, tid, "expired", userID, userID, "system", 0, body.Remarks)
+	publishEvent("approval.expired", map[string]interface{}{
+		"requestId": reqID, "tenantId": tid, "reason": body.Remarks,
+	})
+	log.Printf("EXPIRED id=%d by=%s reason=%s", reqID, userID, body.Remarks)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"id": reqID, "status": "expired"})
+}
+
+// GET /v1/policies + POST /v1/policies
+func handlePolicies(w http.ResponseWriter, r *http.Request) {
 	tid := tenantID(r)
 	if tid == "" {
 		errorJSON(w, http.StatusBadRequest, "x-tenant-id required")
@@ -910,7 +973,7 @@ func handleRules(w http.ResponseWriter, r *http.Request) {
 
 		var id int
 		err := db.QueryRow(`
-			INSERT INTO approval_rules
+			INSERT INTO mc_policies
 			  (tenant_id, operation, min_amount_kobo, max_amount_kobo,
 			   levels_required, required_roles, sla_minutes, auto_escalate)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
@@ -926,7 +989,7 @@ func handleRules(w http.ResponseWriter, r *http.Request) {
 			body.LevelsRequired, rolesStr, body.SLAMinutes, body.AutoEscalate,
 		).Scan(&id)
 		if err != nil {
-			errorJSON(w, http.StatusInternalServerError, err.Error())
+			failClosed(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{"id": id, "operation": body.Operation})
@@ -936,11 +999,11 @@ func handleRules(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.Query(`
 		SELECT id, operation, min_amount_kobo, max_amount_kobo,
 		       levels_required, required_roles, sla_minutes, auto_escalate, is_active, created_at
-		FROM approval_rules
+		FROM mc_policies
 		WHERE tenant_id IN ($1,'default') AND is_active=true
 		ORDER BY operation, min_amount_kobo`, tid)
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	defer rows.Close()
@@ -977,10 +1040,10 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := db.Query(`
 		SELECT status, COUNT(*) AS cnt, COALESCE(SUM(amount_kobo),0) AS total_kobo
-		FROM approval_requests WHERE tenant_id=$1
+		FROM mc_requests WHERE tenant_id=$1
 		GROUP BY status`, tid)
 	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, err.Error())
+		failClosed(w, err)
 		return
 	}
 	defer rows.Close()
@@ -995,7 +1058,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var slaBreaches int
-	db.QueryRow(`SELECT COUNT(*) FROM approval_requests
+	db.QueryRow(`SELECT COUNT(*) FROM mc_requests
 		WHERE tenant_id=$1 AND status='pending' AND sla_deadline < now()`, tid).Scan(&slaBreaches)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1081,8 +1144,6 @@ func startJWKSRefresh() {
 	}()
 }
 
-// tenantFromClaims derives the tenant ONLY from verified token claims — never
-// from caller-supplied headers or parameters.
 func tenantFromClaims(claims map[string]interface{}) string {
 	for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
 		if s, ok := claims[k].(string); ok && s != "" {
@@ -1092,11 +1153,6 @@ func tenantFromClaims(claims map[string]interface{}) string {
 	return ""
 }
 
-// jwtAuthMiddleware validates Bearer tokens against the Keycloak JWKS endpoint
-// (RS256 signature + expiry). Fail-closed: requests without a verifiable token
-// get 401. Only health/metrics probes are exempt. Tenant identity is derived
-// from the verified claims and stamped onto X-Tenant-ID, overwriting any
-// caller-supplied value.
 func jwtAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -1108,7 +1164,7 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 		if !strings.HasPrefix(auth, "Bearer ") {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(401)
-			fmt.Fprintf(w, `{"error":"unauthorized","service":%q}`, "maker-checker-go")
+			fmt.Fprintf(w, `{"error":"unauthorized","service":%q}`, serviceName)
 			return
 		}
 		token := strings.TrimPrefix(auth, "Bearer ")
@@ -1116,7 +1172,7 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 		if len(parts) != 3 {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(401)
-			fmt.Fprintf(w, `{"error":"malformed token","service":%q}`, "maker-checker-go")
+			fmt.Fprintf(w, `{"error":"malformed token","service":%q}`, serviceName)
 			return
 		}
 		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
@@ -1174,8 +1230,6 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 		if sub, ok := claims["sub"].(string); ok {
 			r.Header.Set("X-User-Id", sub)
 		}
-		// Tenant identity comes ONLY from verified claims; overwrite any
-		// caller-supplied tenant header before invoking the handler.
 		if tenant := tenantFromClaims(claims); tenant != "" {
 			r.Header.Set("X-Tenant-ID", tenant)
 		} else {
@@ -1187,7 +1241,7 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 }
 
 func main() {
-	shutdown, oerr := otelkit.Init(context.Background(), "maker-checker-go")
+	shutdown, oerr := otelkit.Init(context.Background(), serviceName)
 	if oerr != nil {
 		log.Fatalf("otelkit init: %v", oerr)
 	}
@@ -1206,7 +1260,7 @@ func main() {
 	mux.HandleFunc("/healthz", handleHealthz)
 	mux.HandleFunc("/readyz", readyzHandler)
 	mux.HandleFunc("/metrics", metricsHandler)
-	mux.HandleFunc("/v1/rules", permifyAuthzGuard("maker_checker", "manage", handleRules))
+	mux.HandleFunc("/v1/policies", permifyAuthzGuard("maker_checker", "manage", handlePolicies))
 	mux.HandleFunc("/v1/stats", permifyAuthzGuard("maker_checker", "view", handleStats))
 
 	mux.HandleFunc("/v1/approvals", permifyAuthzGuard("maker_checker", "manage", func(w http.ResponseWriter, r *http.Request) {
@@ -1251,16 +1305,17 @@ func main() {
 			handleReject(w, r, id)
 		case "cancel":
 			handleCancel(w, r, id)
+		case "expire":
+			handleExpire(w, r, id)
 		default:
 			errorJSON(w, http.StatusNotFound, "unknown action: "+action)
 		}
 	}))
 
-	// Read body for logging
 	io.Discard.Write(nil)
 
 	port := getEnv("PORT", "8210")
-	log.Printf("maker-checker-go listening on :%s", port)
+	log.Printf("%s listening on :%s", serviceName, port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: otelkit.HTTPMiddleware(rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(corsMiddleware(mux))))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }
 
@@ -1296,15 +1351,15 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	reqs := atomic.LoadUint64(&_reqCount)
 	errs := atomic.LoadUint64(&_errCount)
 	w.Header().Set("Content-Type", "text/plain")
-	fmt.Fprintf(w, "# TYPE requests_total counter\nrequests_total{service=\"maker-checker-go\"} %d\n", reqs)
-	fmt.Fprintf(w, "# TYPE errors_total counter\nerrors_total{service=\"maker-checker-go\"} %d\n", errs)
-	fmt.Fprintf(w, "# TYPE uptime_seconds gauge\nuptime_seconds{service=\"maker-checker-go\"} %.0f\n", time.Since(_bootTime).Seconds())
+	fmt.Fprintf(w, "# TYPE requests_total counter\nrequests_total{service=%q} %d\n", serviceName, reqs)
+	fmt.Fprintf(w, "# TYPE errors_total counter\nerrors_total{service=%q} %d\n", serviceName, errs)
+	fmt.Fprintf(w, "# TYPE uptime_seconds gauge\nuptime_seconds{service=%q} %.0f\n", serviceName, time.Since(_bootTime).Seconds())
 }
 
 func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
-	fmt.Fprintf(w, `{"ready":true,"service":"maker-checker-go"}`)
+	fmt.Fprintf(w, `{"ready":true,"service":%q}`, serviceName)
 }
 
 // --- Rate limiting (restored fleet-canonical token bucket: 100 rps) ---

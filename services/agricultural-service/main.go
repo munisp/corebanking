@@ -2762,6 +2762,7 @@ func main() {
 	service := NewAgriculturalService(db)
 	service.ensureLoanLedgerSchema()
 	service.ensureMissingSchemasW15()
+	service.ensureW24Schemas()
 	service.RegisterRoutes(r)
 	service.RegisterMissingRoutes(r)
 

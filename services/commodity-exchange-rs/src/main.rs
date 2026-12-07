@@ -3,6 +3,7 @@ use actix_web::HttpMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Instant;
+use sqlx::Row;
 
 #[derive(Clone)]
 
@@ -39,22 +40,69 @@ async fn healthz(state: web::Data<AppState>) -> HttpResponse {
 }
 
 
-async fn list_records(req: actix_web::HttpRequest) -> HttpResponse {
+async fn list_records(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(json!({"records": [
-        {"id": "REC-001", "status": "active", "domain": "Commodity Exchange", "createdAt": "2026-05-09T10:00:00Z"},
-        {"id": "REC-002", "status": "processing", "domain": "Commodity Exchange", "createdAt": "2026-05-09T11:00:00Z"},
-        {"id": "REC-003", "status": "completed", "domain": "Commodity Exchange", "createdAt": "2026-05-08T14:00:00Z"},
-    ], "total": 3, "domain": "Commodity Exchange"}))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let rows = match sqlx::query_as::<_, (String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+        "SELECT id, commodity_name, status, metadata, created_at FROM commodity_exchange_records WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100"
+    )
+    .bind(tenant_id)
+    .fetch_all(&data.db).await {
+        Ok(r) => r,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    let records: Vec<serde_json::Value> = rows.into_iter().map(|(id, name, status, metadata, created_at)| {
+        let mut rec = json!({"id": id, "commodity_name": name, "status": status, "createdAt": created_at.to_rfc3339()});
+        if let Some(m) = metadata {
+            if let Ok(md) = serde_json::from_str::<serde_json::Value>(&m) {
+                rec["metadata"] = md;
+            }
+        }
+        rec
+    }).collect();
+    HttpResponse::Ok().json(json!({"records": records, "total": records.len(), "domain": "Commodity Exchange"}))
 }
-async fn create_record(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn create_record(data: web::Data<AppState>, req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify_check(&req, "commodity_exchange", "commodity_exchange", "create").await { return resp; }
-    HttpResponse::Created().json(json!({"created": true, "data": *body}))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let id = uuid::Uuid::new_v4().to_string();
+    let commodity_name = body.get("commodity_name").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+    let metadata = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    if let Err(e) = sqlx::query("INSERT INTO commodity_exchange_records (id, commodity_name, status, metadata, tenant_id) VALUES ($1, $2, $3, $4, $5)")
+        .bind(&id).bind(commodity_name).bind(status).bind(&metadata).bind(tenant_id)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    let payload = json!({"id": &id, "commodity_name": commodity_name, "status": status, "tenant_id": tenant_id});
+    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+        .bind("commodity_exchange_records.created").bind(&id).bind(&payload)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    if let Err(e) = tx.commit().await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    HttpResponse::Created().json(json!({"created": true, "id": id, "status": status}))
 }
-async fn get_stats(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_stats(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(json!({"total": 1247, "active": 1100, "pending": 120, "archived": 27}))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let row: (i64, i64, i64, i64) = match sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active'), COUNT(*) FILTER (WHERE status = 'pending'), COUNT(*) FILTER (WHERE status = 'archived') FROM commodity_exchange_records WHERE tenant_id = $1"
+    )
+    .bind(tenant_id)
+    .fetch_one(&data.db).await {
+        Ok(r) => r,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    HttpResponse::Ok().json(json!({"total": row.0, "active": row.1, "pending": row.2, "archived": row.3}))
 }
 
 
@@ -365,6 +413,25 @@ async fn main() -> std::io::Result<()> {
                 .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
         }
     };
+    // Schema init: domain-specific table + outbox
+    let _ = sqlx::query(r#"CREATE TABLE IF NOT EXISTS commodity_exchange_records (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        commodity_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        metadata JSONB,
+        tenant_id TEXT NOT NULL DEFAULT 'platform',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#).execute(&db).await;
+    let _ = sqlx::query(r#"CREATE INDEX IF NOT EXISTS idx_cer_tenant ON commodity_exchange_records(tenant_id)"#).execute(&db).await;
+    let _ = sqlx::query(r#"CREATE TABLE IF NOT EXISTS outbox (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        event_type VARCHAR(64) NOT NULL,
+        aggregate_id VARCHAR(128) NOT NULL,
+        payload JSONB NOT NULL,
+        published BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#).execute(&db).await;
     let state = AppState { start_time: Instant::now(), db: db.clone() };
     println!("Commodity Exchange (Rust) on :{}", port);
     HttpServer::new(move || {

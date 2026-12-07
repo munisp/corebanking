@@ -107,10 +107,59 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 405, map[string]string{"error": "POST required"})
 		return
 	}
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
 	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	body["id"] = "REC-NEW-001"
-	body["status"] = "created"
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	id := fmt.Sprintf("REC-%d", time.Now().UnixNano())
+	reportType, _ := body["report_type"].(string)
+	if reportType == "" {
+		reportType = "compliance_report"
+	}
+	var metadata sql.NullString
+	if m, ok := body["metadata"].(map[string]interface{}); ok {
+		mb, _ := json.Marshal(m)
+		metadata = sql.NullString{String: string(mb), Valid: true}
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if tenantID == "" {
+		tenantID = "platform"
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`INSERT INTO regulatory_reports (id, report_type, status, metadata, tenant_id) VALUES ($1, $2, $3, $4, $5)`,
+		id, reportType, "operational", metadata, tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "report_type": reportType, "tenant_id": tenantID})
+	_, err = tx.Exec(`INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`,
+		"regulatory_reports.created", id, string(payload))
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	body["id"] = id
+	body["status"] = "operational"
 	body["createdAt"] = time.Now().Format(time.RFC3339)
 	respondJSON(w, 201, map[string]interface{}{"created": true, "record": body})
 }

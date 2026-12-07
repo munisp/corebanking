@@ -180,7 +180,10 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
                     .bind("treasury_liquidity_rs").fetch_one(&state.db).await.unwrap_or(0);
                 return HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}));
             }
-            Err(e) => { eprintln!("DB query failed: {} — fallback to in-memory", e); }
+            Err(e) => {
+                eprintln!("DB query failed: {} — fail-closed 503", e);
+                return HttpResponse::ServiceUnavailable().json(json!({"error": "db_unavailable", "detail": e.to_string()}));
+            }
         }
     }
     let records = state.records.lock().unwrap();
@@ -191,15 +194,50 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
 
 async fn stats(state: web::Data<AppState>) -> HttpResponse {
     { // Wave-11: read via shared sqlx pool
-        if let Ok(total) = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM service_records WHERE service = $1")
+        match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM service_records WHERE service = $1")
             .bind("treasury_liquidity_rs").fetch_one(&state.db).await {
-            return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}));
+            Ok(total) => return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"})),
+            Err(e) => {
+                eprintln!("DB stats query failed: {} — fail-closed 503", e);
+                return HttpResponse::ServiceUnavailable().json(json!({"error": "db_unavailable", "detail": e.to_string()}));
+            }
         }
     }
-    let records = state.records.lock().unwrap();
-    HttpResponse::Ok().json(json!({"total": records.len(), "service": env!("CARGO_PKG_NAME"), "source": "in-memory"}))
 }
 
+async fn create_record(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let id = uuid::Uuid::new_v4().to_string();
+    let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+    let data = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    match sqlx::query("INSERT INTO service_records (id, service, type, status, data, tenant_id) VALUES ($1, $2, $3, $4, $5, $6)")
+        .bind(&id).bind("treasury_liquidity_rs").bind("record").bind(status).bind(&data).bind(tenant_id)
+        .execute(&state.db).await {
+        Ok(_) => HttpResponse::Created().json(json!({"created": true, "id": id, "status": status})),
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}))
+    }
+}
+
+async fn get_record(req: actix_web::HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let id = path.into_inner();
+    match sqlx::query("SELECT id, service, type, status, data, created_at FROM service_records WHERE id = $1 AND service = $2")
+        .bind(&id).bind("treasury_liquidity_rs")
+        .fetch_one(&state.db).await {
+        Ok(row) => {
+            HttpResponse::Ok().json(json!({
+                "id": row.get::<String, _>(0),
+                "service": row.get::<String, _>(1),
+                "type": row.get::<String, _>(2),
+                "status": row.get::<String, _>(3),
+                "data": row.get::<serde_json::Value, _>(4),
+                "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>(5).to_rfc3339()
+            }))
+        }
+        Err(e) => HttpResponse::NotFound().json(json!({"error": "not_found", "detail": e.to_string()}))
+    }
+}
 
 // --- Production Hardening: readyz / livez / metrics ---
 static _REQ_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -230,7 +268,7 @@ async fn readyz() -> HttpResponse {
 async fn livez() -> HttpResponse {
     HttpResponse::Ok().json(json!({"alive": true}))
 }
-async fn prom_metrics() -> HttpResponse {
+async fn metrics() -> HttpResponse {
     let r = _REQ_COUNT.load(AtomicOrdering::Relaxed);
     let e = _ERR_COUNT.load(AtomicOrdering::Relaxed);
     let body = format!(
@@ -438,7 +476,7 @@ async fn check_jwt(req: &actix_web::HttpRequest) -> Result<(), HttpResponse> {
 // --- Route-layer JWT guard (R3-NEW-1): wraps routes whose handlers are registered but not defined in this file ---
 async fn jwt_route_guard(
     req: actix_web::dev::ServiceRequest,
-    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody + 'static>,
 ) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
     if let Err(resp) = check_jwt(req.request()).await {
         return Ok(req.into_response(resp));

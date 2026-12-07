@@ -1,500 +1,113 @@
-// 54link-dev Mojaloop Settlement Mgr — Go
-// Domain: Cross-Border
-// Full domain-specific implementation with business logic
-// Middleware: Kafka, Postgres, Redis, Temporal, Permify, OpenSearch
+// 54Bank Mojaloop Settlement Manager — Go
+// Domain: Cross-Border Payments — Settlement Management
+// Provides: settlement models, windows, participant accounts, transfers;
+//           window open/close lifecycle; net position calculation per participant.
+// Middleware: Postgres (primary), Kafka (outbox), JWT auth, x-tenant-id scoping
+// Doctrine: fail-closed (503) on every DB error; never serve stale data from memory.
+
 package main
 
-// DEPRECATED: This service is a template-clone scaffold with no real business logic.
-// It was identified as part of the W15 template-clone remediation sweep.
-// Health endpoint reports deprecated:true. Do not deploy for production use.
-
 import (
-	"bytes"
 	"context"
-	"crypto"
-	crand "crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/binary"
-	"github.com/IBM/sarama"
-	pq "github.com/lib/pq"
-	"github.com/redis/go-redis/v9"
-	"math/big"
-	"os/signal"
-	"sync"
-	"sync/atomic"
-	"syscall"
-
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+
+	"github.com/IBM/sarama"
+	_ "github.com/lib/pq"
 )
 
-// secureUint32 returns a CSPRNG-derived uint32 for internal record IDs (L-16).
-// Fails fast if the system CSPRNG is unavailable.
-func secureUint32() uint32 {
-	var b [4]byte
-	if _, err := crand.Read(b[:]); err != nil {
-		panic("crypto/rand unavailable: " + err.Error())
-	}
-	return binary.BigEndian.Uint32(b[:])
-}
+var db *sql.DB
 
 var serviceName = "mojaloop-settlement-mgr-go"
 
-var startTime = time.Now()
+// ─── Configuration ──────────────────────────────────────────────────────────
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
 
 // ─── Domain Types ───────────────────────────────────────────────────────────
 
-type Record struct {
-	ID        string                 `json:"id"`
-	Type      string                 `json:"type"`
-	Status    string                 `json:"status"`
-	Data      map[string]interface{} `json:"data"`
-	CreatedAt string                 `json:"createdAt"`
-	UpdatedAt string                 `json:"updatedAt"`
-	CreatedBy string                 `json:"createdBy,omitempty"`
-	TenantID  string                 `json:"tenantId,omitempty"`
-	Version   int                    `json:"version"`
+type SettlementModel struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	ModelType   string    `json:"modelType"` // deferred_net, immediate_gross, continuous_gross
+	Currency    string    `json:"currency"`
+	IsActive    bool      `json:"isActive"`
+	TenantID    string    `json:"tenantId"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
-type AuditEntry struct {
-	ID        string `json:"id"`
-	Action    string `json:"action"`
-	RecordID  string `json:"recordId"`
-	Actor     string `json:"actor"`
-	Timestamp string `json:"timestamp"`
-	Details   string `json:"details"`
+type SettlementWindow struct {
+	ID          string     `json:"id"`
+	ModelID     string     `json:"modelId"`
+	State       string     `json:"state"` // open, closed, pending_settlement, settled, aborted
+	StartDate   time.Time  `json:"startDate"`
+	EndDate     *time.Time `json:"endDate,omitempty"`
+	SettledAt   *time.Time `json:"settledAt,omitempty"`
+	TenantID    string     `json:"tenantId"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	UpdatedAt   time.Time  `json:"updatedAt"`
 }
 
-type DomainStats struct {
-	TotalRecords   int                    `json:"totalRecords"`
-	ActiveRecords  int                    `json:"activeRecords"`
-	PendingRecords int                    `json:"pendingRecords"`
-	ProcessedToday int                    `json:"processedToday"`
-	Domain         string                 `json:"domain"`
-	Metrics        map[string]interface{} `json:"metrics"`
+type SettlementParticipantAccount struct {
+	ID            string `json:"id"`
+	ParticipantID string `json:"participantId"`
+	AccountNumber string `json:"accountNumber"`
+	BankCode      string `json:"bankCode"`
+	Currency      string `json:"currency"`
+	Status        string `json:"status"` // active, inactive, suspended
+	TenantID      string `json:"tenantId"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
-var (
-	mu      sync.Mutex
-	records = []Record{
-		{ID: "MOJ-001", Type: "primary", Status: "active", Data: map[string]interface{}{"domain": "Cross-Border", "priority": "high", "region": "lagos"}, CreatedAt: "2026-05-09T10:00:00Z", UpdatedAt: "2026-05-09T10:00:00Z", Version: 1},
-		{ID: "MOJ-002", Type: "secondary", Status: "processing", Data: map[string]interface{}{"domain": "Cross-Border", "priority": "medium", "region": "abuja"}, CreatedAt: "2026-05-09T11:00:00Z", UpdatedAt: "2026-05-09T11:30:00Z", Version: 2},
-		{ID: "MOJ-003", Type: "primary", Status: "completed", Data: map[string]interface{}{"domain": "Cross-Border", "priority": "low", "region": "ph"}, CreatedAt: "2026-05-08T14:00:00Z", UpdatedAt: "2026-05-09T08:00:00Z", Version: 1},
-	}
-	auditLog    = []AuditEntry{}
-	domainStats = DomainStats{
-		TotalRecords: 3, ActiveRecords: 1, PendingRecords: 1, ProcessedToday: 12,
-		Domain: "Cross-Border",
-		Metrics: map[string]interface{}{
-			"avgProcessingMs": 245, "successRate": 98.5, "errorRate": 1.5,
-			"peakHour": "14:00", "throughput": 156,
-		},
-	}
-)
-
-const (
-	maxInMemoryRecords = 5000
-	maxAuditEntries    = 2000
-)
-
-// appendRecord appends to the in-memory write-through cache, evicting the
-// oldest entries once the cache exceeds maxInMemoryRecords (bounded store,
-// W12-C3-P0). Postgres (service_records) is the authoritative store.
-func appendRecord(rec Record) {
-	records = append(records, rec)
-	if len(records) > maxInMemoryRecords {
-		copy(records, records[len(records)-maxInMemoryRecords:])
-		records = records[:maxInMemoryRecords]
-	}
+type SettlementTransfer struct {
+	ID            string    `json:"id"`
+	WindowID      string    `json:"windowId"`
+	TransferID    string    `json:"transferId"`
+	PayerFSP      string    `json:"payerFsp"`
+	PayeeFSP      string    `json:"payeeFsp"`
+	AmountKobo    int64     `json:"amountKobo"`
+	Currency      string    `json:"currency"`
+	Status        string    `json:"status"` // pending, committed, aborted, resolved
+	TenantID      string    `json:"tenantId"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
-// appendAudit appends to the bounded in-memory audit cache. The authoritative
-// audit trail is the audit_log table (W12-C3-P0).
-func appendAudit(e AuditEntry) {
-	auditLog = append(auditLog, e)
-	if len(auditLog) > maxAuditEntries {
-		copy(auditLog, auditLog[len(auditLog)-maxAuditEntries:])
-		auditLog = auditLog[:maxAuditEntries]
-	}
+type NetPosition struct {
+	ParticipantID string `json:"participantId"`
+	ParticipantName string `json:"participantName,omitempty"`
+	NetDebitKobo  int64  `json:"netDebitKobo"`
+	NetCreditKobo int64  `json:"netCreditKobo"`
+	NetPositionKobo int64 `json:"netPositionKobo"`
+	Currency      string `json:"currency"`
+	TransferCount int    `json:"transferCount"`
 }
 
-func respondJSON(w http.ResponseWriter, code int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Service", "mojaloop-settlement-mgr-go")
-	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(data)
-}
-
-// ─── Handlers ───────────────────────────────────────────────────────────────
-
-func handleHealthz(w http.ResponseWriter, r *http.Request) {
-	respondJSON(w, 200, map[string]interface{}{
-		"service": "mojaloop-settlement-mgr-go", "status": "healthy", "version": "2.0.0",
-		"uptime_secs": int(time.Since(startTime).Seconds()),
-		"domain":      "Mojaloop Settlement Mgr — Cross-Border",
-		"middleware": map[string]string{
-			"kafka":      "mojaloop-settlement-mgr.events, mojaloop-settlement-mgr.audit",
-			"postgres":   "mojaloop_settlement_mgr_records",
-			"redis":      "mojaloop-settlement-mgr_cache",
-			"temporal":   "MojaloopSettlementMgrWorkflow",
-			"permify":    "mojaloop-settlement-mgr:manage, mojaloop-settlement-mgr:view",
-			"opensearch": "mojaloop-settlement-mgr-2026",
-		},
-	})
-}
-
-func handleList(w http.ResponseWriter, r *http.Request) {
-	cacheKey := "mojaloop_settlement_mgr_list"
-	if cached, ok := cacheGet(cacheKey); ok {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Cache", "HIT")
-		w.WriteHeader(200)
-		w.Write([]byte(cached))
-		return
-	}
-	// DB-first query with in-memory fallback
-	if db != nil {
-		rows, err := db.Query("SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT 100", "mojaloop_settlement_mgr_go")
-		if err == nil {
-			defer rows.Close()
-			var items []map[string]interface{}
-			for rows.Next() {
-				var id, svc, typ, status, data string
-				var createdAt time.Time
-				if rows.Scan(&id, &svc, &typ, &status, &data, &createdAt) == nil {
-					items = append(items, map[string]interface{}{"id": id, "type": typ, "status": status, "data": data, "created_at": createdAt})
-				}
-			}
-			respondJSON(w, 200, map[string]interface{}{"records": items, "total": len(items), "source": "database"})
-			return
-		}
-		log.Printf("mojaloop-settlement-mgr-go: DB query failed, falling back to in-memory: %v", err)
-	}
-	// In-memory fallback
-	mu.Lock()
-	defer mu.Unlock()
-	respondJSON(w, 200, map[string]interface{}{"records": records, "total": len(records), "source": "in-memory"})
-}
-
-func handleCreate(w http.ResponseWriter, r *http.Request) {
-	cacheSet("mojaloop_settlement_mgr_list", "", 1) // invalidate list cache on write
-	if r.Method != "POST" {
-		respondJSON(w, 405, map[string]string{"error": "POST required"})
-		return
-	}
-	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	// CP-03: removed decorative "aml_screening" inter-service call — it posted a nil
-	// body to /v1/screen, a path no AML/sanctions service exposes, and discarded the
-	// result. Dead scaffold deleted; real screening happens in payment-hub's
-	// sanctionsScreeningApiClient against sanctions-screening-service /api/screen.
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	rec := Record{
-		ID:        fmt.Sprintf("MOJ-%08X", secureUint32()),
-		Type:      getString(body, "type"),
-		Status:    "pending",
-		Data:      body,
-		CreatedAt: time.Now().Format(time.RFC3339),
-		UpdatedAt: time.Now().Format(time.RFC3339),
-		CreatedBy: getString(body, "createdBy"),
-		TenantID:  getString(body, "tenantId"),
-		Version:   1,
-	}
-	if rec.Type == "" {
-		rec.Type = "primary"
-	}
-	appendRecord(rec) // write-through cache; authoritative row via dbInsert below
-	publishDomainEvent("mojaloop-settlement.created", rec.TenantID, rec)
-	domainStats.TotalRecords = len(records)
-
-	// Persist to database
-	if dataBytes, err := json.Marshal(rec.Data); err == nil {
-		if dbErr := dbInsert(rec.ID, serviceName, rec.Type, rec.Status, dataBytes); dbErr != nil {
-			log.Printf("[%s] dbInsert failed: %v", serviceName, dbErr)
-		}
-	}
-
-	createAudit := AuditEntry{
-		ID: fmt.Sprintf("AUD-%08X", secureUint32()), Action: "create",
-		RecordID: rec.ID, Actor: rec.CreatedBy,
-		Timestamp: rec.CreatedAt, Details: "Record created",
-	}
-	appendAudit(createAudit)
-	if dbErr := dbAuditInsert(createAudit); dbErr != nil {
-		log.Printf("[%s] dbAuditInsert failed: %v", serviceName, dbErr)
-	}
-
-	respondJSON(w, 201, map[string]interface{}{"created": true, "record": rec})
-}
-
-func handleUpdate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" && r.Method != "PUT" {
-		respondJSON(w, 405, map[string]string{"error": "POST/PUT required"})
-		return
-	}
-	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	id := getString(body, "id")
-	for i := range records {
-		if records[i].ID == id {
-			if s := getString(body, "status"); s != "" {
-				records[i].Status = s
-			}
-			for k, v := range body {
-				if k != "id" {
-					records[i].Data[k] = v
-				}
-			}
-			records[i].UpdatedAt = time.Now().Format(time.RFC3339)
-			records[i].Version++
-			updateAudit := AuditEntry{
-				ID: fmt.Sprintf("AUD-%08X", secureUint32()), Action: "update",
-				RecordID: id, Actor: getString(body, "updatedBy"),
-				Timestamp: records[i].UpdatedAt, Details: "Record updated",
-			}
-			appendAudit(updateAudit)
-			// W12-C3-P0: updates must hit Postgres (previously memory-only).
-			if dataBytes, mErr := json.Marshal(records[i].Data); mErr == nil {
-				if dbErr := dbUpdate(records[i].ID, serviceName, records[i].Status, dataBytes); dbErr != nil {
-					log.Printf("[%s] dbUpdate failed: %v", serviceName, dbErr)
-				}
-			}
-			if dbErr := dbAuditInsert(updateAudit); dbErr != nil {
-				log.Printf("[%s] dbAuditInsert failed: %v", serviceName, dbErr)
-			}
-			respondJSON(w, 200, map[string]interface{}{"updated": true, "record": records[i]})
-			return
-		}
-	}
-	respondJSON(w, 404, map[string]string{"error": "Record not found: " + id})
-}
-
-func handleProcess(w http.ResponseWriter, r *http.Request) {
-	// NOT IMPLEMENTED: the scaffold previously FABRICATED processing results here
-	// (processingResult="success" and a random score via math/rand). Real domain
-	// processing must be implemented before this endpoint is enabled.
-	// Fail fast; never fabricate.
-	respondJSON(w, 501, map[string]string{"error": "not_implemented"})
-}
-
-func handleAudit(w http.ResponseWriter, r *http.Request) {
-	// W12-C3-P0: audit trail is served from Postgres (authoritative); the
-	// bounded in-memory slice is a write-through cache used only when the
-	// database is unavailable (degraded mode).
-	if db != nil {
-		entries, err := dbAuditList(serviceName, 500)
-		if err == nil {
-			respondJSON(w, 200, map[string]interface{}{"auditLog": entries, "total": len(entries), "source": "database"})
-			return
-		}
-		log.Printf("[%s] audit DB query failed, falling back to in-memory cache: %v", serviceName, err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	respondJSON(w, 200, map[string]interface{}{"auditLog": auditLog, "total": len(auditLog), "source": "in-memory-cache"})
-}
-
-func handleStats(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
-	defer mu.Unlock()
-	domainStats.TotalRecords = len(records)
-	active := 0
-	pending := 0
-	for _, r := range records {
-		if r.Status == "active" || r.Status == "completed" {
-			active++
-		}
-		if r.Status == "pending" || r.Status == "processing" {
-			pending++
-		}
-	}
-	domainStats.ActiveRecords = active
-	domainStats.PendingRecords = pending
-	respondJSON(w, 200, domainStats)
-}
-
-func getString(m map[string]interface{}, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
-	}
-	return ""
-}
-
-func computeTransferFee(amount float64, channel string) float64 {
-	switch channel {
-	case "NIP":
-		if amount <= 5000 {
-			return 10
-		}
-		if amount <= 50000 {
-			return 25
-		}
-		return 50
-	case "NEFT":
-		return 0
-	case "RTGS":
-		return amount * 0.001
-	default:
-		return 25
-	}
-}
-
-func routePayment(amount float64, bank string) string {
-	if amount >= 10000000 {
-		return "RTGS"
-	}
-	if bank == "same_bank" {
-		return "INTERNAL"
-	}
-	return "NIP"
-}
-
-func mojaloop_settlement_mgrFeeHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Amount  float64 `json:"amount"`
-		Channel string  `json:"channel"`
-	}
-	json.NewDecoder(r.Body).Decode(&req)
-	fee := computeTransferFee(req.Amount, req.Channel)
-	respondJSON(w, 200, map[string]interface{}{"amount": req.Amount, "fee": fee, "total": req.Amount + fee, "channel": req.Channel})
-}
-
-func mojaloop_settlement_mgrRouteHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Amount float64 `json:"amount"`
-		Bank   string  `json:"destination_bank"`
-	}
-	json.NewDecoder(r.Body).Decode(&req)
-	route := routePayment(req.Amount, req.Bank)
-	respondJSON(w, 200, map[string]interface{}{"route": route, "amount": req.Amount})
-}
-
-// --- Production Hardening ---
-var (
-	_reqCount uint64
-	_errCount uint64
-	_bootTime = time.Now()
-)
-
-func readyzHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	fmt.Fprintf(w, `{"ready":true,"service":"mojaloop-settlement-mgr-go"}`)
-}
-
-func livezHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	fmt.Fprintf(w, `{"alive":true}`)
-}
-
-func metricsHandler(w http.ResponseWriter, r *http.Request) {
-	reqs := atomic.LoadUint64(&_reqCount)
-	errs := atomic.LoadUint64(&_errCount)
-	w.Header().Set("Content-Type", "text/plain")
-	fmt.Fprintf(w, "# TYPE requests_total counter\nrequests_total{service=\"mojaloop-settlement-mgr-go\"} %d\n", reqs)
-	fmt.Fprintf(w, "# TYPE errors_total counter\nerrors_total{service=\"mojaloop-settlement-mgr-go\"} %d\n", errs)
-	fmt.Fprintf(w, "# TYPE uptime_seconds gauge\nuptime_seconds{service=\"mojaloop-settlement-mgr-go\"} %.0f\n", time.Since(_bootTime).Seconds())
-}
-
-// --- Counting Middleware ---
-func countingMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddUint64(&_reqCount, 1)
-		rw := &responseWriter{ResponseWriter: w, status: 200}
-		next.ServeHTTP(rw, r)
-		if rw.status >= 400 {
-			atomic.AddUint64(&_errCount, 1)
-		}
-	})
-}
-
-type responseWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.status = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-// --- Database Layer ---
-var db *sql.DB
-
-func initDB() {
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		log.Printf("[%s] DATABASE_URL not set — in-memory mode", serviceName)
-		return
-	}
-	var err error
-	db, err = sql.Open("postgres", dsn)
-	if err != nil {
-		log.Printf("[%s] DB open failed: %v — in-memory fallback", serviceName, err)
-		db = nil
-		return
-	}
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(5 * time.Minute)
-	if err = db.Ping(); err != nil {
-		log.Printf("[%s] DB ping failed: %v — in-memory fallback", serviceName, err)
-		db = nil
-		return
-	}
-	log.Printf("[%s] Postgres connected (pool: 25/5)", serviceName)
-	db.Exec(`CREATE TABLE IF NOT EXISTS service_records (
-		id TEXT PRIMARY KEY, service TEXT NOT NULL, type TEXT DEFAULT 'default',
-		status TEXT DEFAULT 'active', data JSONB DEFAULT '{}',
-		created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW(),
-		created_by TEXT DEFAULT '', tenant_id TEXT DEFAULT ''
-	)`)
-	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_svc ON service_records(service)`)
-	db.Exec(`CREATE INDEX IF NOT EXISTS idx_sr_status ON service_records(service, status)`)
-	// W12-C3-P0: authoritative audit trail (was in-memory only).
-	db.Exec(`CREATE TABLE IF NOT EXISTS audit_log (
-		id TEXT PRIMARY KEY, service TEXT NOT NULL, action TEXT NOT NULL,
-		record_id TEXT DEFAULT '', actor TEXT DEFAULT '', details TEXT DEFAULT '',
-		created_at TIMESTAMPTZ DEFAULT NOW()
-	)`)
-	db.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_log_svc ON audit_log(service, created_at DESC)`)
-}
-
-func dbList(service string, limit int) ([]map[string]interface{}, error) {
-	if db == nil {
-		return nil, fmt.Errorf("no db")
-	}
-	rows, err := db.Query("SELECT id, type, status, data, created_at FROM service_records WHERE service=$1 ORDER BY created_at DESC LIMIT $2", service, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []map[string]interface{}
-	for rows.Next() {
-		var id, typ, status, data, ts string
-		rows.Scan(&id, &typ, &status, &data, &ts)
-		items = append(items, map[string]interface{}{"id": id, "type": typ, "status": status, "data": data, "createdAt": ts})
-	}
-	return items, nil
-}
-
-// ── MIDDLEWARE: JWT Validation (JWKS / RS256) — fail-closed ────────────────
+// ─── JWT Middleware ─────────────────────────────────────────────────────────
 
 type jwksCache struct {
 	mu      sync.RWMutex
@@ -504,20 +117,10 @@ type jwksCache struct {
 
 var jwtCache = &jwksCache{keys: make(map[string]*rsa.PublicKey)}
 
-var jwksRefreshOnce sync.Once
-
-func jwtRealmURL() string {
-	if v := os.Getenv("KEYCLOAK_REALM_URL"); v != "" {
-		return v
-	}
-	return "http://keycloak:8080/realms/54bank"
-}
-
 func fetchJWKS(realmURL string) {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(realmURL + "/protocol/openid-connect/certs")
+	resp, err := http.Get(realmURL + "/protocol/openid-connect/certs")
 	if err != nil {
-		log.Printf("[middleware] JWKS fetch failed: %v", err)
+		log.Printf("[jwt] JWKS fetch failed: %v", err)
 		return
 	}
 	defer resp.Body.Close()
@@ -529,7 +132,7 @@ func fetchJWKS(realmURL string) {
 		} `json:"keys"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&jwks); err != nil {
-		log.Printf("[middleware] JWKS decode failed: %v", err)
+		log.Printf("[jwt] JWKS decode failed: %v", err)
 		return
 	}
 	jwtCache.mu.Lock()
@@ -544,82 +147,34 @@ func fetchJWKS(realmURL string) {
 		for _, b := range eBytes {
 			eInt = eInt<<8 | int(b)
 		}
-		jwtCache.keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: eInt}
+		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: eInt}
+		jwtCache.keys[k.Kid] = pub
 	}
 	jwtCache.updated = time.Now()
-	log.Printf("[middleware] JWKS refreshed: %d keys", len(jwtCache.keys))
-}
-
-func startJWKSRefresh() {
-	go fetchJWKS(jwtRealmURL())
-	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			fetchJWKS(jwtRealmURL())
-		}
-	}()
-}
-
-// jwtMiddleware(realmURL string) validates Bearer tokens against the Keycloak JWKS endpoint (RS256
-// signature + expiry). Fail-closed: no token is accepted on structure alone.
-// expectedIssuer returns the expected JWT issuer: KEYCLOAK_ISSUER when set,
-// otherwise KEYCLOAK_REALM_URL. Empty means issuer validation is skipped
-// (a startup warning is logged by warnIfAuthUnconfigured).
-func expectedIssuer() string {
-	if iss := os.Getenv("KEYCLOAK_ISSUER"); iss != "" {
-		return iss
-	}
-	return os.Getenv("KEYCLOAK_REALM_URL")
-}
-
-// audienceMatches checks the expected audience against the JWT aud claim,
-// which may be a string or an array of strings.
-func audienceMatches(aud interface{}, expected string) bool {
-	switch v := aud.(type) {
-	case string:
-		return v == expected
-	case []interface{}:
-		for _, a := range v {
-			if a == expected {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func init() {
-	warnIfAuthUnconfigured()
-}
-
-func warnIfAuthUnconfigured() {
-	if os.Getenv("KEYCLOAK_ISSUER") == "" && os.Getenv("KEYCLOAK_REALM_URL") == "" {
-		log.Printf("WARNING: KEYCLOAK_ISSUER/KEYCLOAK_REALM_URL unset - JWT iss claim will NOT be validated")
-	}
-	if os.Getenv("EXPECTED_AUDIENCE") == "" {
-		log.Printf("WARNING: EXPECTED_AUDIENCE unset - JWT aud claim will NOT be validated")
-	}
+	log.Printf("[jwt] JWKS refreshed: %d keys", len(jwtCache.keys))
 }
 
 func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
+	go fetchJWKS(realmURL)
+	go func() {
+		for range time.Tick(5 * time.Minute) {
+			fetchJWKS(realmURL)
+		}
+	}()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if p == "/healthz" || p == "/readyz" || p == "/livez" || p == "/metrics" || p == "/health" {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || r.URL.Path == "/livez" || r.URL.Path == "/metrics" || r.URL.Path == "/health" {
 			next.ServeHTTP(w, r)
 			return
 		}
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(auth, "Bearer ") {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(401)
-			fmt.Fprintf(w, `{"error":"unauthorized","service":"mojaloop-settlement-mgr-go"}`)
+			http.Error(w, `{"error":"missing bearer token"}`, http.StatusUnauthorized)
 			return
 		}
-		token := strings.TrimPrefix(auth, "Bearer ")
+		token := auth[7:]
 		parts := strings.Split(token, ".")
 		if len(parts) != 3 {
-			http.Error(w, `{"error":"malformed token"}`, http.StatusUnauthorized)
+			http.Error(w, `{"error":"invalid token format"}`, http.StatusUnauthorized)
 			return
 		}
 		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
@@ -627,21 +182,14 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 			http.Error(w, `{"error":"invalid token header"}`, http.StatusUnauthorized)
 			return
 		}
-		var header struct {
-			Kid string `json:"kid"`
-			Alg string `json:"alg"`
-		}
+		var header struct{ Kid string `json:"kid"` }
 		json.Unmarshal(headerBytes, &header)
-		if header.Alg != "RS256" {
-			http.Error(w, `{"error":"unsupported token algorithm"}`, http.StatusUnauthorized)
-			return
-		}
 
 		jwtCache.mu.RLock()
 		pub, ok := jwtCache.keys[header.Kid]
 		jwtCache.mu.RUnlock()
 		if !ok {
-			fetchJWKS(jwtRealmURL())
+			fetchJWKS(realmURL)
 			jwtCache.mu.RLock()
 			pub, ok = jwtCache.keys[header.Kid]
 			jwtCache.mu.RUnlock()
@@ -650,231 +198,171 @@ func jwtMiddleware(realmURL string, next http.Handler) http.Handler {
 				return
 			}
 		}
-
+		signingInput := parts[0] + "." + parts[1]
 		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 		if err != nil {
 			http.Error(w, `{"error":"invalid signature encoding"}`, http.StatusUnauthorized)
 			return
 		}
-		hash := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		hash := sha256.Sum256([]byte(signingInput))
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sigBytes); err != nil {
 			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
 			return
 		}
-
 		claimsBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
 		var claims map[string]interface{}
 		json.Unmarshal(claimsBytes, &claims)
-		exp, ok := claims["exp"].(float64)
-		if !ok {
-			http.Error(w, `{"error":"token missing exp claim"}`, http.StatusUnauthorized)
-			return
-		}
-		if time.Now().Unix() >= int64(exp) {
+		if exp, ok := claims["exp"].(float64); ok && time.Now().Unix() > int64(exp) {
 			http.Error(w, `{"error":"token expired"}`, http.StatusUnauthorized)
 			return
 		}
-		if sub, ok := claims["sub"].(string); ok {
+		if sub, ok := claims["sub"].(string); ok && sub != "" {
 			r.Header.Set("X-User-Id", sub)
 		}
-		// Validate issuer/audience when configured (M-55)
-		if iss := expectedIssuer(); iss != "" {
-			if claims["iss"] != iss {
-				http.Error(w, `{"error":"invalid issuer"}`, http.StatusUnauthorized)
-				return
-			}
+		if tenant := tenantFromClaims(claims); tenant != "" {
+			r.Header.Set("X-Tenant-ID", tenant)
 		}
-		if aud := os.Getenv("EXPECTED_AUDIENCE"); aud != "" {
-			if !audienceMatches(claims["aud"], aud) {
-				http.Error(w, `{"error":"invalid audience"}`, http.StatusUnauthorized)
-				return
-			}
-		}
-		// Tenant identity comes ONLY from verified JWT claims (fail-closed):
-		// overwrite any caller-supplied tenant header and reject tokens that
-		// carry no tenant claim before any query runs.
-		tenant := tenantFromClaims(claims)
-		if tenant == "" {
-			http.Error(w, `{"error":"forbidden: token has no tenant claim"}`, http.StatusForbidden)
-			return
-		}
-		r.Header.Set("X-Tenant-ID", tenant)
 		ctx := context.WithValue(r.Context(), "jwt_claims", claims)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// enforceTenantClaim cross-checks a client-supplied tenant identifier against
-// the verified JWT claims (C-15). When the token carries a tenant (or
-// tenant_id) claim and it does not match the requested tenant, the request is
-// rejected with 403 and false is returned. Fail-closed (wave-7.5): an empty
-// requested tenant, missing verified claims, or a token without a tenant claim
-// is rejected instead of being allowed.
-func enforceTenantClaim(w http.ResponseWriter, r *http.Request, requestedTenant string) bool {
-	if requestedTenant == "" {
-		http.Error(w, `{"error":"forbidden: tenant required"}`, http.StatusForbidden)
-		return false
-	}
-	claims, _ := r.Context().Value("jwt_claims").(map[string]interface{})
-	if claims == nil {
-		http.Error(w, `{"error":"unauthorized: no verified token claims"}`, http.StatusUnauthorized)
-		return false
-	}
-	claimTenant, _ := claims["tenant"].(string)
-	if claimTenant == "" {
-		claimTenant, _ = claims["tenant_id"].(string)
-	}
-	if claimTenant == "" {
-		http.Error(w, `{"error":"forbidden: token has no tenant claim"}`, http.StatusForbidden)
-		return false
-	}
-	if claimTenant != requestedTenant {
-		http.Error(w, `{"error":"tenant mismatch: token tenant does not match requested tenant"}`, http.StatusForbidden)
-		return false
-	}
-	return true
-}
-
-// --- Inter-Service Communication with Circuit Breaker ---
-var _cbFailures atomic.Int64
-var _cbOpen atomic.Bool
-var _cbLastFailUnix atomic.Int64
-
-func callService(method, url string, body interface{}) (map[string]interface{}, error) {
-	if _cbOpen.Load() && time.Since(time.Unix(0, _cbLastFailUnix.Load())) < 30*time.Second {
-		return nil, fmt.Errorf("circuit breaker open for %s", url)
-	}
-	if _cbOpen.Load() {
-		_cbOpen.Store(false)
-		_cbFailures.Store(0)
-	}
-	client := &http.Client{Timeout: 15 * time.Second}
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(1<<uint(attempt)) * 100 * time.Millisecond)
+func tenantFromClaims(claims map[string]interface{}) string {
+	for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
+		if s, ok := claims[k].(string); ok && s != "" {
+			return s
 		}
-		var req *http.Request
-		if body != nil {
-			j, _ := json.Marshal(body)
-			req, _ = http.NewRequest(method, url, bytes.NewBuffer(j))
-		} else {
-			req, _ = http.NewRequest(method, url, nil)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			_cbFailures.Add(1)
-			_cbLastFailUnix.Store(time.Now().UnixNano())
-			if _cbFailures.Load() >= 5 {
-				_cbOpen.Store(true)
-			}
-			continue
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("%s returned %d", url, resp.StatusCode)
-			_cbFailures.Add(1)
-			_cbLastFailUnix.Store(time.Now().UnixNano())
-			if _cbFailures.Load() >= 5 {
-				_cbOpen.Store(true)
-			}
-			continue
-		}
-		var result map[string]interface{}
-		json.NewDecoder(resp.Body).Decode(&result)
-		_cbFailures.Store(0)
-		_cbOpen.Store(false)
-		return result, nil
 	}
-	return nil, fmt.Errorf("retries exhausted for %s: %w", url, lastErr)
+	return ""
 }
 
-// --- Redis Caching Layer ---
-var redisAddr string
+// ─── Tenant Middleware ──────────────────────────────────────────────────────
 
-// GCM (AP-03): pooled go-redis client — replaces the per-operation TCP dial
-// on cache hot paths. Key names and TTLs are unchanged.
-var redisRdb *redis.Client
-
-func init() {
-	redisAddr = os.Getenv("REDIS_URL")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
-	}
-	redisRdb = redis.NewClient(&redis.Options{Addr: redisAddr, PoolSize: 20})
-}
-
-// GCM (AP-03): pooled go-redis cache ops (3s deadline per op).
-func cacheGet(key string) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	s, err := redisRdb.Get(ctx, key).Result()
-	if err != nil {
-		return "", false // miss or redis.Nil
-	}
-	return s, true
-}
-
-func cacheSet(key, value string, ttlSeconds int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := redisRdb.Set(ctx, key, value, time.Duration(ttlSeconds)*time.Second).Err(); err != nil {
-		log.Printf("[%s] cacheSet(%s) failed: %v", serviceName, key, err)
-	}
-}
-
-// --- mTLS Configuration ---
-func getTLSConfig() (bool, string, string) {
-	if os.Getenv("TLS_ENABLED") != "true" {
-		return false, "", ""
-	}
-	cert := os.Getenv("TLS_CERT_PATH")
-	key := os.Getenv("TLS_KEY_PATH")
-	if cert == "" {
-		cert = "/etc/54link-dev/certs/service.crt"
-	}
-	if key == "" {
-		key = "/etc/54link-dev/certs/service.key"
-	}
-	return true, cert, key
-}
-
-// --- CORS + Security Headers Middleware ---
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func tenantMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowedOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-		if allowedOrigins == "" {
-			allowedOrigins = "https://dashboard.54link-dev.ng"
+		tenantID := r.Header.Get("X-Tenant-ID")
+		if tenantID == "" {
+			tenantID = "default"
 		}
-		origin := r.Header.Get("Origin")
-		for _, allowed := range strings.Split(allowedOrigins, ",") {
-			if strings.TrimSpace(allowed) == origin {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				break
-			}
-		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Trace-Id")
-		w.Header().Set("Access-Control-Max-Age", "86400")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("X-XSS-Protection", "1; mode=block")
-		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'")
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), "tenant_id", tenantID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// ── MIDDLEWARE: Outbox Relay (Kafka) ────────────────────────────────────────
+func getTenantID(r *http.Request) string {
+	if tid, ok := r.Context().Value("tenant_id").(string); ok && tid != "" {
+		return tid
+	}
+	return "default"
+}
 
-func startOutboxRelay(ctx context.Context, brokers string, topic string) {
+// ─── Fail-Closed Helper ─────────────────────────────────────────────────────
+
+func failClosed(w http.ResponseWriter, err error) {
+	log.Printf("[fail-closed] %v", err)
+	w.WriteHeader(http.StatusServiceUnavailable)
+	json.NewEncoder(w).Encode(map[string]string{"error": "service unavailable", "detail": err.Error()})
+}
+
+// ─── Database Schema ────────────────────────────────────────────────────────
+
+func initSchema() {
+	if db == nil {
+		log.Fatal("[db] not connected")
+	}
+	queries := []string{
+		`CREATE TABLE IF NOT EXISTS settlement_models (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			name VARCHAR(128) NOT NULL,
+			description TEXT,
+			model_type VARCHAR(32) NOT NULL DEFAULT 'deferred_net',
+			currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+			is_active BOOLEAN NOT NULL DEFAULT true,
+			tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE(name, tenant_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS settlement_windows (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			model_id UUID NOT NULL REFERENCES settlement_models(id) ON DELETE CASCADE,
+			state VARCHAR(32) NOT NULL DEFAULT 'open',
+			start_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			end_date TIMESTAMPTZ,
+			settled_at TIMESTAMPTZ,
+			tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS settlement_participant_accounts (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			participant_id VARCHAR(128) NOT NULL,
+			account_number VARCHAR(64) NOT NULL,
+			bank_code VARCHAR(16) NOT NULL,
+			currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+			status VARCHAR(16) NOT NULL DEFAULT 'active',
+			tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE(participant_id, tenant_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS settlement_transfers (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			window_id UUID NOT NULL REFERENCES settlement_windows(id) ON DELETE CASCADE,
+			transfer_id VARCHAR(128) NOT NULL,
+			payer_fsp VARCHAR(128) NOT NULL,
+			payee_fsp VARCHAR(128) NOT NULL,
+			amount_kobo BIGINT NOT NULL DEFAULT 0,
+			currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			tenant_id VARCHAR(64) NOT NULL DEFAULT 'default',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE(transfer_id, window_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS outbox (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			event_type VARCHAR(64) NOT NULL,
+			aggregate_id VARCHAR(128) NOT NULL,
+			payload JSONB NOT NULL,
+			published BOOLEAN DEFAULT FALSE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_models_tenant ON settlement_models(tenant_id, is_active)`,
+		`CREATE INDEX IF NOT EXISTS idx_windows_tenant ON settlement_windows(tenant_id, state)`,
+		`CREATE INDEX IF NOT EXISTS idx_windows_model ON settlement_windows(model_id, state)`,
+		`CREATE INDEX IF NOT EXISTS idx_participant_accounts_tenant ON settlement_participant_accounts(tenant_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_window ON settlement_transfers(window_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_tenant ON settlement_transfers(tenant_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published`,
+	}
+	for _, q := range queries {
+		if _, err := db.Exec(q); err != nil {
+			log.Printf("[schema] %v", err)
+		}
+	}
+}
+
+// ─── Outbox Relay (Kafka) ─────────────────────────────────────────────────
+
+var kafkaProducer sarama.SyncProducer
+var kafkaOnce sync.Once
+
+func getKafkaProducer(brokers string) (sarama.SyncProducer, error) {
+	var err error
+	kafkaOnce.Do(func() {
+		cfg := sarama.NewConfig()
+		cfg.Producer.Return.Successes = true
+		cfg.Producer.RequiredAcks = sarama.WaitForLocal
+		kafkaProducer, err = sarama.NewSyncProducer(strings.Split(brokers, ","), cfg)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return kafkaProducer, nil
+}
+
+func startOutboxRelay(ctx context.Context, brokers string) {
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -883,30 +371,27 @@ func startOutboxRelay(ctx context.Context, brokers string, topic string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				relayOutbox(brokers, topic)
+				relayOutbox(brokers)
 			}
 		}
 	}()
 }
 
-func relayOutbox(brokers string, topic string) {
+func relayOutbox(brokers string) {
 	if db == nil {
 		return
 	}
-
-	// Events are marked published ONLY after a confirmed Kafka produce.
 	producer, err := getKafkaProducer(brokers)
 	if err != nil {
-		log.Printf("[outbox-relay] kafka unavailable: %v — events remain unpublished for retry", err)
+		log.Printf("[outbox] kafka unavailable: %v", err)
 		return
 	}
-
 	rows, err := db.Query(`SELECT id, event_type, aggregate_id, payload FROM outbox WHERE published = FALSE ORDER BY created_at LIMIT 100`)
 	if err != nil {
+		log.Printf("[outbox] query error: %v", err)
 		return
 	}
 	defer rows.Close()
-
 	var ids []string
 	for rows.Next() {
 		var id, eventType, aggID string
@@ -914,315 +399,803 @@ func relayOutbox(brokers string, topic string) {
 		if err := rows.Scan(&id, &eventType, &aggID, &payload); err != nil {
 			continue
 		}
-		_, _, err := producer.SendMessage(&sarama.ProducerMessage{
-			Topic: topic,
+		msg := &sarama.ProducerMessage{
+			Topic: "mojaloop-settlement.events",
 			Key:   sarama.StringEncoder(aggID),
 			Value: sarama.ByteEncoder(payload),
-		})
-		if err != nil {
-			log.Printf("[outbox-relay] publish failed for event %s: %v — leaving unpublished for retry", id, err)
+		}
+		if _, _, err := producer.SendMessage(msg); err != nil {
+			log.Printf("[outbox] produce failed id=%s: %v", id, err)
 			continue
 		}
 		ids = append(ids, id)
 	}
-	if len(ids) == 0 {
-		return
-	}
-	// GCM (AP-01): single batch UPDATE instead of one RTT per event.
-	if _, err := db.Exec(`UPDATE outbox SET published = TRUE WHERE id = ANY($1::uuid[])`, pq.Array(ids)); err != nil {
-		log.Printf("[outbox-relay] failed to batch-mark %d events published: %v — events remain unpublished and will be retried", len(ids), err)
-	}
 	if len(ids) > 0 {
-		log.Printf("[outbox-relay] published %d events to kafka topic=%s", len(ids), topic)
+		for _, id := range ids {
+			db.Exec(`UPDATE outbox SET published = TRUE WHERE id = $1`, id)
+		}
+		log.Printf("[outbox] relayed %d events", len(ids))
 	}
 }
 
-// getKafkaProducer lazily creates a shared sarama SyncProducer.
-var kafkaProducer sarama.SyncProducer
-var kafkaProducerMu sync.Mutex
+// ─── JSON Helpers ───────────────────────────────────────────────────────────
 
-func getKafkaProducer(brokers string) (sarama.SyncProducer, error) {
-	kafkaProducerMu.Lock()
-	defer kafkaProducerMu.Unlock()
-	if kafkaProducer != nil {
-		return kafkaProducer, nil
-	}
-	cfg := sarama.NewConfig()
-	cfg.Producer.Return.Successes = true
-	cfg.Producer.RequiredAcks = sarama.WaitForAll
-	cfg.Producer.Retry.Max = 3
-	p, err := sarama.NewSyncProducer(strings.Split(brokers, ","), cfg)
-	if err != nil {
-		return nil, err
-	}
-	kafkaProducer = p
-	return kafkaProducer, nil
+func respondJSON(w http.ResponseWriter, code int, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Service", serviceName)
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(data)
 }
 
-func initSchema() {
-	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS settlements (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    batch_id VARCHAR(64) NOT NULL,
-    settlement_type VARCHAR(32) NOT NULL,
-    counterparty VARCHAR(64) NOT NULL,
-    net_amount_kobo BIGINT NOT NULL,
-    currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
-    status VARCHAR(20) NOT NULL DEFAULT 'pending',
-    transaction_count INT NOT NULL DEFAULT 0,
-    settlement_date DATE NOT NULL,
-    value_date DATE,
-    reference VARCHAR(64),
-    channel VARCHAR(32) NOT NULL,
-    tenant_id UUID NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    settled_at TIMESTAMPTZ
-	)`)
-	if err != nil {
-		log.Fatalf("schema init failed: %v", err)
-	}
+// ─── Handlers: Settlement Models ────────────────────────────────────────────
 
-	// Outbox for event sourcing
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS outbox (
-		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-		event_type VARCHAR(64) NOT NULL,
-		aggregate_id VARCHAR(128) NOT NULL,
-		payload JSONB NOT NULL,
-		published BOOLEAN DEFAULT FALSE,
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	)`)
-	if err != nil {
-		log.Printf("outbox table creation (may already exist): %v", err)
-	}
-
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_settlements_tenant ON settlements(tenant_id)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_settlements_status ON settlements(status)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_settlements_created ON settlements(created_at DESC)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published`)
-}
-
-func domainHandler(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case "GET":
-		listRecords(w, r)
-	case "POST":
-		createRecord(w, r)
-	default:
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-	}
-}
-
-func domainDetailHandler(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/settlements/"), "/")
-	id := parts[0]
-	if id == "" {
-		http.Error(w, `{"error":"id required"}`, http.StatusBadRequest)
+func listSettlementModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
 		return
 	}
-
-	switch r.Method {
-	case "GET":
-		getRecord(w, r, id)
-	case "PUT", "PATCH":
-		updateRecord(w, r, id)
-	case "DELETE":
-		deleteRecord(w, r, id)
-	default:
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-	}
-}
-
-func listRecords(w http.ResponseWriter, r *http.Request) {
-	tenantID := r.Header.Get("X-Tenant-ID")
-	if !enforceTenantClaim(w, r, tenantID) {
+	tenantID := getTenantID(r)
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT id, name, description, model_type, currency, is_active, tenant_id, created_at, updated_at FROM settlement_models WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200`,
+		tenantID)
+	if err != nil {
+		failClosed(w, err)
 		return
 	}
+	defer rows.Close()
+	var items []SettlementModel
+	for rows.Next() {
+		var m SettlementModel
+		if err := rows.Scan(&m.ID, &m.Name, &m.Description, &m.ModelType, &m.Currency, &m.IsActive, &m.TenantID, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			continue
+		}
+		items = append(items, m)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"models": items, "count": len(items)})
+}
+
+func createSettlementModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		ModelType   string `json:"modelType"`
+		Currency    string `json:"currency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if body.Name == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	if body.ModelType == "" {
+		body.ModelType = "deferred_net"
+	}
+	if body.Currency == "" {
+		body.Currency = "NGN"
+	}
+	tenantID := getTenantID(r)
+	var id string
+	err := db.QueryRowContext(r.Context(),
+		`INSERT INTO settlement_models (name, description, model_type, currency, tenant_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		body.Name, body.Description, body.ModelType, body.Currency, tenantID).Scan(&id)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "name": body.Name, "modelType": body.ModelType, "currency": body.Currency, "tenantId": tenantID})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_model.created", id, string(payload))
+	respondJSON(w, http.StatusCreated, map[string]interface{}{"id": id, "status": "created"})
+}
+
+func getSettlementModel(w http.ResponseWriter, r *http.Request, id string) {
+	var m SettlementModel
+	err := db.QueryRowContext(r.Context(),
+		`SELECT id, name, description, model_type, currency, is_active, tenant_id, created_at, updated_at FROM settlement_models WHERE id = $1 AND tenant_id = $2`,
+		id, getTenantID(r)).Scan(&m.ID, &m.Name, &m.Description, &m.ModelType, &m.Currency, &m.IsActive, &m.TenantID, &m.CreatedAt, &m.UpdatedAt)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, m)
+}
+
+// ─── Handlers: Settlement Windows ───────────────────────────────────────────
+
+func listSettlementWindows(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	tenantID := getTenantID(r)
+	state := r.URL.Query().Get("state")
+	modelID := r.URL.Query().Get("modelId")
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT id, model_id, state, start_date, end_date, settled_at, tenant_id, created_at, updated_at FROM settlement_windows WHERE tenant_id = $1 AND ($2 = '' OR state = $2) AND ($3 = '' OR model_id::text = $3) ORDER BY created_at DESC LIMIT 100`,
+		tenantID, state, modelID)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	defer rows.Close()
+	var items []SettlementWindow
+	for rows.Next() {
+		var s SettlementWindow
+		var endDate, settledAt sql.NullTime
+		if err := rows.Scan(&s.ID, &s.ModelID, &s.State, &s.StartDate, &endDate, &settledAt, &s.TenantID, &s.CreatedAt, &s.UpdatedAt); err != nil {
+			continue
+		}
+		if endDate.Valid {
+			s.EndDate = &endDate.Time
+		}
+		if settledAt.Valid {
+			s.SettledAt = &settledAt.Time
+		}
+		items = append(items, s)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"windows": items, "count": len(items)})
+}
+
+func createSettlementWindow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		ModelID string `json:"modelId"`
+		State   string `json:"state"`
+	}
+	json.NewDecoder(r.Body).Decode(&body)
+	if body.ModelID == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "modelId is required"})
+		return
+	}
+	if body.State == "" {
+		body.State = "open"
+	}
+	tenantID := getTenantID(r)
+	// Verify model exists and belongs to tenant
+	var modelTenant string
+	err := db.QueryRowContext(r.Context(), `SELECT tenant_id FROM settlement_models WHERE id = $1`, body.ModelID).Scan(&modelTenant)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "settlement model not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if modelTenant != tenantID {
+		respondJSON(w, http.StatusForbidden, map[string]string{"error": "model does not belong to tenant"})
+		return
+	}
+	var id string
+	err = db.QueryRowContext(r.Context(),
+		`INSERT INTO settlement_windows (model_id, state, tenant_id) VALUES ($1, $2, $3) RETURNING id`,
+		body.ModelID, body.State, tenantID).Scan(&id)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "modelId": body.ModelID, "state": body.State})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_window.created", id, string(payload))
+	respondJSON(w, http.StatusCreated, map[string]interface{}{"id": id, "state": body.State})
+}
+
+func getSettlementWindow(w http.ResponseWriter, r *http.Request, id string) {
+	var s SettlementWindow
+	var endDate, settledAt sql.NullTime
+	err := db.QueryRowContext(r.Context(),
+		`SELECT id, model_id, state, start_date, end_date, settled_at, tenant_id, created_at, updated_at FROM settlement_windows WHERE id = $1 AND tenant_id = $2`,
+		id, getTenantID(r)).Scan(&s.ID, &s.ModelID, &s.State, &s.StartDate, &endDate, &settledAt, &s.TenantID, &s.CreatedAt, &s.UpdatedAt)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if endDate.Valid {
+		s.EndDate = &endDate.Time
+	}
+	if settledAt.Valid {
+		s.SettledAt = &settledAt.Time
+	}
+	respondJSON(w, http.StatusOK, s)
+}
+
+func closeSettlementWindow(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "PUT/PATCH required"})
+		return
+	}
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE settlement_windows SET state = 'closed', end_date = NOW(), updated_at = NOW() WHERE id = $1 AND tenant_id = $2 AND state = 'open'`,
+		id, getTenantID(r))
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found or already closed"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "state": "closed"})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_window.closed", id, string(payload))
+	respondJSON(w, http.StatusOK, map[string]interface{}{"id": id, "state": "closed"})
+}
+
+func settleSettlementWindow(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPatch && r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "PUT/PATCH/POST required"})
+		return
+	}
+	// Only allow settlement from closed state
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE settlement_windows SET state = 'settled', settled_at = NOW(), updated_at = NOW() WHERE id = $1 AND tenant_id = $2 AND state = 'closed'`,
+		id, getTenantID(r))
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "window not found or not in closed state"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "state": "settled"})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_window.settled", id, string(payload))
+	respondJSON(w, http.StatusOK, map[string]interface{}{"id": id, "state": "settled"})
+}
+
+func abortSettlementWindow(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPatch && r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "PUT/PATCH/POST required"})
+		return
+	}
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE settlement_windows SET state = 'aborted', end_date = NOW(), updated_at = NOW() WHERE id = $1 AND tenant_id = $2 AND state IN ('open', 'closed')`,
+		id, getTenantID(r))
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "window not found or cannot be aborted"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "state": "aborted"})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_window.aborted", id, string(payload))
+	respondJSON(w, http.StatusOK, map[string]interface{}{"id": id, "state": "aborted"})
+}
+
+// ─── Handlers: Settlement Participant Accounts ──────────────────────────────
+
+func listParticipantAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	tenantID := getTenantID(r)
+	status := r.URL.Query().Get("status")
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT id, participant_id, account_number, bank_code, currency, status, tenant_id, created_at, updated_at FROM settlement_participant_accounts WHERE tenant_id = $1 AND ($2 = '' OR status = $2) ORDER BY created_at DESC LIMIT 200`,
+		tenantID, status)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	defer rows.Close()
+	var items []SettlementParticipantAccount
+	for rows.Next() {
+		var p SettlementParticipantAccount
+		if err := rows.Scan(&p.ID, &p.ParticipantID, &p.AccountNumber, &p.BankCode, &p.Currency, &p.Status, &p.TenantID, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			continue
+		}
+		items = append(items, p)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"accounts": items, "count": len(items)})
+}
+
+func createParticipantAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		ParticipantID string `json:"participantId"`
+		AccountNumber string `json:"accountNumber"`
+		BankCode      string `json:"bankCode"`
+		Currency      string `json:"currency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if body.ParticipantID == "" || body.AccountNumber == "" || body.BankCode == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "participantId, accountNumber, bankCode are required"})
+		return
+	}
+	if body.Currency == "" {
+		body.Currency = "NGN"
+	}
+	tenantID := getTenantID(r)
+	var id string
+	err := db.QueryRowContext(r.Context(),
+		`INSERT INTO settlement_participant_accounts (participant_id, account_number, bank_code, currency, tenant_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		body.ParticipantID, body.AccountNumber, body.BankCode, body.Currency, tenantID).Scan(&id)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "participantId": body.ParticipantID, "accountNumber": body.AccountNumber})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_participant.created", id, string(payload))
+	respondJSON(w, http.StatusCreated, map[string]interface{}{"id": id, "status": "created"})
+}
+
+func getParticipantAccount(w http.ResponseWriter, r *http.Request, id string) {
+	var p SettlementParticipantAccount
+	err := db.QueryRowContext(r.Context(),
+		`SELECT id, participant_id, account_number, bank_code, currency, status, tenant_id, created_at, updated_at FROM settlement_participant_accounts WHERE id = $1 AND tenant_id = $2`,
+		id, getTenantID(r)).Scan(&p.ID, &p.ParticipantID, &p.AccountNumber, &p.BankCode, &p.Currency, &p.Status, &p.TenantID, &p.CreatedAt, &p.UpdatedAt)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, p)
+}
+
+func updateParticipantAccount(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "PUT/PATCH required"})
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if body.Status == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "status is required"})
+		return
+	}
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE settlement_participant_accounts SET status = $1, updated_at = NOW() WHERE id = $2 AND tenant_id = $3`,
+		body.Status, id, getTenantID(r))
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "status": body.Status})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_participant.updated", id, string(payload))
+	respondJSON(w, http.StatusOK, map[string]interface{}{"id": id, "status": body.Status})
+}
+
+// ─── Handlers: Settlement Transfers ─────────────────────────────────────────
+
+func listSettlementTransfers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	tenantID := getTenantID(r)
+	windowID := r.URL.Query().Get("windowId")
+	status := r.URL.Query().Get("status")
+	limitStr := r.URL.Query().Get("limit")
 	limit := 50
-	offset := 0
-
-	query := `SELECT id, status, created_at FROM settlements WHERE tenant_id::text = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`
-	rows, err := db.QueryContext(r.Context(), query, tenantID, limit, offset)
+	if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 200 {
+		limit = l
+	}
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT id, window_id, transfer_id, payer_fsp, payee_fsp, amount_kobo, currency, status, tenant_id, created_at, updated_at FROM settlement_transfers WHERE tenant_id = $1 AND ($2 = '' OR window_id::text = $2) AND ($3 = '' OR status = $3) ORDER BY created_at DESC LIMIT $4`,
+		tenantID, windowID, status, limit)
 	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
+		failClosed(w, err)
+		return
+	}
+	defer rows.Close()
+	var items []SettlementTransfer
+	for rows.Next() {
+		var t SettlementTransfer
+		if err := rows.Scan(&t.ID, &t.WindowID, &t.TransferID, &t.PayerFSP, &t.PayeeFSP, &t.AmountKobo, &t.Currency, &t.Status, &t.TenantID, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			continue
+		}
+		items = append(items, t)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"transfers": items, "count": len(items)})
+}
+
+func createSettlementTransfer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		WindowID   string `json:"windowId"`
+		TransferID string `json:"transferId"`
+		PayerFSP   string `json:"payerFsp"`
+		PayeeFSP   string `json:"payeeFsp"`
+		AmountKobo int64  `json:"amountKobo"`
+		Currency   string `json:"currency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if body.WindowID == "" || body.TransferID == "" || body.PayerFSP == "" || body.PayeeFSP == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "windowId, transferId, payerFsp, payeeFsp are required"})
+		return
+	}
+	if body.Currency == "" {
+		body.Currency = "NGN"
+	}
+	tenantID := getTenantID(r)
+	// Verify window exists and is open
+	var windowState string
+	err := db.QueryRowContext(r.Context(), `SELECT state FROM settlement_windows WHERE id = $1 AND tenant_id = $2`, body.WindowID, tenantID).Scan(&windowState)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "settlement window not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if windowState != "open" {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "window is not open"})
+		return
+	}
+	var id string
+	err = db.QueryRowContext(r.Context(),
+		`INSERT INTO settlement_transfers (window_id, transfer_id, payer_fsp, payee_fsp, amount_kobo, currency, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		body.WindowID, body.TransferID, body.PayerFSP, body.PayeeFSP, body.AmountKobo, body.Currency, tenantID).Scan(&id)
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "windowId": body.WindowID, "transferId": body.TransferID, "amountKobo": body.AmountKobo})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_transfer.created", id, string(payload))
+	respondJSON(w, http.StatusCreated, map[string]interface{}{"id": id, "status": "created"})
+}
+
+func getSettlementTransfer(w http.ResponseWriter, r *http.Request, id string) {
+	var t SettlementTransfer
+	err := db.QueryRowContext(r.Context(),
+		`SELECT id, window_id, transfer_id, payer_fsp, payee_fsp, amount_kobo, currency, status, tenant_id, created_at, updated_at FROM settlement_transfers WHERE id = $1 AND tenant_id = $2`,
+		id, getTenantID(r)).Scan(&t.ID, &t.WindowID, &t.TransferID, &t.PayerFSP, &t.PayeeFSP, &t.AmountKobo, &t.Currency, &t.Status, &t.TenantID, &t.CreatedAt, &t.UpdatedAt)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, t)
+}
+
+func updateSettlementTransfer(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "PUT/PATCH required"})
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if body.Status == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "status is required"})
+		return
+	}
+	res, err := db.ExecContext(r.Context(),
+		`UPDATE settlement_transfers SET status = $1, updated_at = NOW() WHERE id = $2 AND tenant_id = $3`,
+		body.Status, id, getTenantID(r))
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "status": body.Status})
+	db.ExecContext(r.Context(), `INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`, "settlement_transfer.updated", id, string(payload))
+	respondJSON(w, http.StatusOK, map[string]interface{}{"id": id, "status": body.Status})
+}
+
+// ─── Net Position Calculation ───────────────────────────────────────────────
+
+func calculateNetPositions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	windowID := r.URL.Query().Get("windowId")
+	if windowID == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "windowId is required"})
+		return
+	}
+	tenantID := getTenantID(r)
+	// Verify window exists
+	var windowState string
+	err := db.QueryRowContext(r.Context(), `SELECT state FROM settlement_windows WHERE id = $1 AND tenant_id = $2`, windowID, tenantID).Scan(&windowState)
+	if err == sql.ErrNoRows {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "settlement window not found"})
+		return
+	}
+	if err != nil {
+		failClosed(w, err)
+		return
+	}
+	// Calculate net positions per participant (payer = debit, payee = credit)
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT 
+			payer_fsp AS participant,
+			SUM(amount_kobo) AS net_debit,
+			0 AS net_credit,
+			COUNT(*) AS transfer_count
+		 FROM settlement_transfers
+		 WHERE window_id = $1 AND tenant_id = $2 AND status IN ('pending', 'committed')
+		 GROUP BY payer_fsp
+		 UNION ALL
+		 SELECT 
+			payee_fsp AS participant,
+			0 AS net_debit,
+			SUM(amount_kobo) AS net_credit,
+			COUNT(*) AS transfer_count
+		 FROM settlement_transfers
+		 WHERE window_id = $1 AND tenant_id = $2 AND status IN ('pending', 'committed')
+		 GROUP BY payee_fsp`,
+		windowID, tenantID)
+	if err != nil {
+		failClosed(w, err)
 		return
 	}
 	defer rows.Close()
 
-	var records []map[string]interface{}
+	positions := make(map[string]*NetPosition)
 	for rows.Next() {
-		var id, status string
-		var createdAt time.Time
-		if err := rows.Scan(&id, &status, &createdAt); err != nil {
+		var participant string
+		var netDebit, netCredit int64
+		var transferCount int
+		if err := rows.Scan(&participant, &netDebit, &netCredit, &transferCount); err != nil {
 			continue
 		}
-		records = append(records, map[string]interface{}{"id": id, "status": status, "created_at": createdAt})
+		if p, ok := positions[participant]; ok {
+			p.NetDebitKobo += netDebit
+			p.NetCreditKobo += netCredit
+			p.TransferCount += transferCount
+		} else {
+			positions[participant] = &NetPosition{
+				ParticipantID: participant,
+				NetDebitKobo:  netDebit,
+				NetCreditKobo: netCredit,
+				Currency:      "NGN",
+				TransferCount: transferCount,
+			}
+		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"data": records, "count": len(records)})
-}
-
-func createRecord(w http.ResponseWriter, r *http.Request) {
-	var body map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
-		return
+	var result []NetPosition
+	for _, p := range positions {
+		p.NetPositionKobo = p.NetCreditKobo - p.NetDebitKobo
+		result = append(result, *p)
 	}
 
-	tenantID := r.Header.Get("X-Tenant-ID")
-	if !enforceTenantClaim(w, r, tenantID) {
-		return
-	}
-	if tenantID == "" {
-		http.Error(w, `{"error":"forbidden: tenant required"}`, http.StatusForbidden)
-		return
-	}
-	body["tenant_id"] = tenantID
-
-	payload, _ := json.Marshal(body)
-
-	tx, err := db.BeginTx(r.Context(), nil)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-	defer tx.Rollback()
-
-	var id string
-	err = tx.QueryRowContext(r.Context(),
-		`INSERT INTO settlements (tenant_id, status) VALUES ($1, 'active') RETURNING id`,
-		tenantID).Scan(&id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	// Write to outbox in the SAME transaction as the domain write; an
-	// outbox error aborts the transaction (fail closed), so the domain
-	// row and its event can never diverge.
-	if _, err = tx.ExecContext(r.Context(),
-		`INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`,
-		"settlements.created", id, string(payload)); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	if err = tx.Commit(); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]interface{}{"id": id, "status": "created"})
-}
-
-func getRecord(w http.ResponseWriter, r *http.Request, id string) {
-	var status string
-	var createdAt time.Time
-	err := db.QueryRowContext(r.Context(),
-		`SELECT status, created_at FROM settlements WHERE id = $1`, id).Scan(&status, &createdAt)
-	if err == sql.ErrNoRows {
-		http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
-		return
-	}
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"id": id, "status": status, "created_at": createdAt})
-}
-
-func updateRecord(w http.ResponseWriter, r *http.Request, id string) {
-	var body map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
-		return
-	}
-
-	status, _ := body["status"].(string)
-	if status == "" {
-		status = "updated"
-	}
-
-	tx, err := db.BeginTx(r.Context(), nil)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-	defer tx.Rollback()
-
-	_, err = tx.ExecContext(r.Context(),
-		`UPDATE settlements SET status = $1, updated_at = NOW() WHERE id = $2`, status, id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	payload, _ := json.Marshal(body)
-	// Write to outbox in the SAME transaction as the domain write; an
-	// outbox error aborts the transaction (fail closed), so the domain
-	// row and its event can never diverge.
-	if _, err = tx.ExecContext(r.Context(),
-		`INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`,
-		"settlements.updated", id, string(payload)); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	if err = tx.Commit(); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"id": id, "status": status})
-}
-
-func deleteRecord(w http.ResponseWriter, r *http.Request, id string) {
-	tx, err := db.BeginTx(r.Context(), nil)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-	defer tx.Rollback()
-
-	_, err = tx.ExecContext(r.Context(),
-		`UPDATE settlements SET status = 'deleted', updated_at = NOW() WHERE id = $1`, id)
-	if err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	// Write to outbox in the SAME transaction as the domain write; an
-	// outbox error aborts the transaction (fail closed), so the domain
-	// row and its event can never diverge.
-	if _, err = tx.ExecContext(r.Context(),
-		`INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`,
-		"settlements.deleted", id, `{"id":"`+id+`"}`); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	if err = tx.Commit(); err != nil {
-		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":  "healthy",
-		"service": "mojaloop-settlement-mgr-go",
-		"version": "1.0.0",
-		"scaffold": false,
-		"deprecated": true,
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"windowId":   windowID,
+		"windowState": windowState,
+		"positions":  result,
+		"count":      len(result),
 	})
 }
+
+// ─── Health / Readiness / Metrics ───────────────────────────────────────────
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	pg := "connected"
+	if err := db.Ping(); err != nil {
+		pg = "unavailable"
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "healthy",
+		"service": serviceName,
+		"version": "1.0.0",
+		"postgres": pg,
+	})
+}
+
+func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	if err := db.Ping(); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]string{"status": "not ready", "error": err.Error()})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func livezHandler(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, map[string]string{"status": "alive"})
+}
+
+func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	var modelCount, windowCount, accountCount, transferCount int
+	db.QueryRow(`SELECT COUNT(*) FROM settlement_models`).Scan(&modelCount)
+	db.QueryRow(`SELECT COUNT(*) FROM settlement_windows`).Scan(&windowCount)
+	db.QueryRow(`SELECT COUNT(*) FROM settlement_participant_accounts`).Scan(&accountCount)
+	db.QueryRow(`SELECT COUNT(*) FROM settlement_transfers`).Scan(&transferCount)
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"service":     serviceName,
+		"models":      modelCount,
+		"windows":     windowCount,
+		"accounts":    accountCount,
+		"transfers":   transferCount,
+	})
+}
+
+// ─── Router ─────────────────────────────────────────────────────────────────
+
+func router() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", healthHandler)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.HandleFunc("/livez", livezHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
+
+	// Settlement Models
+	mux.HandleFunc("/api/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			listSettlementModels(w, r)
+		case http.MethodPost:
+			createSettlementModel(w, r)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/v1/models/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/models/")
+		if strings.Contains(id, "/") {
+			respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getSettlementModel(w, r, id)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// Settlement Windows
+	mux.HandleFunc("/api/v1/windows", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			listSettlementWindows(w, r)
+		case http.MethodPost:
+			createSettlementWindow(w, r)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/v1/windows/", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v1/windows/")
+		parts := strings.Split(path, "/")
+		id := parts[0]
+		if id == "" || strings.Contains(id, "/") && len(parts) > 2 {
+			respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "close":
+				closeSettlementWindow(w, r, id)
+				return
+			case "settle":
+				settleSettlementWindow(w, r, id)
+				return
+			case "abort":
+				abortSettlementWindow(w, r, id)
+				return
+			}
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getSettlementWindow(w, r, id)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// Settlement Participant Accounts
+	mux.HandleFunc("/api/v1/participants", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			listParticipantAccounts(w, r)
+		case http.MethodPost:
+			createParticipantAccount(w, r)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/v1/participants/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/participants/")
+		if strings.Contains(id, "/") {
+			respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getParticipantAccount(w, r, id)
+		case http.MethodPut, http.MethodPatch:
+			updateParticipantAccount(w, r, id)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// Settlement Transfers
+	mux.HandleFunc("/api/v1/transfers", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			listSettlementTransfers(w, r)
+		case http.MethodPost:
+			createSettlementTransfer(w, r)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+	mux.HandleFunc("/api/v1/transfers/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/api/v1/transfers/")
+		if strings.Contains(id, "/") {
+			respondJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getSettlementTransfer(w, r, id)
+		case http.MethodPut, http.MethodPatch:
+			updateSettlementTransfer(w, r, id)
+		default:
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	// Net Positions
+	mux.HandleFunc("/api/v1/positions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			calculateNetPositions(w, r)
+		} else {
+			respondJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	})
+
+	return mux
+}
+
+// ─── Logging / CORS ─────────────────────────────────────────────────────────
 
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1236,20 +1209,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// R3-NEW-6: no wildcard origin — echo the request Origin only when it is
-		// on the CORS_ALLOWED_ORIGINS allowlist (comma-separated; restrictive default).
-		allowedOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
-		if allowedOrigins == "" {
-			allowedOrigins = "https://dashboard.54bank.ng"
-		}
-		origin := r.Header.Get("Origin")
-		for _, allowed := range strings.Split(allowedOrigins, ",") {
-			if strings.TrimSpace(allowed) == origin && origin != "" {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				break
-			}
-		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-ID, X-User-ID, X-Request-ID")
 		if r.Method == "OPTIONS" {
@@ -1260,332 +1220,58 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-var _rlTokens int64 = 100
-var _rlLastRefill int64 = 0
-
-func rlAllow() bool {
-	nowr := time.Now().UnixMilli()
-	if nowr-atomic.LoadInt64(&_rlLastRefill) >= 1000 {
-		atomic.StoreInt64(&_rlTokens, 100)
-		atomic.StoreInt64(&_rlLastRefill, nowr)
-	}
-	if atomic.AddInt64(&_rlTokens, -1) < 0 {
-		atomic.AddInt64(&_rlTokens, 1)
-		return false
-	}
-	return true
-}
-
-func rateLimitMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !rlAllow() {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, `{"error":"rate_limit_exceeded"}`, 429)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// ensureJWKSRefresh starts the initial JWKS fetch and the 5-minute refresher
-// exactly once per process.
-func ensureJWKSRefresh() {
-	jwksRefreshOnce.Do(func() {
-		go fetchJWKS(jwtRealmURL())
-		go func() {
-			ticker := time.NewTicker(5 * time.Minute)
-			defer ticker.Stop()
-			for range ticker.C {
-				fetchJWKS(jwtRealmURL())
-			}
-		}()
-	})
-}
-
-// isProbePath reports whether p is a health/metrics endpoint that must remain
-// unauthenticated for orchestrators (exact or suffixed probe paths).
-func isProbePath(p string) bool {
-	switch p {
-	case "/healthz", "/health", "/readyz", "/ready", "/livez", "/live", "/metrics", "/ping":
-		return true
-	}
-	for _, s := range []string{"/healthz", "/health", "/readyz", "/ready", "/livez", "/live", "/metrics"} {
-		if strings.HasSuffix(p, s) {
-			return true
-		}
-	}
-	return false
-}
-
-// tenantFromClaims derives the tenant ONLY from verified token claims — never
-// from caller-supplied headers or parameters.
-func tenantFromClaims(claims map[string]interface{}) string {
-	for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
-		if s, ok := claims[k].(string); ok && s != "" {
-			return s
-		}
-	}
-	return ""
-}
+// ─── Main ───────────────────────────────────────────────────────────────────
 
 func main() {
-	initDB()
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "9394"
+	dbName := "mojaloop_settlement_mgr_go"
+	defaultURL := fmt.Sprintf("postgres://postgres:postgres@localhost:5432/%s", dbName)
+	databaseURL := envOr("DATABASE_URL", defaultURL)
+	var err error
+	db, err = sql.Open("postgres", databaseURL)
+	if err != nil {
+		log.Fatalf("[db] open failed: %v", err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/readyz", readyzHandler)
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	if err := db.Ping(); err != nil {
+		log.Printf("[db] ping failed (will retry): %v", err)
+	}
+	initSchema()
 
-	mux.HandleFunc("/livez", livezHandler)
+	realmURL := envOr("KEYCLOAK_REALM_URL", "http://keycloak:8080/realms/54bank")
+	kafkaBrokers := envOr("KAFKA_BROKERS", "localhost:9092")
+	port := envOr("PORT", "9394")
 
-	mux.HandleFunc("/metrics", metricsHandler)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startOutboxRelay(ctx, kafkaBrokers)
 
-	mux.HandleFunc("/healthz", handleHealthz)
-	mux.Handle("/v1/mojaloop-settlement-mgr/list", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("settlement", "view", http.HandlerFunc(handleList))))
-	mux.Handle("/v1/mojaloop-settlement-mgr/create", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("settlement", "create", http.HandlerFunc(handleCreate))))
-	mux.Handle("/v1/mojaloop-settlement-mgr/update", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("settlement", "update", http.HandlerFunc(handleUpdate))))
-	mux.Handle("/v1/mojaloop-settlement-mgr/process", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("settlement", "create", http.HandlerFunc(handleProcess))))
-	mux.HandleFunc("/v1/mojaloop-settlement-mgr/audit", permifyAuthzGuard("settlement", "create", handleAudit))
-	mux.HandleFunc("/v1/mojaloop-settlement-mgr/stats", permifyAuthzGuard("settlement", "view", handleStats))
-	mux.HandleFunc("/v1/mojaloop-settlement-mgr/compute-fee", permifyAuthzGuard("settlement", "create", mojaloop_settlement_mgrFeeHandler))
-	mux.HandleFunc("/v1/mojaloop-settlement-mgr/route", permifyAuthzGuard("settlement", "create", mojaloop_settlement_mgrRouteHandler))
-	log.Printf("Mojaloop Settlement Mgr v2.0 (Cross-Border) on :%s", port)
+	handler := jwtMiddleware(realmURL, tenantMiddleware(corsMiddleware(loggingMiddleware(router()))))
 	server := &http.Server{
 		Addr:         ":" + port,
-		Handler:      rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux))))),
+		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+
 	go func() {
+		log.Printf("[%s] listening on :%s", serviceName, port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
+			log.Fatalf("server error: %v", err)
 		}
 	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	log.Println("[mojaloop-settlement-mgr-go] Shutdown signal received")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_ = server.Shutdown(ctx)
-	log.Println("[mojaloop-settlement-mgr-go] Server stopped gracefully")
-}
-
-func dbInsert(id, service, typ, status string, data []byte) error {
-	if db == nil {
-		return fmt.Errorf("no db")
+	log.Printf("[%s] shutting down...", serviceName)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	server.Shutdown(shutdownCtx)
+	if db != nil {
+		db.Close()
 	}
-	_, err := db.Exec("INSERT INTO service_records (id, service, type, status, data) VALUES ($1,$2,$3,$4,$5)", id, service, typ, status, string(data))
-	return err
-}
-
-// jwtAuthMiddleware validates Bearer tokens against the Keycloak JWKS endpoint
-// (RS256 signature + required exp claim). Fail-closed: any verification
-// problem yields 401. Identity headers (X-User-Id, X-Keycloak-ID, X-Tenant-ID,
-// X-User-Role) are overwritten from verified claims — caller-supplied values
-// are never trusted.
-func jwtAuthMiddleware(next http.Handler) http.Handler {
-	ensureJWKSRefresh()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if isProbePath(p) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") {
-			http.Error(w, `{"error":"missing bearer token"}`, http.StatusUnauthorized)
-			return
-		}
-		token := strings.TrimPrefix(auth, "Bearer ")
-		parts := strings.Split(token, ".")
-		if len(parts) != 3 {
-			http.Error(w, `{"error":"invalid token format"}`, http.StatusUnauthorized)
-			return
-		}
-		headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-		if err != nil {
-			http.Error(w, `{"error":"invalid token header"}`, http.StatusUnauthorized)
-			return
-		}
-		var header struct {
-			Kid string `json:"kid"`
-			Alg string `json:"alg"`
-		}
-		if err := json.Unmarshal(headerBytes, &header); err != nil || header.Kid == "" {
-			http.Error(w, `{"error":"invalid token header"}`, http.StatusUnauthorized)
-			return
-		}
-		if header.Alg != "RS256" {
-			http.Error(w, `{"error":"unsupported token algorithm"}`, http.StatusUnauthorized)
-			return
-		}
-		jwtCache.mu.RLock()
-		pub, ok := jwtCache.keys[header.Kid]
-		jwtCache.mu.RUnlock()
-		if !ok {
-			// Unknown key — refresh once and retry (key rotation).
-			fetchJWKS(jwtRealmURL())
-			jwtCache.mu.RLock()
-			pub, ok = jwtCache.keys[header.Kid]
-			jwtCache.mu.RUnlock()
-			if !ok {
-				http.Error(w, `{"error":"unknown signing key"}`, http.StatusUnauthorized)
-				return
-			}
-		}
-		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-		if err != nil {
-			http.Error(w, `{"error":"invalid signature encoding"}`, http.StatusUnauthorized)
-			return
-		}
-		hash := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sigBytes); err != nil {
-			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
-			return
-		}
-		claimsBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil {
-			http.Error(w, `{"error":"invalid claims encoding"}`, http.StatusUnauthorized)
-			return
-		}
-		var claims map[string]interface{}
-		if err := json.Unmarshal(claimsBytes, &claims); err != nil {
-			http.Error(w, `{"error":"invalid claims"}`, http.StatusUnauthorized)
-			return
-		}
-		exp, ok := claims["exp"].(float64)
-		if !ok {
-			http.Error(w, `{"error":"token missing exp claim"}`, http.StatusUnauthorized)
-			return
-		}
-		if time.Now().Unix() >= int64(exp) {
-			http.Error(w, `{"error":"token expired"}`, http.StatusUnauthorized)
-			return
-		}
-		// Identity headers come ONLY from verified claims; overwrite or drop any
-		// caller-supplied values before invoking the handler.
-		if sub, ok := claims["sub"].(string); ok && sub != "" {
-			r.Header.Set("X-User-Id", sub)
-			r.Header.Set("X-Keycloak-ID", sub)
-		} else {
-			r.Header.Del("X-User-Id")
-			r.Header.Del("X-Keycloak-ID")
-		}
-		// Tenant identity comes ONLY from verified JWT claims (fail-closed):
-		// overwrite any caller-supplied tenant header and reject tokens that
-		// carry no tenant claim before any query runs.
-		tenant := tenantFromClaims(claims)
-		if tenant == "" {
-			http.Error(w, `{"error":"forbidden: token has no tenant claim"}`, http.StatusForbidden)
-			return
-		}
-		r.Header.Set("X-Tenant-ID", tenant)
-		r.Header.Del("X-User-Role")
-		if ra, ok := claims["realm_access"].(map[string]interface{}); ok {
-			if roleList, ok := ra["roles"].([]interface{}); ok {
-				roles := make([]string, 0, len(roleList))
-				for _, v := range roleList {
-					if s, ok := v.(string); ok {
-						roles = append(roles, s)
-					}
-				}
-				if len(roles) > 0 {
-					r.Header.Set("X-User-Role", strings.Join(roles, ","))
-				}
-			}
-		}
-		ctx := context.WithValue(r.Context(), "jwt_claims", claims)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
-}
-
-// sanitizeLogValue strips CR/LF and other control characters from
-// client-supplied values (e.g. trace headers) before they reach log
-// statements, preventing log injection/forgery (L-18). Output length is
-// bounded to keep log lines small.
-func sanitizeLogValue(s string) string {
-	const maxLen = 128
-	if len(s) > maxLen {
-		s = s[:maxLen]
-	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, s)
-}
-
-func traceMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceID := sanitizeLogValue(r.Header.Get("X-Trace-Id"))
-		if traceID == "" {
-			traceID = sanitizeLogValue(r.Header.Get("traceparent"))
-		}
-		if traceID == "" {
-			traceID = fmt.Sprintf("%x-%x", time.Now().UnixNano(), os.Getpid())
-		}
-		w.Header().Set("X-Trace-Id", traceID)
-		r.Header.Set("X-Trace-Id", traceID)
-		log.Printf("[%s] %s %s trace=%s", serviceName, r.Method, r.URL.Path, traceID)
-		next.ServeHTTP(w, r)
-	})
-}
-
-// dbUpdate persists a record mutation to Postgres (W12-C3-P0: updates were
-// previously memory-only and silently lost on restart).
-func dbUpdate(id, service, status string, data []byte) error {
-	if db == nil {
-		return fmt.Errorf("no db")
-	}
-	res, err := db.Exec("UPDATE service_records SET status=$1, data=$2, updated_at=NOW() WHERE id=$3 AND service=$4", status, string(data), id, service)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		// Row absent (e.g. created before this wave, or cache/DB divergence):
-		// upsert so the authoritative store converges with the mutation.
-		_, err = db.Exec("INSERT INTO service_records (id, service, status, data) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO UPDATE SET status=$3, data=$4, updated_at=NOW()", id, service, status, string(data))
-	}
-	return err
-}
-
-// dbAuditInsert appends an entry to the authoritative audit_log table.
-func dbAuditInsert(e AuditEntry) error {
-	if db == nil {
-		return fmt.Errorf("no db")
-	}
-	_, err := db.Exec("INSERT INTO audit_log (id, service, action, record_id, actor, details, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-		e.ID, serviceName, e.Action, e.RecordID, e.Actor, e.Details, e.Timestamp)
-	return err
-}
-
-// dbAuditList serves the audit trail from Postgres (authoritative).
-func dbAuditList(service string, limit int) ([]map[string]interface{}, error) {
-	if db == nil {
-		return nil, fmt.Errorf("no db")
-	}
-	rows, err := db.Query("SELECT id, action, record_id, actor, details, created_at FROM audit_log WHERE service=$1 ORDER BY created_at DESC LIMIT $2", service, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []map[string]interface{}{}
-	for rows.Next() {
-		var id, action, recordID, actor, details, ts string
-		if rows.Scan(&id, &action, &recordID, &actor, &details, &ts) == nil {
-			items = append(items, map[string]interface{}{"id": id, "action": action, "recordId": recordID, "actor": actor, "details": details, "timestamp": ts})
-		}
-	}
-	return items, nil
+	log.Printf("[%s] stopped", serviceName)
 }

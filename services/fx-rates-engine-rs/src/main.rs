@@ -177,7 +177,10 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
                     .bind("fx_rates_engine_rs").fetch_one(&state.db).await.unwrap_or(0);
                 return HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}));
             }
-            Err(e) => { eprintln!("DB query failed: {} — fallback to in-memory", e); }
+            Err(e) => {
+                eprintln!("DB query failed: {} — fail-closed 503", e);
+                return HttpResponse::ServiceUnavailable().json(json!({"error": "db_unavailable", "detail": e.to_string()}));
+            }
         }
     }
     let records = state.records.lock().unwrap();
@@ -188,13 +191,15 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
 
 async fn stats(state: web::Data<AppState>) -> HttpResponse {
     { // Wave-11: read via shared sqlx pool
-        if let Ok(total) = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM service_records WHERE service = $1")
+        match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM service_records WHERE service = $1")
             .bind("fx_rates_engine_rs").fetch_one(&state.db).await {
-            return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}));
+            Ok(total) => return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"})),
+            Err(e) => {
+                eprintln!("DB stats query failed: {} — fail-closed 503", e);
+                return HttpResponse::ServiceUnavailable().json(json!({"error": "db_unavailable", "detail": e.to_string()}));
+            }
         }
     }
-    let records = state.records.lock().unwrap();
-    HttpResponse::Ok().json(json!({"total": records.len(), "service": env!("CARGO_PKG_NAME"), "source": "in-memory"}))
 }
 
 

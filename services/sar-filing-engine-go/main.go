@@ -107,10 +107,70 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 405, map[string]string{"error": "POST required"})
 		return
 	}
+	if db == nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_unavailable", "detail": "postgres not connected"})
+		return
+	}
 	var body map[string]interface{}
-	json.NewDecoder(r.Body).Decode(&body)
-	body["id"] = "AML-NEW-001"
-	body["status"] = "flagged"
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	id := fmt.Sprintf("AML-%d", time.Now().UnixNano())
+	alertType, _ := body["alert_type"].(string)
+	if alertType == "" {
+		alertType = "suspicious_activity"
+	}
+	customer, _ := body["customer"].(string)
+	if customer == "" {
+		customer = "unknown"
+	}
+	var riskScore int
+	if rs, ok := body["risk_score"].(float64); ok {
+		riskScore = int(rs)
+	}
+	var amount sql.NullFloat64
+	if a, ok := body["amount"].(float64); ok {
+		amount = sql.NullFloat64{Float64: a, Valid: true}
+	}
+	var pattern sql.NullString
+	if p, ok := body["pattern"].(string); ok && p != "" {
+		pattern = sql.NullString{String: p, Valid: true}
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if tenantID == "" {
+		tenantID = "platform"
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`INSERT INTO sar_alerts (id, alert_type, risk_score, customer, status, amount, pattern, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		id, alertType, riskScore, customer, "under_investigation", amount, pattern, tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]interface{}{"id": id, "alert_type": alertType, "customer": customer, "risk_score": riskScore})
+	_, err = tx.Exec(`INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)`,
+		"sar_alerts.created", id, string(payload))
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "db_error", "detail": err.Error()})
+		return
+	}
+
+	body["id"] = id
+	body["status"] = "under_investigation"
 	body["createdAt"] = time.Now().Format(time.RFC3339)
 	respondJSON(w, 201, map[string]interface{}{"created": true, "record": body})
 }

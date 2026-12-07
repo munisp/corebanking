@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -20,6 +21,7 @@ func (s *AgriculturalService) RegisterMissingRoutes(r *mux.Router) {
 	r.HandleFunc("/v1/esg-impact", s.GetESGImpactV1).Methods("GET")
 	r.HandleFunc("/v1/geospatial", s.GetGeospatialDataV1).Methods("GET")
 	r.HandleFunc("/v1/health-alerts", s.GetHealthAlertsV1).Methods("GET")
+	r.HandleFunc("/v1/members", s.ListMembersV1).Methods("GET")
 	r.HandleFunc("/v1/members/{member_id}", s.GetMemberByIdV1).Methods("GET")
 	r.HandleFunc("/v1/members", s.RegisterMemberV1).Methods("POST")
 	r.HandleFunc("/v1/livestock/{livestock_id}/health", s.UpdateLivestockHealthV1).Methods("PATCH")
@@ -42,6 +44,9 @@ func (s *AgriculturalService) RegisterMissingRoutes(r *mux.Router) {
 
 	// Insurance guarantees
 	r.HandleFunc("/api/v1/agriculture/insurance/guarantees", s.CreateInsuranceGuarantee).Methods("POST")
+
+	// Equipment leasing
+	r.HandleFunc("/api/v1/agriculture/equipment-leasing", s.CreateEquipmentLeasing).Methods("POST")
 }
 
 func getTenantID(r *http.Request) string {
@@ -64,6 +69,9 @@ func w23RespondError(w http.ResponseWriter, status int, message string) {
 
 // ListAgTechDevicesV1 returns a list of agtech devices.
 func (s *AgriculturalService) ListAgTechDevicesV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	page, limit := parsePagination(r)
 	rows, err := s.db.Query(`
@@ -91,6 +99,9 @@ func (s *AgriculturalService) ListAgTechDevicesV1(w http.ResponseWriter, r *http
 
 // GetAgricultureAnalyticsV1 returns agriculture analytics.
 func (s *AgriculturalService) GetAgricultureAnalyticsV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	var totalFarmers, totalFarms, totalLoans, totalLivestock int
 	var avgYield float64
@@ -107,6 +118,9 @@ func (s *AgriculturalService) GetAgricultureAnalyticsV1(w http.ResponseWriter, r
 
 // GetESGImpactV1 returns ESG impact metrics.
 func (s *AgriculturalService) GetESGImpactV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	var carbonOffset, waterSaved, soilHealthScore float64
 	var farmsWithSustainablePractice int
@@ -122,6 +136,9 @@ func (s *AgriculturalService) GetESGImpactV1(w http.ResponseWriter, r *http.Requ
 
 // GetGeospatialDataV1 returns geospatial data.
 func (s *AgriculturalService) GetGeospatialDataV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	state := r.URL.Query().Get("state")
 	lga := r.URL.Query().Get("lga")
@@ -156,6 +173,9 @@ func (s *AgriculturalService) GetGeospatialDataV1(w http.ResponseWriter, r *http
 
 // GetHealthAlertsV1 returns livestock health alerts.
 func (s *AgriculturalService) GetHealthAlertsV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	page, limit := parsePagination(r)
 	rows, err := s.db.Query(`
@@ -185,6 +205,9 @@ func (s *AgriculturalService) GetHealthAlertsV1(w http.ResponseWriter, r *http.R
 
 // GetMemberByIdV1 returns a member by ID.
 func (s *AgriculturalService) GetMemberByIdV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	memberID := mux.Vars(r)["member_id"]
 	var id, name, memberType, status string
@@ -205,6 +228,9 @@ func (s *AgriculturalService) GetMemberByIdV1(w http.ResponseWriter, r *http.Req
 
 // RegisterMemberV1 registers a new member.
 func (s *AgriculturalService) RegisterMemberV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	var body map[string]interface{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -229,6 +255,9 @@ func (s *AgriculturalService) RegisterMemberV1(w http.ResponseWriter, r *http.Re
 
 // UpdateLivestockHealthV1 updates livestock health status.
 func (s *AgriculturalService) UpdateLivestockHealthV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	livestockID := mux.Vars(r)["livestock_id"]
 	var body map[string]interface{}
@@ -250,6 +279,9 @@ func (s *AgriculturalService) UpdateLivestockHealthV1(w http.ResponseWriter, r *
 
 // UpdateCooperative updates a cooperative.
 func (s *AgriculturalService) UpdateCooperative(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	var body map[string]interface{}
@@ -273,6 +305,9 @@ func (s *AgriculturalService) UpdateCooperative(w http.ResponseWriter, r *http.R
 
 // AddCooperativeMember adds a member to a cooperative.
 func (s *AgriculturalService) AddCooperativeMember(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	var body map[string]interface{}
@@ -296,6 +331,9 @@ func (s *AgriculturalService) AddCooperativeMember(w http.ResponseWriter, r *htt
 
 // RemoveCooperativeMember removes a member from a cooperative.
 func (s *AgriculturalService) RemoveCooperativeMember(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	memberID := mux.Vars(r)["member_id"]
@@ -317,6 +355,9 @@ func (s *AgriculturalService) RemoveCooperativeMember(w http.ResponseWriter, r *
 
 // GetCooperativeFinancials returns cooperative financials.
 func (s *AgriculturalService) GetCooperativeFinancials(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	period := r.URL.Query().Get("period")
@@ -340,6 +381,9 @@ func (s *AgriculturalService) GetCooperativeFinancials(w http.ResponseWriter, r 
 
 // GetCooperativeIncomeStatement returns income statement.
 func (s *AgriculturalService) GetCooperativeIncomeStatement(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	fromDate := r.URL.Query().Get("from")
@@ -362,6 +406,9 @@ func (s *AgriculturalService) GetCooperativeIncomeStatement(w http.ResponseWrite
 
 // GetCooperativeBalanceSheet returns balance sheet.
 func (s *AgriculturalService) GetCooperativeBalanceSheet(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	asOf := r.URL.Query().Get("asOf")
@@ -383,6 +430,9 @@ func (s *AgriculturalService) GetCooperativeBalanceSheet(w http.ResponseWriter, 
 
 // CalculateDividends calculates dividends.
 func (s *AgriculturalService) CalculateDividends(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	var body map[string]interface{}
@@ -410,6 +460,9 @@ func (s *AgriculturalService) CalculateDividends(w http.ResponseWriter, r *http.
 
 // ApproveDividends approves dividends.
 func (s *AgriculturalService) ApproveDividends(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	var body map[string]interface{}
@@ -430,6 +483,9 @@ func (s *AgriculturalService) ApproveDividends(w http.ResponseWriter, r *http.Re
 
 // GetShareLedger returns share ledger.
 func (s *AgriculturalService) GetShareLedger(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	page, limit := parsePagination(r)
@@ -463,6 +519,9 @@ func (s *AgriculturalService) GetShareLedger(w http.ResponseWriter, r *http.Requ
 
 // ListCooperativeMeetings lists meetings.
 func (s *AgriculturalService) ListCooperativeMeetings(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	page, limit := parsePagination(r)
@@ -504,6 +563,9 @@ func (s *AgriculturalService) ListCooperativeMeetings(w http.ResponseWriter, r *
 
 // GetCooperativeMeeting returns a meeting.
 func (s *AgriculturalService) GetCooperativeMeeting(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	meetingID := mux.Vars(r)["meeting_id"]
@@ -529,6 +591,9 @@ func (s *AgriculturalService) GetCooperativeMeeting(w http.ResponseWriter, r *ht
 
 // ScheduleCooperativeMeeting schedules a meeting.
 func (s *AgriculturalService) ScheduleCooperativeMeeting(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	var body map[string]interface{}
@@ -555,6 +620,9 @@ func (s *AgriculturalService) ScheduleCooperativeMeeting(w http.ResponseWriter, 
 
 // UploadMeetingMinutes uploads minutes.
 func (s *AgriculturalService) UploadMeetingMinutes(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	meetingID := mux.Vars(r)["meeting_id"]
@@ -578,6 +646,9 @@ func (s *AgriculturalService) UploadMeetingMinutes(w http.ResponseWriter, r *htt
 
 // RecordMeetingAttendance records attendance.
 func (s *AgriculturalService) RecordMeetingAttendance(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	coopID := mux.Vars(r)["coop_id"]
 	meetingID := mux.Vars(r)["meeting_id"]
@@ -608,20 +679,46 @@ func (s *AgriculturalService) RecordMeetingAttendance(w http.ResponseWriter, r *
 
 // CreateInsuranceGuarantee creates an insurance guarantee.
 func (s *AgriculturalService) CreateInsuranceGuarantee(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
 	tenantID := getTenantID(r)
 	var body map[string]interface{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		w23RespondError(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	id := w23GenerateID()
+	// Idempotency: reject duplicate submissions within 24h for same applicant+type+amount
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		idempotencyKey = r.Header.Get("idempotency-key")
+	}
 	guaranteeType, _ := body["guaranteeType"].(string)
 	amountF, _ := body["amount"].(float64)
-	currency, _ := body["currency"].(string)
 	applicant, _ := body["applicant"].(string)
+	if idempotencyKey == "" && applicant != "" && guaranteeType != "" {
+		idempotencyKey = fmt.Sprintf("ins-guar-%s-%s-%s-%v", tenantID, applicant, guaranteeType, amountF)
+	}
+	if idempotencyKey != "" {
+		var existingID string
+		err := s.db.QueryRow(`
+			SELECT id FROM agricultural_insurance_guarantees
+			WHERE idempotency_key = $1 AND created_at > NOW() - INTERVAL '24 hours'`, idempotencyKey).Scan(&existingID)
+		if err == nil {
+			w23RespondJSON(w, http.StatusOK, map[string]interface{}{
+				"id": existingID, "status": "pending", "message": "duplicate request",
+			})
+			return
+		}
+	}
+	id := w23GenerateID()
+	currency, _ := body["currency"].(string)
+	if currency == "" {
+		currency = "NGN"
+	}
 	_, err := s.db.Exec(`
-		INSERT INTO agricultural_insurance_guarantees (id, tenant_id, guarantee_type, amount, currency, applicant, status, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'pending', NOW())`, id, tenantID, guaranteeType, amountF, currency, applicant)
+		INSERT INTO agricultural_insurance_guarantees (id, tenant_id, guarantee_type, amount, currency, applicant, status, idempotency_key, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, NOW())`, id, tenantID, guaranteeType, amountF, currency, applicant, idempotencyKey)
 	if err != nil {
 		w23RespondError(w, http.StatusServiceUnavailable, "database error")
 		return
@@ -649,4 +746,194 @@ func parsePagination(r *http.Request) (int, int) {
 
 func w23GenerateID() string {
 	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), time.Now().Unix())
+}
+
+// ensureW24Schemas creates the tables required by W24 residual routes.
+func (s *AgriculturalService) ensureW24Schemas() {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS agtech_devices (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			device_type VARCHAR(64) NOT NULL,
+			farm_id VARCHAR(64),
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS agri_members (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			name VARCHAR(255) NOT NULL,
+			member_type VARCHAR(64) NOT NULL DEFAULT 'farmer',
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			state VARCHAR(64),
+			lga VARCHAR(64),
+			coordinates VARCHAR(255),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS farm_esg_impact (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			farm_id VARCHAR(64),
+			carbon_offset_tons NUMERIC(18,4) NOT NULL DEFAULT 0,
+			water_saved_liters NUMERIC(18,2) NOT NULL DEFAULT 0,
+			soil_health_score NUMERIC(5,2) NOT NULL DEFAULT 0,
+			sustainable_practice BOOLEAN NOT NULL DEFAULT false,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS farm_geospatial (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			state VARCHAR(64),
+			lga VARCHAR(64),
+			coordinates VARCHAR(512),
+			area_hectares NUMERIC(18,4) NOT NULL DEFAULT 0,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS livestock_health_alerts (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			livestock_id VARCHAR(64) NOT NULL,
+			alert_type VARCHAR(64) NOT NULL,
+			severity VARCHAR(32) NOT NULL,
+			message TEXT,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS agricultural_insurance_guarantees (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			guarantee_type VARCHAR(64) NOT NULL,
+			amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+			currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+			applicant VARCHAR(255),
+			status VARCHAR(32) NOT NULL DEFAULT 'pending',
+			idempotency_key VARCHAR(255) UNIQUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS equipment_leasing (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64) NOT NULL,
+			business_id VARCHAR(64),
+			business_name VARCHAR(255),
+			equipment_type VARCHAR(128) NOT NULL,
+			description TEXT,
+			lease_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+			lease_duration_months INT NOT NULL DEFAULT 0,
+			status VARCHAR(32) NOT NULL DEFAULT 'pending',
+			idempotency_key VARCHAR(255) UNIQUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			log.Printf("[agricultural-service] W24 schema ensure failed: %v", err)
+		}
+	}
+}
+
+func w23DBCheck(s *AgriculturalService, w http.ResponseWriter) bool {
+	if s.db == nil {
+		w23RespondError(w, http.StatusServiceUnavailable, "database unavailable")
+		return false
+	}
+	return true
+}
+
+// ListMembersV1 returns a paginated list of agri members.
+func (s *AgriculturalService) ListMembersV1(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
+	tenantID := getTenantID(r)
+	page, limit := parsePagination(r)
+	state := r.URL.Query().Get("state")
+	status := r.URL.Query().Get("status")
+	query := `SELECT id, name, member_type, status, state, lga, created_at FROM agri_members WHERE tenant_id = $1`
+	args := []interface{}{tenantID}
+	argIdx := 2
+	if state != "" {
+		query += fmt.Sprintf(` AND state = $%d`, argIdx)
+		args = append(args, state)
+		argIdx++
+	}
+	if status != "" {
+		query += fmt.Sprintf(` AND status = $%d`, argIdx)
+		args = append(args, status)
+		argIdx++
+	}
+	query += fmt.Sprintf(` ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, argIdx, argIdx+1)
+	args = append(args, limit, (page-1)*limit)
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		w23RespondError(w, http.StatusServiceUnavailable, "database error")
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, name, memberType, status, state, lga string
+		var createdAt time.Time
+		if err := rows.Scan(&id, &name, &memberType, &status, &state, &lga, &createdAt); err != nil {
+			continue
+		}
+		items = append(items, map[string]interface{}{
+			"id": id, "name": name, "memberType": memberType, "status": status,
+			"state": state, "lga": lga, "createdAt": createdAt,
+		})
+	}
+	var total int
+	s.db.QueryRow(`SELECT COUNT(*) FROM agri_members WHERE tenant_id = $1`, tenantID).Scan(&total)
+	w23RespondJSON(w, http.StatusOK, map[string]interface{}{"items": items, "total": total, "page": page, "limit": limit})
+}
+
+// CreateEquipmentLeasing creates an equipment-leasing application.
+func (s *AgriculturalService) CreateEquipmentLeasing(w http.ResponseWriter, r *http.Request) {
+	if !w23DBCheck(s, w) {
+		return
+	}
+	tenantID := getTenantID(r)
+	var body map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		w23RespondError(w, http.StatusBadRequest, "invalid body")
+		return
+	}
+	// Idempotency: reject duplicate submissions within 24h for same business+equipment
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		idempotencyKey = r.Header.Get("idempotency-key")
+	}
+	businessID, _ := body["business_id"].(string)
+	equipmentType, _ := body["equipment_type"].(string)
+	if idempotencyKey == "" && businessID != "" && equipmentType != "" {
+		idempotencyKey = fmt.Sprintf("eq-lease-%s-%s-%s", tenantID, businessID, equipmentType)
+	}
+	if idempotencyKey != "" {
+		var existingID string
+		err := s.db.QueryRow(`
+			SELECT id FROM equipment_leasing
+			WHERE idempotency_key = $1 AND created_at > NOW() - INTERVAL '24 hours'`, idempotencyKey).Scan(&existingID)
+		if err == nil {
+			w23RespondJSON(w, http.StatusOK, map[string]interface{}{
+				"id": existingID, "status": "pending", "message": "duplicate request",
+			})
+			return
+		}
+	}
+	id := w23GenerateID()
+	businessName, _ := body["business_name"].(string)
+	description, _ := body["description"].(string)
+	leaseAmountF, _ := body["lease_amount"].(float64)
+	leaseDurationF, _ := body["lease_duration_months"].(float64)
+	leaseDuration := int(leaseDurationF)
+	_, err := s.db.Exec(`
+		INSERT INTO equipment_leasing (id, tenant_id, business_id, business_name, equipment_type, description, lease_amount, lease_duration_months, status, idempotency_key, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, NOW())`,
+		id, tenantID, businessID, businessName, equipmentType, description, leaseAmountF, leaseDuration, idempotencyKey)
+	if err != nil {
+		w23RespondError(w, http.StatusServiceUnavailable, "database error")
+		return
+	}
+	w23RespondJSON(w, http.StatusCreated, map[string]interface{}{
+		"id": id, "businessId": businessID, "equipmentType": equipmentType,
+		"leaseAmount": leaseAmountF, "leaseDurationMonths": leaseDuration, "status": "pending",
+	})
 }
