@@ -6,3 +6,4 @@ confluent-kafka>=2.3.0
 psycopg2-binary>=2.9.9
 opensearch-py>=2.4.0
 pydantic==2.11.5
+opendal==0.47.12  # W36: OpenDAL object storage

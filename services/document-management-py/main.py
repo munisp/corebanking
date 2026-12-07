@@ -1029,6 +1029,23 @@ def get_upload(x_tenant_id: str = Header(..., alias="x-tenant-id")):
 
 
 # ---------------------------------------------------------------------------
+# W36: Apache OpenDAL object storage — blobs live in the configured backend
+# (s3/gcs/azblob/fs via OPENDAL_* env); Postgres keeps metadata + sha256 only.
+# Vendored shared module: shared/storage/py/opendal_store.py
+# ---------------------------------------------------------------------------
+import hashlib as _hashlib
+try:
+    import opendal_store as _od
+    _od_configured = _od.configured
+    _od_tenant_key = _od.tenant_key
+    _od_put = _od.put
+    _od_get = _od.get
+except ImportError:  # module not vendored in this deployment
+    def _od_configured():
+        return False
+
+
+# ---------------------------------------------------------------------------
 # W35-B: mobile-app document_upload_screen.dart POST /document-management/v1/documents
 # (multipart: document_type + file). Binary persisted in Postgres
 # (document_files, bytea) per the PostgreSQL-store rule; tenant required (400);
@@ -1068,13 +1085,29 @@ async def w35b_upload_document(
                     document_type VARCHAR(64) NOT NULL,
                     filename VARCHAR(255),
                     content_type VARCHAR(128),
-                    content BYTEA NOT NULL,
+                    content BYTEA,
+                    storage_key VARCHAR(512),
+                    sha256 VARCHAR(64),
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            storage_key = None
+            blob = psycopg2.Binary(data)
+            digest = _hashlib.sha256(data).hexdigest()
+            if _od_configured():
+                # W36: blob lives in the OpenDAL object store; PG keeps
+                # metadata + integrity hash only. Fail-closed 503 on store
+                # errors — a document row without its blob is data loss.
+                storage_key = _od_tenant_key(tenant_id, f"documents/{document_id}")
+                try:
+                    _od_put(storage_key, data)
+                except Exception as exc:
+                    logger.error(f"object store write failed: {exc}")
+                    raise HTTPException(status_code=503, detail="object store unavailable")
+                blob = None
             cur.execute(
-                "INSERT INTO document_files (id, tenant_id, document_type, filename, content_type, content) VALUES (%s::uuid, %s, %s, %s, %s, %s)",
-                (document_id, tenant_id, document_type[:64], (file.filename or "")[:255], file.content_type or "", psycopg2.Binary(data))
+                "INSERT INTO document_files (id, tenant_id, document_type, filename, content_type, content, storage_key, sha256) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s)",
+                (document_id, tenant_id, document_type[:64], (file.filename or "")[:255], file.content_type or "", blob, storage_key, digest)
             )
             payload = json.dumps({"id": document_id, "tenant_id": tenant_id, "document_type": document_type, "filename": file.filename})
             cur.execute(
@@ -1100,7 +1133,7 @@ def w35b_get_document(document_id: str, x_tenant_id: Optional[str] = Header(None
         conn = get_db()
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
-                "SELECT id, document_type, filename, content_type, created_at FROM document_files WHERE id = %s::uuid AND tenant_id = %s",
+                "SELECT id, document_type, filename, content_type, storage_key, sha256, created_at FROM document_files WHERE id = %s::uuid AND tenant_id = %s",
                 (document_id, tenant_id)
             )
             row = cur.fetchone()
@@ -1113,3 +1146,37 @@ def w35b_get_document(document_id: str, x_tenant_id: Optional[str] = Header(None
     if row.get("created_at"):
         row["created_at"] = row["created_at"].isoformat()
     return row
+
+@app.get("/v1/documents/{document_id}/content", dependencies=[Depends(require_permify("document", "view"))])
+def w36_get_document_content(document_id: str, x_tenant_id: Optional[str] = Header(None)):
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
+    try:
+        conn = get_db()
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT filename, content_type, content, storage_key, sha256 FROM document_files WHERE id = %s::uuid AND tenant_id = %s",
+                (document_id, tenant_id)
+            )
+            row = cur.fetchone()
+    except Exception as exc:
+        logger.error(f"document read failed: {exc}")
+        raise HTTPException(status_code=503, detail="document store unavailable")
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if row.get("storage_key"):
+        try:
+            data = _od_get(row["storage_key"])
+        except Exception as exc:
+            logger.error(f"object store read failed: {exc}")
+            raise HTTPException(status_code=503, detail="object store unavailable")
+        if _hashlib.sha256(data).hexdigest() != (row.get("sha256") or ""):
+            raise HTTPException(status_code=503, detail="object integrity check failed")
+    elif row.get("content") is not None:
+        data = bytes(row["content"])
+    else:
+        raise HTTPException(status_code=404, detail="Document content not found")
+    from fastapi.responses import Response as _Resp
+    return _Resp(content=data, media_type=row.get("content_type") or "application/octet-stream",
+                 headers={"Content-Disposition": f'attachment; filename="{row.get("filename") or document_id}"'})

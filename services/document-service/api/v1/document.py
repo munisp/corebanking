@@ -1,5 +1,5 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Header
-from services import S3Service
+from services import S3Service, StorageUnavailable
 from utils import get_config, create_logger
 from adapters import OcrServiceAdapter
 import io
@@ -78,5 +78,7 @@ async def upload(
                 "ocr": ocr_response if 'ocr_response' in locals() else None
             }
 
+    except StorageUnavailable as su:
+        raise HTTPException(status_code=503, detail=str(su))
     except Exception as ex:
         raise HTTPException(status_code=500, detail=str(ex))

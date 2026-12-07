@@ -1,1 +1,1 @@
-from .s3service import S3Service
+from .s3service import S3Service, StorageUnavailable
