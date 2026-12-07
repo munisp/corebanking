@@ -262,19 +262,151 @@ func handleDealInvoices(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200); json.NewEncoder(w).Encode(map[string]interface{}{"deal_id": dealID, "invoices": []map[string]interface{}{}, "total": 0})
 }
 
+// ---------------------------------------------------------------------------
+// W23-FMA2: missing factoring routes (purchase, collect, ledger).
+// Real PG-backed, tenant-scoped, fail-closed.
+// ---------------------------------------------------------------------------
+
+func purchaseDealHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		fmt.Fprintf(w, `{"error":"method not allowed"}`)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1/factoring/deals/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "purchase" {
+		w.WriteHeader(404)
+		fmt.Fprintf(w, `{"error":"not found"}`)
+		return
+	}
+	dealID := segments[0]
+	if pgDB == nil {
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"error":"db unavailable"}`)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	_, err := pgDB.Exec("UPDATE factoring_deals SET status = 'purchased', updated_at = NOW() WHERE deal_id = $1 AND tenant_id = $2", dealID, tenantID)
+	if err != nil {
+		w.WriteHeader(500)
+		fmt.Fprintf(w, `{"error":"purchase failed"}`)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"deal_id":"%s","status":"purchased"}`, dealID)
+}
+
+func collectDealHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(405)
+		fmt.Fprintf(w, `{"error":"method not allowed"}`)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1/factoring/deals/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "collect" {
+		w.WriteHeader(404)
+		fmt.Fprintf(w, `{"error":"not found"}`)
+		return
+	}
+	dealID := segments[0]
+	if pgDB == nil {
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"error":"db unavailable"}`)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	_, err := pgDB.Exec("UPDATE factoring_deals SET status = 'collected', updated_at = NOW() WHERE deal_id = $1 AND tenant_id = $2", dealID, tenantID)
+	if err != nil {
+		w.WriteHeader(500)
+		fmt.Fprintf(w, `{"error":"collect failed"}`)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"deal_id":"%s","status":"collected"}`, dealID)
+}
+
+func ledgerDealHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(405)
+		fmt.Fprintf(w, `{"error":"method not allowed"}`)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1/factoring/deals/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "ledger" {
+		w.WriteHeader(404)
+		fmt.Fprintf(w, `{"error":"not found"}`)
+		return
+	}
+	dealID := segments[0]
+	if pgDB == nil {
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"error":"db unavailable"}`)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := pgDB.Query("SELECT id, deal_id, status, data, created_at FROM factoring_ledger WHERE deal_id = $1 AND tenant_id = $2 ORDER BY created_at DESC", dealID, tenantID)
+	if err != nil {
+		w.WriteHeader(503)
+		fmt.Fprintf(w, `{"error":"db query failed"}`)
+		return
+	}
+	defer rows.Close()
+	var items []map[string]interface{}
+	for rows.Next() {
+		var id, did, status, dataStr string
+		var createdAt time.Time
+		if rows.Scan(&id, &did, &status, &dataStr, &createdAt) == nil {
+			var data map[string]interface{}
+			json.Unmarshal([]byte(dataStr), &data)
+			items = append(items, map[string]interface{}{"id": id, "deal_id": did, "status": status, "data": data, "created_at": createdAt})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	result, _ := json.Marshal(map[string]interface{}{"ledger": items, "total": len(items)})
+	w.Write(result)
+}
+
 func main() {
 	startJWKSRefresh()
 	initDB()
 
+	mux := http.NewServeMux()
+
 	port := envOr("PORT", "8170")
-	http.HandleFunc("/healthz", healthz)
-	http.HandleFunc("/readyz", readyzHandler)
-	http.HandleFunc("/metrics", metricsHandler)
-	http.HandleFunc("/v1/factoring/deals", permifyAuthzGuard("factoring", "manage", listItems))
-	http.HandleFunc("/v1/factoring/stats", permifyAuthzGuard("factoring", "view", getStats))
-	http.HandleFunc("/v1/factoring/deals/", permifyAuthzGuard("factoring", "view", handleDealInvoices))
+	mux.HandleFunc("/healthz", healthz)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
+	mux.HandleFunc("/v1/factoring/deals", permifyAuthzGuard("factoring", "manage", listItems))
+	mux.HandleFunc("/v1/factoring/stats", permifyAuthzGuard("factoring", "view", getStats))
+	// W23-FMA2: missing factoring routes
+	mux.HandleFunc("/v1/factoring/deals/", permifyAuthzGuard("factoring", "manage", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/v1/factoring/deals/")
+		segments := strings.Split(strings.Trim(path, "/"), "/")
+		if len(segments) >= 2 {
+			switch segments[1] {
+			case "invoices":
+				handleDealInvoices(w, r)
+				return
+			case "purchase":
+				purchaseDealHandler(w, r)
+				return
+			case "collect":
+				collectDealHandler(w, r)
+				return
+			case "ledger":
+				ledgerDealHandler(w, r)
+				return
+			}
+		}
+		w.WriteHeader(404)
+		fmt.Fprintf(w, `{"error":"not found"}`)
+	}))
+	registerMissingRoutes(mux)
 	fmt.Printf("Factoring Service running on port %s\n", port)
-	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
+	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(mux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }
 
 // --- Request metrics (restored fleet-canonical block) ---

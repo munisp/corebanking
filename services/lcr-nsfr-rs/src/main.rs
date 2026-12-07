@@ -352,6 +352,45 @@ fn handle_request(request: &str) -> (u16, String) {
             Err(e) => { eprintln!("[lcr-nsfr] stats unavailable: {}", e); source_unavailable(&e) }
         };
     }
+    if path.starts_with("/v1/lcr/run") {
+        return match with_db(|c| {
+            c.execute("INSERT INTO lcr_reports (report_date, total_hqla, net_outflows) VALUES (NOW(), 0, 0)", &[])
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(_) => (202, serde_json::json!({"status": "computing"}).to_string()),
+            Err(e) => { eprintln!("[lcr-nsfr] LCR run failed: {}", e); source_unavailable(&e) }
+        };
+    }
+    if path.starts_with("/v1/nsfr/run") {
+        return match with_db(|c| {
+            c.execute("INSERT INTO nsfr_reports (report_date, total_asf, total_rsf) VALUES (NOW(), 0, 0)", &[])
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(_) => (202, serde_json::json!({"status": "computing"}).to_string()),
+            Err(e) => { eprintln!("[lcr-nsfr] NSFR run failed: {}", e); source_unavailable(&e) }
+        };
+    }
+    if path.starts_with("/v1/") && path.contains("/history") {
+        let parts: Vec<&str> = path.split('/').collect();
+        let param = parts.get(2).unwrap_or(&"unknown");
+        return match with_db(|c| {
+            let rows = c.query(
+                "SELECT report_date::text, total_hqla::float8, net_outflows::float8 FROM lcr_reports ORDER BY report_date DESC LIMIT 30",
+                &[],
+            ).map_err(|e| e.to_string())?;
+            let mut items: Vec<serde_json::Value> = Vec::new();
+            for r in &rows {
+                let date: String = r.get(0);
+                let hqla: f64 = r.get(1);
+                let outflows: f64 = r.get(2);
+                items.push(serde_json::json!({"date": date, "hqla": hqla, "outflows": outflows}));
+            }
+            Ok(items)
+        }) {
+            Ok(items) => (200, serde_json::json!({"param": param, "items": items, "total": items.len()}).to_string()),
+            Err(e) => { eprintln!("[lcr-nsfr] history unavailable: {}", e); source_unavailable(&e) }
+        };
+    }
     (404, r#"{"error":"Not found"}"#.to_string())
 }
 

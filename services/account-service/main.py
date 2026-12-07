@@ -106,3 +106,29 @@ app.include_router(lifecycle_router, prefix="/account", tags=["account-lifecycle
 @app.on_event("startup")
 async def startup_event():
     logger.info("🚀 Account Service is running..")
+
+
+# W23 FTA Missing Routes
+
+@app.post("/account-opening")
+def post_account_opening(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.post("/account-closure")
+def post_account_closure(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

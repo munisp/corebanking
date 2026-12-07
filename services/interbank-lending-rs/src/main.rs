@@ -320,6 +320,11 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_exposure(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT").unwrap_or_else(|_| "8166".into()).parse().unwrap_or(8166);
@@ -407,6 +412,7 @@ async fn main() -> std::io::Result<()> {
             .route("/readyz", web::get().to(readyz))
             .route("/v1/interbank/deals", web::get().to(list_deals))
             .route("/v1/interbank/stats", web::get().to(get_stats))
+            .route("/v1/exposure", web::get().to(get_v1_exposure))
     }).bind(("0.0.0.0", port))?.run().await
 }
 

@@ -395,6 +395,7 @@ func main() {
 	}))
 
 	mux.HandleFunc("/v1/stats", permifyAuthzGuard("webhook_subscription", "view", func(w http.ResponseWriter, r *http.Request) {
+	registerMissingRoutes(mux)
 		if db == nil {
 			storeUnavailable(w)
 			return

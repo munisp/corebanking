@@ -511,6 +511,7 @@ func main() {
 	r.HandleFunc("/v1/whatsapp/messages", permifyAuthzGuard("notification", "view", messages)).Methods("GET")
 	r.HandleFunc("/v1/whatsapp/templates", permifyAuthzGuard("notification_template", "view", templates)).Methods("GET")
 	r.HandleFunc("/v1/whatsapp/stats", permifyAuthzGuard("notification", "view", stats)).Methods("GET")
+	registerMissingRoutes(r)
 	log.Printf("[whatsapp-service] WhatsApp Business Cloud API v18.0 on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: jwtAuthMiddleware(r), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

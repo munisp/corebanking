@@ -1,3 +1,4 @@
+import uuid
 import logging
 from contextlib import asynccontextmanager
 
@@ -221,6 +222,7 @@ def validate_jwt(headers):
 import inspect as _jwt_inspect
 from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddleware
 from starlette.responses import JSONResponse as _JWTJSONResponse
+from sqlalchemy import text
 
 # Probe endpoints are exempt; everything else requires a verifiable Bearer JWT.
 _JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
@@ -323,3 +325,31 @@ async def get_wallet_statistics(
             WHERE tenant_id = $1 AND account_id = $2
         """, tenant_id, keycloak_id)
         return {"total_in": float(total_in), "total_out": float(total_out), "transaction_count": count}
+
+
+# W23 FTA Missing Routes (UPGRADED)
+
+@app.post("/check/cashing")
+def post_check_cashing(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            record_id = str(uuid.uuid4())
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS check_cashing (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, check_number VARCHAR, amount DECIMAL(15,2), status VARCHAR DEFAULT 'pending', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""INSERT INTO check_cashing (id, tenant_id, check_number, amount, status, created_at) VALUES (:id, :tenant_id, :check_number, :amount, :status, NOW()) RETURNING id"""), {"id": record_id, "tenant_id": x_tenant_id, "check_number": body.get("check_number", ""), "amount": body.get("amount", 0), "status": body.get("status", "pending")})
+            row = result.fetchone()
+            return {"status": "created", "id": row[0], "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/pending-approvals")
+def get_pending_approvals(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS pending_approvals (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, approval_type VARCHAR, payload JSONB, status VARCHAR DEFAULT 'pending', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""SELECT id, tenant_id, approval_type, payload, status, created_at FROM pending_approvals WHERE tenant_id = :tenant_id ORDER BY created_at DESC LIMIT 50"""), {"tenant_id": x_tenant_id})
+            rows = result.fetchall()
+            items = [{"id": str(r[0]), "tenant_id": r[1], "approval_type": r[2], "payload": r[3], "status": r[4], "created_at": str(r[5])} for r in rows]
+            return {"status": "ok", "items": items, "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))

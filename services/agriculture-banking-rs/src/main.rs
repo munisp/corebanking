@@ -777,6 +777,11 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn post_v1_assess_farm(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
@@ -863,6 +868,7 @@ HttpServer::new(move || {
             .service(web::resource("/api/v1/service_configs/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
             .route("/api/v1/service_configs/{id}", web::put().to(update_record))
             .route("/api/v1/service_configs/{id}", web::delete().to(delete_record))
+            .route("/v1/assess_farm", web::post().to(post_v1_assess_farm))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)

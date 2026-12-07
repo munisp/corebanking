@@ -250,17 +250,20 @@ func main() {
 	startJWKSRefresh()
 	initDB()
 
+	mux := http.NewServeMux()
+
 	port := envOr("PORT", "8181")
-	http.HandleFunc("/healthz", healthz)
-	http.HandleFunc("/readyz", readyzHandler)
-	http.HandleFunc("/metrics", metricsHandler)
-	http.HandleFunc("/v1/remittance/transactions", permifyAuthzGuard("transfer", "create", listItems))
-	http.HandleFunc("/v1/remittance/stats", permifyAuthzGuard("transfer", "view", getStats))
-	http.HandleFunc("/v1/transfers", permifyAuthzGuard("transfer", "view", listTransfers))
-	http.HandleFunc("/v1/exchange-rates", permifyAuthzGuard("transfer", "view", getExchangeRates))
-	http.HandleFunc("/v1/corridors", permifyAuthzGuard("transfer", "view", listCorridors))
+	mux.HandleFunc("/healthz", healthz)
+	mux.HandleFunc("/readyz", readyzHandler)
+	mux.HandleFunc("/metrics", metricsHandler)
+	mux.HandleFunc("/v1/remittance/transactions", permifyAuthzGuard("transfer", "create", listItems))
+	mux.HandleFunc("/v1/remittance/stats", permifyAuthzGuard("transfer", "view", getStats))
+	mux.HandleFunc("/v1/transfers", permifyAuthzGuard("transfer", "view", listTransfers))
+	mux.HandleFunc("/v1/exchange-rates", permifyAuthzGuard("transfer", "view", getExchangeRates))
+	mux.HandleFunc("/v1/corridors", permifyAuthzGuard("transfer", "view", listCorridors))
+	registerMissingRoutes(mux)
 	fmt.Printf("Remittance Service running on port %s\n", port)
-	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
+	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(mux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }
 
 // --- Request metrics (restored fleet-canonical block) ---

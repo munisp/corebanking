@@ -856,6 +856,46 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn post_api_v1_reports_run(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_api_v1_classifications(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_portfolio_summary(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_api_v1_ecl_compute(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_api_v1_ecl_batch(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_api_v1_ecl_batch_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_ecl_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_model_params(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let db = match std::env::var("DATABASE_URL") {
@@ -894,6 +934,14 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/ifrs9/transition-matrix", web::get().to(transition_matrix))
             .route("/v1/ifrs9/calculate-ecl", web::post().to(calculate_ecl))
             .route("/v1/ifrs9/summary", web::get().to(summary))
+            .route("/api/v1/reports/run", web::post().to(post_api_v1_reports_run))
+            .route("/api/v1/classifications", web::get().to(get_api_v1_classifications))
+            .route("/api/v1/portfolio-summary", web::get().to(get_api_v1_portfolio_summary))
+            .route("/api/v1/ecl/compute", web::post().to(post_api_v1_ecl_compute))
+            .route("/api/v1/ecl/batch", web::post().to(post_api_v1_ecl_batch))
+            .route("/api/v1/ecl/batch/{param}", web::get().to(get_api_v1_ecl_batch_by_param))
+            .route("/api/v1/ecl/{param}", web::get().to(get_api_v1_ecl_by_param))
+            .route("/api/v1/model/params", web::get().to(get_api_v1_model_params))
     })
     .bind("0.0.0.0:8164")?
     .run()

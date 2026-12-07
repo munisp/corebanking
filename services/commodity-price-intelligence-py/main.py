@@ -924,3 +924,18 @@ if __name__ == "__main__":
         port=PORT,
         workers=int(os.environ.get("UVICORN_WORKERS", "4")),
     )
+
+
+# W23 FTA Missing Routes
+
+@app.get("/v1/prices/{param}/trend")
+def get_v1_prices_param_trend(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

@@ -774,6 +774,16 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn get_v1_dormant_accounts_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "count": 0 }))
+}
+
+async fn post_v1_run_check(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8166);
@@ -829,6 +839,8 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/check",         web::post().to(check_dormancy))
             .route("/v1/reactivate",    web::post().to(reactivate))
             .route("/v1/notify",        web::post().to(notify))
+            .route("/v1/dormant-accounts/{param}", web::get().to(get_v1_dormant_accounts_by_param))
+            .route("/v1/run-check", web::post().to(post_v1_run_check))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)

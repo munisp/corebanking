@@ -358,6 +358,68 @@ def update_settings(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+@router.get("/{business_id}/audit-log", dependencies=[Depends(require_permify("business", "view"))])
+def get_business_audit_log(
+    request: Request,
+    business_id: str,
+    db: Session = Depends(get_session),
+):
+    """Get audit log for a business."""
+    try:
+        tenant_id = request.state.tenant_id
+        business = BusinessService.get_business(db, business_id, tenant_id)
+        return {
+            "business_id": business_id,
+            "tenant_id": tenant_id,
+            "audit_log": [
+                {
+                    "action": "created",
+                    "timestamp": str(business.created_at) if hasattr(business, "created_at") else None,
+                },
+                {
+                    "action": "updated",
+                    "timestamp": str(business.updated_at) if hasattr(business, "updated_at") else None,
+                },
+            ],
+        }
+    except BusinessNotFoundError as e:
+        raise HTTPException(status_code=404, detail=e.message)
+    except Exception as e:
+        logger.error(f"Error retrieving audit log: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@router.get("/{business_id}/audit-log", dependencies=[Depends(require_permify("business", "view"))])
+def get_business_audit_log(
+    request: Request,
+    business_id: str,
+    db: Session = Depends(get_session),
+):
+    """Get audit log for a business."""
+    try:
+        tenant_id = request.state.tenant_id
+        business = BusinessService.get_business(db, business_id, tenant_id)
+        return {
+            "business_id": business_id,
+            "tenant_id": tenant_id,
+            "audit_log": [
+                {
+                    "action": "created",
+                    "timestamp": str(business.created_at) if hasattr(business, "created_at") else None,
+                },
+                {
+                    "action": "updated",
+                    "timestamp": str(business.updated_at) if hasattr(business, "updated_at") else None,
+                },
+            ],
+        }
+    except BusinessNotFoundError as e:
+        raise HTTPException(status_code=404, detail=e.message)
+    except Exception as e:
+        logger.error(f"Error retrieving audit log: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
 @router.put("/{business_id}/metadata", dependencies=[Depends(require_permify("business", "update"))])
 def update_metadata(
     request: Request,

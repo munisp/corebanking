@@ -607,6 +607,7 @@ func main() {
 	r.HandleFunc("/api/v1/sms/send", permifyAuthzGuard("notification", "send", sendSMS)).
 		Methods(http.MethodPost)
 
+	registerMissingRoutes(r)
 	r.HandleFunc("/api/v1/sms/stats", permifyAuthzGuard("notification", "view", stats)).
 		Methods(http.MethodGet)
 

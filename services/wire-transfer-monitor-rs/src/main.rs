@@ -445,6 +445,16 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn get_v1_wire_transfers(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_v1_wire_transfers_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "9325".to_string());
@@ -462,6 +472,8 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/wire-transfer-monitor/list", web::get().to(list_records))
             .route("/v1/wire-transfer-monitor/create", web::post().to(create_record))
             .route("/v1/wire-transfer-monitor/stats", web::get().to(get_stats))
+            .route("/v1/wire-transfers", web::get().to(get_v1_wire_transfers))
+            .route("/v1/wire-transfers/{param}", web::get().to(get_v1_wire_transfers_by_param))
     }).bind(format!("0.0.0.0:{}", port))?.run().await
 }
 

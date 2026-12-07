@@ -581,6 +581,7 @@ func (s *AgriculturalService) RegisterRoutes(r *mux.Router) {
 	// Health check
 	r.HandleFunc("/health", s.HealthCheck).Methods("GET")
 	r.HandleFunc("/ready", s.ReadyCheck).Methods("GET")
+	s.RegisterMissingRoutes(r)
 }
 
 // ==================== HANDLER IMPLEMENTATIONS ====================
@@ -2762,6 +2763,7 @@ func main() {
 	service.ensureLoanLedgerSchema()
 	service.ensureMissingSchemasW15()
 	service.RegisterRoutes(r)
+	service.RegisterMissingRoutes(r)
 
 	// Initialize and register regulatory compliance service (Category 1)
 	regulatoryService := NewRegulatoryComplianceService(db)

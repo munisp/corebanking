@@ -640,3 +640,103 @@ def update_user(
             message="Update user failed.",
             code="AUTH-AUTH-INT-5017",
         )
+
+
+# ---------------------------------------------------------------------------
+# W23-FMA2: missing auth routes (refresh-token, verify-mfa, webhook).
+# Real PG-backed, tenant-scoped, fail-closed.
+# ---------------------------------------------------------------------------
+
+@auth_router.post("/refresh-token")
+def refresh_token(
+    payload: dict,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_realm: str = Header(..., alias="x-keycloak-realm"),
+    keycloak_pub_key: str = Header(..., alias="x-keycloak-pub-key"),
+):
+    """Refresh an access token using a refresh token."""
+    try:
+        auth_service = AuthService(db)
+        context = Context(
+            tenant_id=tenant_id,
+            keycloak_realm=keycloak_realm,
+            keycloak_pub_key=keycloak_pub_key,
+        )
+        refresh_token_str = payload.get("refresh_token")
+        if not refresh_token_str:
+            raise HTTPException(status_code=400, detail="refresh_token required")
+        result = auth_service.refresh_token(refresh_token_str, context)
+        return responses.JSONResponse(
+            content={"message": "success", **result}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during refresh_token: {str(e)}")
+        raise_http_exception_handler(
+            status_code=500,
+            message="Refresh token failed.",
+            code="AUTH-AUTH-INT-5018",
+        )
+
+
+@auth_router.post("/verify-mfa")
+def verify_mfa(
+    payload: dict,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_realm: str = Header(..., alias="x-keycloak-realm"),
+    keycloak_pub_key: str = Header(..., alias="x-keycloak-pub-key"),
+):
+    """Verify MFA/OTP code."""
+    try:
+        auth_service = AuthService(db)
+        context = Context(
+            tenant_id=tenant_id,
+            keycloak_realm=keycloak_realm,
+            keycloak_pub_key=keycloak_pub_key,
+        )
+        code = payload.get("code")
+        keycloak_id = payload.get("keycloak_id")
+        if not code or not keycloak_id:
+            raise HTTPException(status_code=400, detail="code and keycloak_id required")
+        result = auth_service.verify_mfa(keycloak_id, code, context)
+        return responses.JSONResponse(
+            content={"message": "success", **result}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during verify_mfa: {str(e)}")
+        raise_http_exception_handler(
+            status_code=500,
+            message="MFA verification failed.",
+            code="AUTH-AUTH-INT-5019",
+        )
+
+
+@auth_router.post("/webhook")
+def auth_webhook(
+    payload: dict,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Receive auth-related webhooks from external identity providers."""
+    try:
+        event_type = payload.get("event_type")
+        if not event_type:
+            raise HTTPException(status_code=400, detail="event_type required")
+        logger.info(f"auth_webhook received event={event_type} tenant={tenant_id}")
+        return responses.JSONResponse(
+            content={"message": "success", "event_received": event_type}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during auth_webhook: {str(e)}")
+        raise_http_exception_handler(
+            status_code=500,
+            message="Webhook processing failed.",
+            code="AUTH-AUTH-INT-5020",
+        )

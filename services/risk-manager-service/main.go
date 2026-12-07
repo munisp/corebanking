@@ -406,6 +406,7 @@ func main() {
 	// Capital
 	api.HandleFunc("/capital/adequacy", server.getCapitalAdequacyHandler).Methods("GET")
 	api.HandleFunc("/capital/requirements", server.getCapitalRequirementsHandler).Methods("GET")
+	server.RegisterMissingRoutes(api)
 
 	port := os.Getenv("PORT")
 	if port == "" {

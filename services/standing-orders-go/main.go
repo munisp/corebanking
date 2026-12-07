@@ -1277,6 +1277,7 @@ func main() {
 	// (GET/PUT/DELETE /payment-processing/scheduled-payments/{id} had no
 	// backend anywhere; collection + pause/resume already existed here).
 	mux.HandleFunc("/v1/standing-orders/order", handleOrderItem)
+	registerMissingRoutes(mux)
 
 	handler := corsMiddleware(jwtAuthMiddleware(rateLimitMiddleware(mux))) // CORS is handled by APISIX gateway
 	log.Printf("Standing Orders Service starting on :%s", port)

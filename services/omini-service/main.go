@@ -319,6 +319,7 @@ func (s *OminiServer) setupRoutes() {
 	sms.HandleFunc("/send", s.smsSend).Methods("POST")
 
 	s.router.HandleFunc("/v1/omni/stats", s.omniStats).Methods("GET")
+	registerMissingRoutes(s.router)
 }
 
 // ─── health ───────────────────────────────────────────────────────────────────────

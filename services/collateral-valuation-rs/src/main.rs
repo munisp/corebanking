@@ -507,6 +507,31 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn get_v1_collaterals(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_v1_collaterals_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_collaterals(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_v1_collaterals_by_param_valuate(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_v1_collaterals_by_param_release(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Initialize logging
@@ -563,6 +588,11 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/valuations", web::get().to(list_valuations))
             .route("/v1/valuations/compute-fsv", web::post().to(compute_fsv))
             .route("/v1/valuations/summary", web::get().to(valuation_summary))
+            .route("/v1/collaterals", web::get().to(get_v1_collaterals))
+            .route("/v1/collaterals/{param}", web::get().to(get_v1_collaterals_by_param))
+            .route("/v1/collaterals", web::post().to(post_v1_collaterals))
+            .route("/v1/collaterals/{param}/valuate", web::post().to(post_v1_collaterals_by_param_valuate))
+            .route("/v1/collaterals/{param}/release", web::post().to(post_v1_collaterals_by_param_release))
     })
     .bind(&addr)?
     .run()

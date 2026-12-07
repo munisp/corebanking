@@ -1868,6 +1868,7 @@ func main() {
 	mux.Handle("/v1/alerts", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("terminal", "view", http.HandlerFunc(alertsHandler))))
 	mux.Handle("/v1/degradation", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("terminal", "view", http.HandlerFunc(degradationStatusHandler))))
 	mux.HandleFunc("/healthz", handleHealthz)
+	registerMissingRoutes(mux)
 	mux.Handle("/v1/atm-management/list", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("terminal", "view", http.HandlerFunc(handleList))))
 	mux.Handle("/v1/atm-management/create", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("terminal", "manage", http.HandlerFunc(handleCreate))))
 	mux.Handle("/v1/atm-management/update", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("terminal", "manage", http.HandlerFunc(handleUpdate))))

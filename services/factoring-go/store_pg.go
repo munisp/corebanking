@@ -21,6 +21,8 @@ import (
 	_ "github.com/lib/pq"
 )
 
+var db *sql.DB
+
 var pgDB *sql.DB
 
 // bootSeeds preserves the former in-memory demo fixtures as idempotent PG
@@ -39,7 +41,8 @@ func initDB() {
 		log.Printf("[factoring-go] DATABASE_URL not set — persistent store unavailable (deal endpoints will 503)")
 		return
 	}
-	db, err := sql.Open("postgres", dsn)
+	var err error
+	db, err = sql.Open("postgres", dsn)
 	if err != nil {
 		log.Printf("[factoring-go] postgres open failed: %v — endpoints will 503", err)
 		return

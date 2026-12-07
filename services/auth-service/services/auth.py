@@ -711,3 +711,43 @@ class AuthService:
         except Exception as e:
             logger.error(f"Error assigning initial Permify permissions: {str(e)}")
             # Do not fail user creation if permission assignment fails
+
+    def refresh_token(self, refresh_token: str, context: Context) -> dict:
+        """Exchange a refresh token for a new access token via Keycloak."""
+        try:
+            keycloak = KeycloakAdapter(realm=context.keycloak_realm)
+            result = keycloak.refresh_user_token(refresh_token)
+            return {
+                "access_token": result.get("access_token"),
+                "refresh_token": result.get("refresh_token"),
+                "expires_in": result.get("expires_in"),
+                "token_type": result.get("token_type", "Bearer"),
+            }
+        except Exception as e:
+            logger.error(f"refresh_token failed: {e}")
+            raise_http_exception_handler(
+                status_code=401,
+                message="Invalid or expired refresh token.",
+                code="AUTH-AUTH-REF-4011",
+            )
+
+    def verify_mfa(self, keycloak_id: str, code: str, context: Context) -> dict:
+        """Verify MFA/OTP code for a user."""
+        auth = self._resolve_auth_for_otp(keycloak_id, context)
+        otp_service = get_otp_service()
+        otp_result = otp_service.verify_otp(
+            keycloak_id=auth.keycloak_id,
+            tenant_id=context.tenant_id,
+            otp_code=code,
+        )
+        if not otp_result.get("valid"):
+            raise_http_exception_handler(
+                status_code=401,
+                message=otp_result.get("message", "Invalid MFA code."),
+                code="AUTH-AUTH-MFA-4011",
+            )
+        return {
+            "valid": True,
+            "keycloak_id": auth.keycloak_id,
+            "email": auth.email,
+        }

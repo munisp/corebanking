@@ -72,7 +72,7 @@ class DisputeService {
   // Get a specific dispute by ID
   Future<Dispute> getDisputeById(String id) async {
     try {
-      final response = await _apiService.get('/dispute/$id');
+      final response = await _apiService.get('/dispute/api/v1/disputes/$id');
       
       if (response.statusCode == 200) {
         final data = response.data;
@@ -137,7 +137,7 @@ class DisputeService {
       if (category != null) data['category'] = category;
       if (attachments != null) data['attachments'] = attachments;
 
-      final response = await _apiService.put('/dispute/dispute/$id', data: data);
+      final response = await _apiService.put('/dispute/api/v1/disputes/$id', data: data);
       
       if (response.statusCode == 200) {
         final responseData = response.data;
@@ -162,7 +162,7 @@ class DisputeService {
   }) async {
     try {
       final response = await _apiService.post(
-        '/dispute/dispute/$disputeId/comments',
+        '/dispute/api/v1/disputes/$disputeId/comments',
         data: {
           'comment': comment,
         },
@@ -184,7 +184,7 @@ class DisputeService {
   // Get dispute comments
   Future<List<Map<String, dynamic>>> getDisputeComments(String disputeId) async {
     try {
-      final response = await _apiService.get('/dispute/dispute/$disputeId/comments');
+      final response = await _apiService.get('/dispute/api/v1/disputes/$disputeId/comments');
       
       if (response.statusCode == 200) {
         final data = response.data;
@@ -205,7 +205,7 @@ class DisputeService {
   // Cancel dispute
   Future<Dispute> cancelDispute(String id) async {
     try {
-      final response = await _apiService.post('/dispute/dispute/$id/cancel');
+      final response = await _apiService.post('/dispute/api/v1/disputes/$id/cancel');
       
       if (response.statusCode == 200) {
         final data = response.data;
@@ -227,7 +227,7 @@ class DisputeService {
   Future<Dispute> escalateDispute(String id, {String? reason}) async {
     try {
       final response = await _apiService.post(
-        '/dispute/dispute/$id/escalate',
+        '/dispute/api/v1/disputes/$id/escalate',
         data: {
           if (reason != null) 'reason': reason,
         },
@@ -252,7 +252,7 @@ class DisputeService {
   // Delete dispute
   Future<void> deleteDispute(String id) async {
     try {
-      final response = await _apiService.delete('/dispute/dispute/$id');
+      final response = await _apiService.delete('/dispute/api/v1/disputes/$id');
       
       if (response.statusCode != 200 && response.statusCode != 204) {
         final errorMessage = ErrorHandlerService.handleError(response.data);
@@ -276,7 +276,7 @@ class DisputeService {
       // This would typically use FormData for file upload
       // Implementation depends on your backend file upload requirements
       final response = await _apiService.post(
-        '/dispute/$disputeId/attachments',
+        '/dispute/api/v1/disputes/$disputeId/attachments',
         data: {
           'file_path': filePath,
         },

@@ -1134,6 +1134,97 @@ func handleUpdate(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, map[string]interface{}{"status": "updated"})
 }
 
+// ---------------------------------------------------------------------------
+// W23-FMA2: missing trade-finance routes (amend, cancel, documents).
+// Real PG-backed, tenant-scoped, fail-closed.
+// ---------------------------------------------------------------------------
+
+func amendTradeFinanceHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/trade-finance/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "amend" {
+		respondJSON(w, 404, map[string]string{"error": "not found"})
+		return
+	}
+	id := segments[0]
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	_, err := db.Exec("UPDATE service_records SET status = 'amended', updated_at = NOW() WHERE id = $1 AND service = $2 AND tenant_id = $3", id, serviceName, tenantID)
+	if err != nil {
+		respondJSON(w, 500, map[string]string{"error": "amend failed"})
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{"id": id, "status": "amended"})
+}
+
+func cancelTradeFinanceHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/trade-finance/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "cancel" {
+		respondJSON(w, 404, map[string]string{"error": "not found"})
+		return
+	}
+	id := segments[0]
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	_, err := db.Exec("UPDATE service_records SET status = 'cancelled', updated_at = NOW() WHERE id = $1 AND service = $2 AND tenant_id = $3", id, serviceName, tenantID)
+	if err != nil {
+		respondJSON(w, 500, map[string]string{"error": "cancel failed"})
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{"id": id, "status": "cancelled"})
+}
+
+func tradeFinanceDocumentsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/trade-finance/")
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 || segments[1] != "documents" {
+		respondJSON(w, 404, map[string]string{"error": "not found"})
+		return
+	}
+	id := segments[0]
+	if db == nil {
+		respondJSON(w, 503, map[string]string{"error": "db unavailable"})
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	rows, err := db.Query("SELECT id, status, data, created_at FROM service_records WHERE id = $1 AND service = $2 AND tenant_id = $3", id, serviceName, tenantID)
+	if err != nil {
+		respondJSON(w, 503, map[string]string{"error": "db query failed"})
+		return
+	}
+	defer rows.Close()
+	var docs []map[string]interface{}
+	for rows.Next() {
+		var rid, status, dataStr string
+		var createdAt time.Time
+		if rows.Scan(&rid, &status, &dataStr, &createdAt) == nil {
+			var data map[string]interface{}
+			json.Unmarshal([]byte(dataStr), &data)
+			docs = append(docs, map[string]interface{}{"id": rid, "status": status, "data": data, "created_at": createdAt})
+		}
+	}
+	respondJSON(w, 200, map[string]interface{}{"documents": docs, "total": len(docs)})
+}
+
 func main() {
 	port := os.Getenv("PORT")
 
@@ -1161,7 +1252,27 @@ func main() {
 	mux.HandleFunc("/v1/trade/guarantee", permifyAuthzGuard("trade_finance", "guarantee", guaranteeHandler))
 	// W15-G3: backend-missing remediation
 	mux.HandleFunc("/api/v1/", permifyAuthzGuard("trade_finance", "view", apiV1RouterHandler))
+	// W23-FMA2: missing trade-finance routes
+	mux.HandleFunc("/api/v1/trade-finance/", permifyAuthzGuard("trade_finance", "manage", func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v1/trade-finance/")
+		segments := strings.Split(strings.Trim(path, "/"), "/")
+		if len(segments) >= 2 {
+			switch segments[1] {
+			case "amend":
+				amendTradeFinanceHandler(w, r)
+				return
+			case "cancel":
+				cancelTradeFinanceHandler(w, r)
+				return
+			case "documents":
+				tradeFinanceDocumentsHandler(w, r)
+				return
+			}
+		}
+		respondJSON(w, 404, map[string]string{"error": "not found"})
+	}))
 
+	registerMissingRoutes(mux)
 	log.Printf("trade-finance-go listening on port %s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
 	_ = tlsCert

@@ -326,6 +326,25 @@ class Handler(BaseHTTPRequestHandler):
                 out.append(r)
             self._json(200, {"records": out, "total": len(out)})
             return
+        if path.startswith("/api/v1/assessments/"):
+            assessment_id = path.rsplit("/", 1)[-1]
+            row = _query("SELECT * FROM ndpr_assessments WHERE id=%s", (assessment_id,), fetch="one")
+            if row is None:
+                self._json(503, {"error": "database unavailable"})
+                return
+            if not row:
+                self._json(404, {"error": "assessment not found"})
+                return
+            self._json(200, dict(row))
+            return
+        if path == "/api/v1/data-inventory":
+            rows = _query("SELECT * FROM ndpr_data_inventory ORDER BY created_at DESC LIMIT 200")
+            if rows is None:
+                self._json(503, {"error": "database unavailable"})
+                return
+            out = [dict(r) for r in rows]
+            self._json(200, {"records": out, "total": len(out)})
+            return
         self._json(404, {"error": "Not found"})
 
     def do_POST(self):
@@ -339,6 +358,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid json"})
             return
 
+        if path == "/api/v1/assessments":
+            assessment_type = body.get("type", "general")
+            tenant = body.get("tenant_id", "default")
+            row = _query("INSERT INTO ndpr_assessments (type, tenant_id, status, created_at) VALUES (%s, %s, 'pending', NOW()) RETURNING id", (assessment_type, tenant), fetch="one")
+            if row is None:
+                self._json(503, {"error": "database unavailable"})
+                return
+            self._json(201, {"id": row["id"], "type": assessment_type, "status": "pending"})
+            return
         if path == "/v1/ndpr/dsr/submit":
             dsr_type = body.get("type")
             tenant = body.get("tenant_id")

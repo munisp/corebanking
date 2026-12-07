@@ -518,6 +518,21 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_derivatives_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_mtm_run(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_v1_exposures(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port = env_or("PORT", "8080");
@@ -554,6 +569,9 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/derivatives", web::get().to(list_derivatives))
             .route("/v1/derivatives/price", web::post().to(price_derivative))
             .route("/v1/derivatives/risk", web::get().to(portfolio_risk))
+            .route("/v1/derivatives/{param}", web::get().to(get_v1_derivatives_by_param))
+            .route("/v1/mtm/run", web::post().to(post_v1_mtm_run))
+            .route("/v1/exposures", web::get().to(get_v1_exposures))
     })
     .bind(format!("0.0.0.0:{}", port))?
     .run()

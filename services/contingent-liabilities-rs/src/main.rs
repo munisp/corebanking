@@ -379,6 +379,21 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_contingent_liabilities(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_contingent_liabilities(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_v1_contingent_liabilities_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT")
@@ -420,6 +435,9 @@ async fn main() -> std::io::Result<()> {
             .app_data(data.clone())
             .route("/healthz", web::get().to(healthz))
             .route("/v1/contingent-liabilities-rs/list", web::get().to(list_items))
+            .route("/v1/contingent-liabilities", web::get().to(get_v1_contingent_liabilities))
+            .route("/v1/contingent-liabilities", web::post().to(post_v1_contingent_liabilities))
+            .route("/v1/contingent-liabilities/{param}", web::get().to(get_v1_contingent_liabilities_by_param))
     })
     .bind(("0.0.0.0", port))?
     .run()

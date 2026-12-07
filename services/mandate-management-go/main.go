@@ -348,6 +348,7 @@ func main() {
 		jsonResponse(w, 200, map[string]interface{}{"items": items, "total": len(items), "source": "postgres"})
 	}))
 	mux.HandleFunc("/v1/stats", permifyAuthzGuard("mandate_management", "view", func(w http.ResponseWriter, r *http.Request) {
+	registerMissingRoutes(mux)
 		if db == nil {
 			jsonResponse(w, 503, map[string]string{"error": "postgres unavailable — fail-closed"})
 			return

@@ -790,6 +790,11 @@ async fn permify_create_route_guard(
     next.call(req).await.map(|res| res.map_into_boxed_body())
 }
 
+
+async fn get_features(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8214);
@@ -876,6 +881,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/api/v1/service_configs/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
             .route("/api/v1/service_configs/{id}", web::put().to(update_record))
             .route("/api/v1/service_configs/{id}", web::delete().to(delete_record))
+            .route("/features", web::get().to(get_features))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)

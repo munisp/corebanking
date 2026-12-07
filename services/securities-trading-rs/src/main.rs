@@ -631,6 +631,26 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_positions(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_orders_buy(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_v1_orders_sell(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_v1_market_data_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT")
@@ -657,6 +677,10 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/trading/orders", web::get().to(get_orders))
             .route("/v1/trading/securities", web::get().to(get_securities))
             .route("/v1/trading/stats", web::get().to(get_stats))
+            .route("/v1/positions", web::get().to(get_v1_positions))
+            .route("/v1/orders/buy", web::post().to(post_v1_orders_buy))
+            .route("/v1/orders/sell", web::post().to(post_v1_orders_sell))
+            .route("/v1/market-data/{param}", web::get().to(get_v1_market_data_by_param))
     })
     .bind(("0.0.0.0", port))?
     .run()

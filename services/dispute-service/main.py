@@ -791,5 +791,30 @@ async def add_dispute_attachment(
         )
         return {"status": "created", "attachment_id": attachment_id, "url": file_url}
 
+@app.post("/api/v1/disputes/{dispute_id}/escalate")
+async def escalate_dispute(
+    request: Request,
+    dispute_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    permify_authorize(request, "dispute", dispute_id, "escalate")
+    async with db.acquire() as conn:
+        dispute = await conn.fetchrow(
+            "SELECT * FROM disputes WHERE dispute_id = $1 AND tenant_id = $2 AND customer_id = $3",
+            dispute_id, tenant_id, keycloak_id,
+        )
+        if not dispute:
+            raise HTTPException(status_code=404, detail="Dispute not found")
+        if dispute["status"] == "resolved":
+            raise HTTPException(status_code=409, detail="Cannot escalate resolved dispute")
+        await conn.execute(
+            "UPDATE disputes SET status = 'escalated' WHERE dispute_id = $1 AND tenant_id = $2",
+            dispute_id, tenant_id,
+        )
+    return {"status": "escalated", "dispute_id": dispute_id}
+
+
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8019")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))

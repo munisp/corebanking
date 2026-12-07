@@ -216,6 +216,7 @@ func main() {
 	http.HandleFunc("/healthz", healthHandler)
 	http.HandleFunc("/readyz", readyzHandler)
 	http.HandleFunc("/metrics", metricsHandler)
+	registerMissingRoutes(http.DefaultServeMux)
 	http.HandleFunc("/api/debt-collection/config", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"service": "Debt Collection", "port": port, "status": "active"})

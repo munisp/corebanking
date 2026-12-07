@@ -98,7 +98,7 @@ export const bankGuaranteesApi = {
     apiClient.get<BankGuarantee>(`${APISIX.BANK_GUARANTEES}/api/v1/guarantees/${id}`).then((r) => r.data),
 
   issue: (body: Partial<BankGuarantee>) =>
-    apiClient.post<BankGuarantee>(`/agricultural/api/v1/agriculture/insurance/guarantees`, body).then((r) => r.data),
+    apiClient.post<BankGuarantee>(`${APISIX.AGRICULTURE}/api/v1/agriculture/insurance/guarantees`, body).then((r) => r.data),
 
   extend: (id: string, body: { newExpiryDate: string; reason: string }) =>
     apiClient.post(`${APISIX.BANK_GUARANTEES}/api/v1/guarantees/${id}/extend`, body).then((r) => r.data),

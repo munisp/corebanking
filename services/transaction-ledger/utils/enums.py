@@ -17,6 +17,8 @@ class TransactionStatus(enum.Enum):
     FAILED = "failed"
     SUCCESS = "success"
     REVERSED = "reversed"
+    VOIDED = "voided"
+    LOCKED = "locked"
     FRAUD = "fraud"
     # Durable record exists but the GL journal entry could not be posted.
     # A GL posting outbox row is written for retry; the transaction must

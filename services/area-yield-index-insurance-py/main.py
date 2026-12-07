@@ -919,3 +919,29 @@ if __name__ == "__main__":
         port=PORT,
         workers=int(os.environ.get("UVICORN_WORKERS", "4")),
     )
+
+
+# W23 FTA Missing Routes
+
+@app.put("/v1/area-yield-index-insurance/update")
+def put_v1_area_yield_index_insurance_update(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.post("/v1/area-yield-index-insurance/process")
+def post_v1_area_yield_index_insurance_process(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

@@ -245,3 +245,17 @@ async def get_dashboard(
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8022")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# W23 FTA Missing Routes
+
+@app.get("/v1/usage")
+def get_v1_usage(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

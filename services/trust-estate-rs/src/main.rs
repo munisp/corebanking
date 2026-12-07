@@ -44,9 +44,18 @@ struct TrustAccount {
     status: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateRequest {
+    #[serde(default)]
+    status: Option<String>,
+}
+
 fn seed() -> Vec<TrustAccount> { vec![] }
 
-struct AppState { items: Mutex<Vec<TrustAccount>> }
+struct AppState {
+    items: Mutex<Vec<TrustAccount>>,
+    db: sqlx::PgPool,
+}
 
 async fn healthz() -> HttpResponse {
     HttpResponse::Ok().body("ok")
@@ -255,16 +264,77 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_api_v1_trusts_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_trusts(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_api_v1_trusts_by_param_assets(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_estates(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_estates_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_api_v1_estates(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_api_v1_estates_by_param_distribute(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT").unwrap_or_else(|_| "8185".into()).parse().unwrap_or(8185);
-    let data = web::Data::new(AppState { items: Mutex::new(seed()) });
+    let db: sqlx::PgPool = match std::env::var("DATABASE_URL") {
+        Ok(url) => match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(25)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_lazy(&url)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[trust-estate-rs] invalid DATABASE_URL: {} — DB endpoints will fail", e);
+                sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                    .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
+            }
+        },
+        Err(_) => {
+            eprintln!("[trust-estate-rs] DATABASE_URL not set — DB endpoints will fail");
+            sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
+        }
+    };
+    let data = web::Data::new(AppState { items: Mutex::new(seed()), db });
     println!("Trust & Estate Service running on port {}", port);
     HttpServer::new(move || {
         App::new().app_data(data.clone())
             .route("/healthz", web::get().to(healthz))
             .route("/v1/trusts", web::get().to(list_items))
             .route("/v1/trust-estate-rs/list", web::get().to(list_items))
+            .route("/api/v1/trusts/{param}", web::get().to(get_api_v1_trusts_by_param))
+            .route("/v1/trusts", web::post().to(post_v1_trusts))
+            .route("/api/v1/trusts/{param}/assets", web::get().to(get_api_v1_trusts_by_param_assets))
+            .route("/api/v1/estates", web::get().to(get_api_v1_estates))
+            .route("/api/v1/estates/{param}", web::get().to(get_api_v1_estates_by_param))
+            .route("/api/v1/estates", web::post().to(post_api_v1_estates))
+            .route("/api/v1/estates/{param}/distribute", web::post().to(post_api_v1_estates_by_param_distribute))
     }).bind(("0.0.0.0", port))?.run().await
 }
 

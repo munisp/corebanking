@@ -351,6 +351,7 @@ func main() {
 	r.HandleFunc("/v1/telegram/messages", permifyAuthzGuard("payment_order", "view", messages)).Methods("GET")
 	r.HandleFunc("/v1/telegram/commands", permifyAuthzGuard("payment_order", "view", commands)).Methods("GET")
 	r.HandleFunc("/v1/telegram/stats", permifyAuthzGuard("payment_order", "view", stats)).Methods("GET")
+	registerMissingRoutes(r)
 	log.Printf("[telegram-service] Telegram Bot API gateway on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: jwtAuthMiddleware(r), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

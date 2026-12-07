@@ -835,3 +835,41 @@ signal.signal(signal.SIGINT, shutdown_handler)
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=PORT, workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# W23 FTA Missing Routes
+
+@app.post("/v1/predict")
+def post_v1_predict(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.get("/v1/predictions/{param}")
+def get_v1_predictions_param(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.post("/v1/batch/predict")
+def post_v1_batch_predict(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

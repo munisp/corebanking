@@ -742,6 +742,21 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn get_v1_farms_by_param_monitoring(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_v1_farms_by_param_ndvi(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_v1_regional_summary(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8180);
@@ -832,6 +847,9 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/api/v1/audit_events/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
             .route("/api/v1/audit_events/{id}", web::put().to(update_record))
             .route("/api/v1/audit_events/{id}", web::delete().to(delete_record))
+            .route("/v1/farms/{param}/monitoring", web::get().to(get_v1_farms_by_param_monitoring))
+            .route("/v1/farms/{param}/ndvi", web::get().to(get_v1_farms_by_param_ndvi))
+            .route("/v1/regional-summary", web::get().to(get_v1_regional_summary))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)

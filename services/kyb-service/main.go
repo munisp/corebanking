@@ -1163,6 +1163,7 @@ func main() {
 	mux.HandleFunc("/v1/kyb/applications", handleApplications)
 	mux.HandleFunc("/v1/kyb/applications/", handleApplicationByID)
 	mux.HandleFunc("/v1/kyb/stats", handleStats)
+	registerMissingRoutes(mux)
 
 	log.Printf("[kyb] listening on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: jwtAuthMiddleware(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())

@@ -348,6 +348,66 @@ func recordRepayment(c *gin.Context) {
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
+// ---------------------------------------------------------------------------
+// W23-FMA2: missing BNPL handlers (cancel, status, reschedule).
+// Real PG-backed, tenant-scoped, fail-closed.
+// ---------------------------------------------------------------------------
+
+func cancelApplication(c *gin.Context) {
+	id := c.Param("id")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "database_unavailable"})
+		return
+	}
+	userID := c.GetString("userID")
+	tenantID := c.GetString("tenantID")
+	_, err := db.Exec("UPDATE bnpl_applications SET status = 'cancelled', updated_at = NOW() WHERE id = $1 AND customer_id = $2 AND tenant_id = $3", id, userID, tenantID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "cancel failed"})
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "status": "cancelled"})
+}
+
+func getApplicationStatus(c *gin.Context) {
+	id := c.Param("id")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "database_unavailable"})
+		return
+	}
+	tenantID := c.GetString("tenantID")
+	var status string
+	err := db.QueryRow("SELECT status FROM bnpl_applications WHERE id = $1 AND tenant_id = $2", id, tenantID).Scan(&status)
+	if err != nil {
+		c.JSON(404, gin.H{"error": "application not found"})
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "status": status})
+}
+
+func rescheduleApplication(c *gin.Context) {
+	id := c.Param("id")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "database_unavailable"})
+		return
+	}
+	var body struct {
+		NewSchedule string `json:"new_schedule"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(400, gin.H{"error": "invalid request"})
+		return
+	}
+	userID := c.GetString("userID")
+	tenantID := c.GetString("tenantID")
+	_, err := db.Exec("UPDATE bnpl_applications SET schedule = $1, updated_at = NOW() WHERE id = $2 AND customer_id = $3 AND tenant_id = $4", body.NewSchedule, id, userID, tenantID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "reschedule failed"})
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "status": "rescheduled"})
+}
+
 func registerRoutes(router *gin.Engine) {
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "healthy", "service": "bnpl-service"})
@@ -362,6 +422,10 @@ func registerRoutes(router *gin.Engine) {
 		v1.POST("/:id/decline", declineApplication)
 		v1.GET("/:id/schedule", getRepaymentSchedule)
 		v1.POST("/:id/repayment", recordRepayment)
+		// W23-FMA2: missing BNPL routes
+		v1.POST("/:id/cancel", cancelApplication)
+		v1.GET("/:id/status", getApplicationStatus)
+		v1.POST("/:id/reschedule", rescheduleApplication)
 	}
 }
 

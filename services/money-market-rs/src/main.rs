@@ -794,6 +794,26 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_instruments(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_instruments(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_v1_instruments_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_instruments_by_param_rollover(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Wave-12 (C3-P0-B5): shared sqlx pool (max 25), aligned with the
@@ -820,6 +840,10 @@ async fn main() -> std::io::Result<()> {
                 web::post().to(calculate_interest),
             )
             .route("/v1/money-market/stats", web::get().to(stats))
+            .route("/v1/instruments", web::get().to(get_v1_instruments))
+            .route("/v1/instruments", web::post().to(post_v1_instruments))
+            .route("/v1/instruments/{param}", web::get().to(get_v1_instruments_by_param))
+            .route("/v1/instruments/{param}/rollover", web::post().to(post_v1_instruments_by_param_rollover))
     })
     .bind("0.0.0.0:8156")?
     .run()

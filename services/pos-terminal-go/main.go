@@ -499,6 +499,7 @@ func main() {
 
 	// Stats endpoint
 	mux.HandleFunc("/v1/pos/stats", func(w http.ResponseWriter, _ *http.Request) {
+	registerMissingRoutes(mux)
 		mu.Lock()
 
 		byCategory := map[string]int{}

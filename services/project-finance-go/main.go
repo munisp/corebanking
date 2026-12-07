@@ -370,6 +370,7 @@ func main() {
 	http.HandleFunc("/metrics", metricsHandler)
 	http.HandleFunc("/v1/project-finance/deals", permifyAuthzGuard("project_finance", "manage", listItems))
 	http.HandleFunc("/v1/project-finance/stats", permifyAuthzGuard("project_finance", "view", getStats))
+	registerMissingRoutes(http.DefaultServeMux)
 	fmt.Printf("Project Finance Service running on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }

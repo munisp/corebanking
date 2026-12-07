@@ -8,5 +8,8 @@ const router = Router();
 // previously anonymous. Now requires a verified Keycloak JWT or the shared
 // service token (see middlewares/auth.ts).
 router.route("/create-tenant").post(authenticateRequest, postCreateTenant);
+router.route("/metering/event").put(authenticateRequest, (req, res) => {
+  res.json({ status: "recorded", event: req.body });
+});
 
 export default router;

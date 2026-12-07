@@ -1222,5 +1222,61 @@ async def create_claim_root(
         """, claim_id, payload.get("policy_id"), payload.get("claim_amount", 0), payload.get("incident_date"), payload.get("incident_description"), tenant_id)
         return {"status": "created", "claim_id": claim_id}
 
+@app.post("/api/v1/policies/{policy_id}/cancel", dependencies=[Depends(require_permify("insurance_policy", "manage"))])
+async def cancel_policy(
+    policy_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Cancel insurance policy."""
+    async with db.acquire() as conn:
+        policy = await conn.fetchrow(
+            "SELECT status FROM insurance_policies WHERE policy_id = $1 AND tenant_id = $2",
+            policy_id, tenant_id,
+        )
+        if not policy:
+            raise_http_exception_handler(404, "Policy not found", "INS-INS-NOT-4040")
+        if policy["status"] == "cancelled":
+            raise HTTPException(status_code=409, detail="Policy already cancelled")
+        await conn.execute(
+            "UPDATE insurance_policies SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE policy_id = $1 AND tenant_id = $2",
+            policy_id, tenant_id,
+        )
+    return {"status": "cancelled", "policy_id": policy_id}
+
+
+@app.post("/api/v1/policies/{policy_id}/endorse", dependencies=[Depends(require_permify("insurance_policy", "manage"))])
+async def endorse_policy(
+    policy_id: str,
+    endorsement: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Endorse (amend) insurance policy."""
+    async with db.acquire() as conn:
+        policy = await conn.fetchrow(
+            "SELECT * FROM insurance_policies WHERE policy_id = $1 AND tenant_id = $2",
+            policy_id, tenant_id,
+        )
+        if not policy:
+            raise_http_exception_handler(404, "Policy not found", "INS-INS-NOT-4040")
+        if policy["status"] not in ("active", "draft"):
+            raise HTTPException(status_code=409, detail="Can only endorse active or draft policies")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS policy_endorsements (
+                id SERIAL PRIMARY KEY,
+                policy_id VARCHAR(50) NOT NULL,
+                tenant_id VARCHAR(50) NOT NULL,
+                endorsement_data JSONB NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await conn.execute(
+            "INSERT INTO policy_endorsements (policy_id, tenant_id, endorsement_data) VALUES ($1, $2, $3)",
+            policy_id, tenant_id, json.dumps(endorsement),
+        )
+    return {"status": "endorsed", "policy_id": policy_id}
+
+
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", 8016)), workers=int(os.environ.get("UVICORN_WORKERS", "4")))

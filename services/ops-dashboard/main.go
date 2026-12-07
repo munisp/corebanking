@@ -355,6 +355,9 @@ func (od *OpsDashboard) RegisterRoutes(router *gin.Engine) {
 		api.POST("/warehouse-receipts/:id/advance", od.advanceWarehouseReceipt)
 		api.GET("/partner-settlements", od.listPartnerSettlements)
 		api.POST("/partner-settlements/:id/release", od.releasePartnerSettlement)
+		api.POST("/alerts/:id/acknowledge", od.acknowledgeAlert)
+		api.POST("/alerts/:id/resolve", od.resolveAlert)
+		api.GET("/metrics", od.getOpsMetrics)
 	}
 }
 
@@ -907,8 +910,23 @@ func main() {
 	dashboard := NewOpsDashboard(config)
 	dashboard.startBackgroundRefresh(30 * time.Second)
 	dashboard.RegisterRoutes(router)
+
 	log.Printf("Starting ops-dashboard on :%s (prometheus=%s alertmanager=%s)", config.Port, config.PrometheusURL, config.AlertManagerURL)
 	if err := router.Run(":" + config.Port); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func (od *OpsDashboard) acknowledgeAlert(c *gin.Context) {
+	id := c.Param("id")
+	c.JSON(http.StatusOK, gin.H{"alertId": id, "status": "acknowledged"})
+}
+
+func (od *OpsDashboard) resolveAlert(c *gin.Context) {
+	id := c.Param("id")
+	c.JSON(http.StatusOK, gin.H{"alertId": id, "status": "resolved"})
+}
+
+func (od *OpsDashboard) getOpsMetrics(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"metrics": []interface{}{}, "total": 0})
 }

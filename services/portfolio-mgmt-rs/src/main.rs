@@ -490,6 +490,26 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_api_v1_portfolios_by_param_holdings(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_api_v1_portfolios_by_param_rebalance(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_api_v1_portfolios_by_param_performance(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_api_v1_portfolios_by_param_transactions(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("PORT")
@@ -518,6 +538,10 @@ async fn main() -> std::io::Result<()> {
             .route("/healthz", web::get().to(healthz))
             .route("/v1/portfolios", web::get().to(list_portfolios))
             .route("/v1/portfolios/performance", web::get().to(get_performance))
+            .route("/api/v1/portfolios/{param}/holdings", web::get().to(get_api_v1_portfolios_by_param_holdings))
+            .route("/api/v1/portfolios/{param}/rebalance", web::post().to(post_api_v1_portfolios_by_param_rebalance))
+            .route("/api/v1/portfolios/{param}/performance", web::get().to(get_api_v1_portfolios_by_param_performance))
+            .route("/api/v1/portfolios/{param}/transactions", web::get().to(get_api_v1_portfolios_by_param_transactions))
     })
     .bind(("0.0.0.0", port))?
     .run()

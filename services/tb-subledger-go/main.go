@@ -522,6 +522,7 @@ func main() {
 	mux.HandleFunc("/v1/tb-subledger/assign", permifyAuthzGuard("ledger", "assign", assignAccountHandler))
 	mux.HandleFunc("/v1/tb-subledger/trial-balance", productTrialBalanceHandler)
 	mux.HandleFunc("/healthz", healthHandler)
+	registerMissingRoutes(mux)
 
 	port := os.Getenv("PORT")
 	if port == "" {

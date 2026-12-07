@@ -872,6 +872,7 @@ func main() {
 	mux.HandleFunc("/v1/tb-multicurrency/netting", nettingReportHandler)
 	mux.HandleFunc("/v1/tb-multicurrency/ledgers", ledgersHandler)
 	mux.HandleFunc("/healthz", healthHandler)
+	registerMissingRoutes(mux)
 
 	port := os.Getenv("PORT")
 	if port == "" {

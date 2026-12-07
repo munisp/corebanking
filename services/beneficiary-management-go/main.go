@@ -340,6 +340,7 @@ func main() {
 	mux.HandleFunc("/v1/beneficiaries/favorite", permifyAuthzGuard("beneficiary_management", "favorite", handleToggleFavorite))
 	mux.HandleFunc("/v1/beneficiaries/banks", permifyAuthzGuard("beneficiary_management", "manage", handleBankDirectory))
 	mux.HandleFunc("/v1/beneficiaries/limits", permifyAuthzGuard("beneficiary_management", "manage", handleSetLimits))
+	registerMissingRoutes(mux)
 
 	handler := corsMiddleware(mux)
 	log.Printf("Beneficiary Management Service starting on :%s", port)

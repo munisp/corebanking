@@ -1438,6 +1438,7 @@ func main() {
 	mux.HandleFunc("/readyz", readyzHandler)
 	mux.HandleFunc("/livez", livezHandler)
 	mux.HandleFunc("/metrics", metricsHandler)
+	registerMissingRoutes(mux)
 	registerRoutes(mux)
 
 	// CP-12/T33: START the compliance screening verdict consumer. Previously

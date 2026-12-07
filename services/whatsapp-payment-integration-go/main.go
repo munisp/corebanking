@@ -1483,6 +1483,7 @@ func main() {
 	mux.Handle("/v1/alerts", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("payment_order", "view", http.HandlerFunc(alertsHandler))))
 	mux.Handle("/v1/degradation", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("payment_order", "view", http.HandlerFunc(degradationStatusHandler))))
 	mux.HandleFunc("/healthz", handleHealthz)
+	registerMissingRoutes(mux)
 	mux.Handle("/v1/whatsapp-payment-integration/list", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("payment_order", "view", http.HandlerFunc(handleList))))
 	mux.Handle("/v1/whatsapp-payment-integration/create", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("payment_order", "create", http.HandlerFunc(handleCreate))))
 	mux.Handle("/v1/whatsapp-payment-integration/update", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("payment_order", "update", http.HandlerFunc(handleUpdate))))

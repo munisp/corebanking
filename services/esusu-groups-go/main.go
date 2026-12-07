@@ -1411,6 +1411,7 @@ func main() {
 	mux.Handle("/v1/alerts", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(alertsHandler)))
 	mux.Handle("/v1/degradation", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(degradationStatusHandler)))
 	mux.HandleFunc("/healthz", healthHandler)
+	registerMissingRoutes(mux)
 	mux.Handle("/api/list", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(listHandler)))
 	mux.Handle("/api/stats", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(statsHandler)))
 	mux.Handle("/api/get", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(getByIdHandler)))

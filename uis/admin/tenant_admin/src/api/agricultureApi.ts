@@ -196,7 +196,7 @@ export const livestockFinanceApi = {
     apiClient.get<LivestockLoan>(`/agricultural/api/v1/agriculture/loans/${id}`).then((r) => r.data),
 
   create: (body: Partial<LivestockLoan>) =>
-    apiClient.post<LivestockLoan>(`/agricultural/api/v1/agriculture/loans`, body).then((r) => r.data),
+    apiClient.post<LivestockLoan>(`${APISIX.AGRICULTURE}/api/v1/agriculture/loans`, body).then((r) => r.data),
 
   approveLoan: (id: string) =>
     apiClient.post(`/agricultural/api/v1/agriculture/loans/${id}/approve`, {}).then((r) => r.data),
@@ -229,7 +229,7 @@ export const livestockMgmtApi = {
     apiClient.get<LivestockRecord>(`/agricultural/api/v1/agriculture/livestock/${id}`).then((r) => r.data),
 
   register: (body: Partial<LivestockRecord>) =>
-    apiClient.post<LivestockRecord>(`/agricultural/api/v1/agriculture/livestock`, body).then((r) => r.data),
+    apiClient.post<LivestockRecord>(`${APISIX.AGRICULTURE}/api/v1/agriculture/livestock`, body).then((r) => r.data),
 
   updateHealthStatus: (id: string, status: string, notes?: string) =>
     apiClient.patch(`${APISIX.LIVESTOCK_MGMT}/v1/livestock/${id}/health`, { status, notes }).then((r) => r.data),

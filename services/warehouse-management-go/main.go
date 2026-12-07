@@ -268,6 +268,7 @@ func main() {
 	http.HandleFunc("/v1/warehouse-management/list", handleList)
 	http.HandleFunc("/v1/warehouse-management/create", handleCreate)
 	http.HandleFunc("/v1/warehouse-management/stats", handleStats)
+	registerMissingRoutes(http.DefaultServeMux)
 	log.Printf("Warehouse Management Service (Go) on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

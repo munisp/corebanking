@@ -18,7 +18,7 @@ class UserService {
   // Matches web app: ${AppConfig.userEndpoint}/user?keycloak_id=${keycloakId}
   Future<User?> getCurrentUser(String keycloakId) async {
     try {
-      final response = await _apiService.get('${AppConfig.userEndpoint}/user?keycloak_id=$keycloakId');
+      final response = await _apiService.get('${AppConfig.userEndpoint}?keycloak_id=$keycloakId');
 
       if (response.statusCode == 200) {
         final user = User.fromJson(response.data['user']);
@@ -104,7 +104,7 @@ class UserService {
   // Get user profile
   // Matches web app: ${AppConfig.userEndpoint}/user?keycloak_id=${keycloakId}
   Future<User> getUserProfile(String keycloakId) async {
-    final response = await _apiService.get('${AppConfig.userEndpoint}/user?keycloak_id=$keycloakId');
+    final response = await _apiService.get('${AppConfig.userEndpoint}?keycloak_id=$keycloakId');
 
     // Fetch and store account data
         try {
@@ -179,7 +179,7 @@ class UserService {
     // backend handler created at auth-service /auth/user (api/v1/auth.py),
     // gateway strips the first /auth segment → double-prefix convention.
     final response = await _apiService.put(
-      '${AppConfig.authEndpoint}/auth/user?keycloak_id=$keycloakId',
+      '${AppConfig.authEndpoint}/user?keycloak_id=$keycloakId',
       data: data,
     );
 
@@ -208,7 +208,7 @@ class UserService {
     String? uin,
   }) async {
     final response = await _apiService.post(
-      '${AppConfig.userEndpoint}/user',
+      '${AppConfig.userEndpoint}',
       data: {
         'email': email,
         'password': password,

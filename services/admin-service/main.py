@@ -362,3 +362,18 @@ async def startup_event():
         logger.warning(f"create_all on startup failed: {e}")
     run_migrations()
     logger.info("🚀 Admin Service is running..")
+
+
+# W23 FTA Missing Routes
+
+@app.get("/admin")
+def get_admin(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

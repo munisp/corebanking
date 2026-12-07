@@ -1143,6 +1143,7 @@ func main() {
 	mux.HandleFunc("/v1/eod/pipeline", permifyAuthzGuard("eod_processor", "pipeline", handlePipeline))
 	mux.HandleFunc("/v1/eod/runs", permifyAuthzGuard("eod_processor", "manage", handleListRuns))
 	mux.HandleFunc("/v1/eod/runs/", permifyAuthzGuard("eod_processor", "manage", func(w http.ResponseWriter, r *http.Request) {
+	registerMissingRoutes(mux)
 		runIDStr := strings.TrimPrefix(r.URL.Path, "/v1/eod/runs/")
 		if runIDStr == "" {
 			handleListRuns(w, r)

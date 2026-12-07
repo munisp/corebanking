@@ -122,6 +122,7 @@ func (s *ChatbotServer) setupRoutes() {
 	api.Handle("/chatbot/webhook/whatsapp", webhookAuthMiddleware(http.HandlerFunc(s.whatsappWebhookHandler))).Methods("POST")
 	api.Handle("/chatbot/webhook/telegram", webhookAuthMiddleware(http.HandlerFunc(s.telegramWebhookHandler))).Methods("POST")
 	api.Handle("/chatbot/webhook/facebook", webhookAuthMiddleware(http.HandlerFunc(s.facebookWebhookHandler))).Methods("POST")
+	registerMissingRoutes(s.router)
 }
 
 func (s *ChatbotServer) healthHandler(w http.ResponseWriter, r *http.Request) {

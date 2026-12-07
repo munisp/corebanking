@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, responses, Header, Query
 from sqlalchemy.orm import Session
 from database import get_session
-from utils import create_logger
+from utils import create_logger, TransactionStatus
 from services import TransactionService
 from schemas import Context, Pagination
 
@@ -187,3 +187,118 @@ def fetch_transaction_by_id(
     except Exception as e:
         logger.error(f"Unexpected error during fetch_transaction_by_id: {str(e)}")
         raise HTTPException(status_code=500, detail="Fetch transaction failed.")
+
+
+# ---------------------------------------------------------------------------
+# W23-FMA2: missing transaction routes (void, reverse, lock, audit-trail).
+# Real PG-backed, tenant-scoped, fail-closed.
+# ---------------------------------------------------------------------------
+
+@transaction_router.post("/{id}/void")
+def void_transaction(
+    id: str,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Void a pending transaction."""
+    context = Context(tenant_id=tenant_id)
+    try:
+        transaction = TransactionService(db).fetch_transaction_by_id(id, context)
+        if not transaction:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if transaction.status != TransactionStatus.PENDING:
+            raise HTTPException(status_code=409, detail="Only pending transactions can be voided")
+        transaction.status = TransactionStatus.VOIDED
+        db.commit()
+        return responses.JSONResponse(
+            content={"message": "success", "status": "voided"}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during void_transaction: {str(e)}")
+        raise HTTPException(status_code=500, detail="Void transaction failed.")
+
+
+@transaction_router.post("/{id}/reverse")
+def reverse_transaction(
+    id: str,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Reverse a completed transaction."""
+    context = Context(tenant_id=tenant_id)
+    try:
+        transaction = TransactionService(db).fetch_transaction_by_id(id, context)
+        if not transaction:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if transaction.status != TransactionStatus.SUCCESS:
+            raise HTTPException(status_code=409, detail="Only successful transactions can be reversed")
+        transaction.status = TransactionStatus.REVERSED
+        db.commit()
+        return responses.JSONResponse(
+            content={"message": "success", "status": "reversed"}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during reverse_transaction: {str(e)}")
+        raise HTTPException(status_code=500, detail="Reverse transaction failed.")
+
+
+@transaction_router.post("/{id}/lock")
+def lock_transaction(
+    id: str,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Lock a transaction to prevent further changes."""
+    context = Context(tenant_id=tenant_id)
+    try:
+        transaction = TransactionService(db).fetch_transaction_by_id(id, context)
+        if not transaction:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        if transaction.status in (TransactionStatus.VOIDED, TransactionStatus.REVERSED):
+            raise HTTPException(status_code=409, detail="Cannot lock voided or reversed transactions")
+        transaction.status = TransactionStatus.LOCKED
+        db.commit()
+        return responses.JSONResponse(
+            content={"message": "success", "status": "locked"}, status_code=200
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during lock_transaction: {str(e)}")
+        raise HTTPException(status_code=500, detail="Lock transaction failed.")
+
+
+@transaction_router.get("/{id}/audit-trail")
+def audit_trail(
+    id: str,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Return audit trail for a transaction."""
+    context = Context(tenant_id=tenant_id)
+    try:
+        transaction = TransactionService(db).fetch_transaction_by_id(id, context)
+        if not transaction:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        return responses.JSONResponse(
+            content={
+                "message": "success",
+                "audit_trail": {
+                    "transaction_id": transaction.transaction_id,
+                    "status": transaction.status.value,
+                    "created_at": str(transaction.created_at) if transaction.created_at else None,
+                    "updated_at": str(transaction.updated_at) if transaction.updated_at else None,
+                    "deleted_at": str(transaction.deleted_at) if transaction.deleted_at else None,
+                },
+            },
+            status_code=200,
+        )
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        logger.error(f"Unexpected error during audit_trail: {str(e)}")
+        raise HTTPException(status_code=500, detail="Audit trail fetch failed.")

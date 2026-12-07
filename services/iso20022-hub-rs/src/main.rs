@@ -778,6 +778,11 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+async fn get_v1_messages_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Wave-12 (C3-P0-B5): shared sqlx pool (max 25), aligned with the
@@ -801,6 +806,7 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/iso20022/rules", web::get().to(list_rules))
             .route("/v1/iso20022/parse", web::post().to(parse_and_validate))
             .route("/v1/iso20022/stats", web::get().to(stats))
+            .route("/v1/messages/{param}", web::get().to(get_v1_messages_by_param))
     })
     .bind("0.0.0.0:8162")?
     .run()

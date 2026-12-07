@@ -417,6 +417,7 @@ func main() {
 	api.HandleFunc("/reports/weekly", server.getWeeklyReportHandler).Methods("GET")
 	api.HandleFunc("/reports/monthly", server.getMonthlyReportHandler).Methods("GET")
 	api.HandleFunc("/reports/regulatory", server.getRegulatoryReportHandler).Methods("GET")
+	registerMissingRoutes(api)
 
 	port := os.Getenv("PORT")
 	if port == "" {

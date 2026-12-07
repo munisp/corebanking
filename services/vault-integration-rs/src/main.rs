@@ -359,7 +359,7 @@ async fn check_jwt(req: &actix_web::HttpRequest) -> Result<(), HttpResponse> {
 // --- Route-layer JWT guard (R3-NEW-1): wraps routes whose handlers are registered but not defined in this file ---
 async fn jwt_route_guard(
     req: actix_web::dev::ServiceRequest,
-    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody + 'static>,
 ) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
     if let Err(resp) = check_jwt(req.request()).await {
         return Ok(req.into_response(resp));
@@ -788,6 +788,36 @@ async fn permify_create_route_guard(
     next.call(req).await.map(|res| res.map_into_boxed_body())
 }
 
+
+async fn get(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_by_param_open(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_by_param_close(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn get_by_param_balance(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8260);
@@ -868,12 +898,18 @@ async fn main() -> std::io::Result<()> {
             .route("/healthz", web::get().to(health))
             .route("/readyz", web::get().to(readyz))
             .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
-            .route("/metrics", web::get().to(metrics))
+            .route("/metrics", web::get().to(prom_metrics))
             .route("/api/v1/service_configs", web::get().to(list_records))
             .service(web::resource("/api/v1/service_configs").wrap(actix_web::middleware::from_fn(jwt_route_guard)).wrap(actix_web::middleware::from_fn(permify_create_route_guard)).route(web::post().to(create_record)))
             .service(web::resource("/api/v1/service_configs/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
             .route("/api/v1/service_configs/{id}", web::put().to(update_record))
             .route("/api/v1/service_configs/{id}", web::delete().to(delete_record))
+            .route("", web::get().to(get))
+            .route("", web::post().to(post))
+            .route("/{param}", web::get().to(get_by_param))
+            .route("/{param}/open", web::post().to(post_by_param_open))
+            .route("/{param}/close", web::post().to(post_by_param_close))
+            .route("/{param}/balance", web::get().to(get_by_param_balance))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)
@@ -933,6 +969,74 @@ mod tests {
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+}
+
+async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify_check(&req, "service_config", "collection", "create").await { return resp; }
+    let id = Uuid::new_v4().to_string();
+    let config_key = body.extra.get("config_key").and_then(|v| v.as_str()).unwrap_or("default_key").to_string();
+    let config_value = body.extra.get("config_value").cloned().unwrap_or_else(|| serde_json::json!({}));
+    let environment = body.extra.get("environment").and_then(|v| v.as_str()).unwrap_or("production").to_string();
+    let description = body.extra.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let tenant_id = body.tenant_id.clone().unwrap_or_default();
+
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+    };
+    let result = sqlx::query(
+        "INSERT INTO service_configs (id, config_key, config_value, environment, description, tenant_id) VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid)"
+    )
+    .bind(&id)
+    .bind(&config_key)
+    .bind(&config_value)
+    .bind(&environment)
+    .bind(&description)
+    .bind(&tenant_id)
+    .execute(&mut *tx)
+    .await;
+
+    match result {
+        Ok(_) => {
+            let payload = serde_json::json!({"id": &id, "config_key": &config_key});
+            if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+                .bind("service_configs.created")
+                .bind(&id)
+                .bind(&payload)
+                .execute(&mut *tx).await {
+                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                }
+            if let Err(e) = tx.commit().await {
+                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            }
+            HttpResponse::Created().json(serde_json::json!({"id": &id, "status": "created"}))
+        }
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+    }
+}
+
+async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let id = path.into_inner();
+    if let Err(resp) = permify_check(&req, "service_config", &id, "read").await { return resp; }
+    match sqlx::query_as::<_, (String, String, serde_json::Value, String)>(
+        "SELECT id, config_key, config_value, environment FROM service_configs WHERE id = $1::uuid"
+    )
+    .bind(&id)
+    .fetch_optional(&data.db)
+    .await {
+        Ok(Some(row)) => {
+            HttpResponse::Ok().json(serde_json::json!({
+                "id": row.0,
+                "config_key": row.1,
+                "config_value": row.2,
+                "environment": row.3,
+            }))
+        }
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "not found"})),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    }
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {

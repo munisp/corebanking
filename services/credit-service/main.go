@@ -1114,6 +1114,7 @@ func main() {
 	r.HandleFunc("/v1/banking-clearing-ops/instructions", permifyAuthzGuard("credit_service", "view", srv.clearingInstructionsHandler)).Methods("GET", "OPTIONS")
 	r.HandleFunc("/v1/banking-clearing-ops/instructions", permifyAuthzGuard("credit_service", "create", srv.clearingCreateHandler)).Methods("POST")
 	r.HandleFunc("/v1/banking-clearing-ops/stats", permifyAuthzGuard("credit_service", "view", srv.clearingStatsHandler)).Methods("GET", "OPTIONS")
+	registerMissingRoutes(r)
 
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

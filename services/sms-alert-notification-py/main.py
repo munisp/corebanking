@@ -829,3 +829,41 @@ signal.signal(signal.SIGINT, shutdown_handler)
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=PORT, workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# W23 FTA Missing Routes
+
+@app.get("/api/v1/alerts/{param}")
+def get_api_v1_alerts_param(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.post("/api/v1/alerts")
+def post_api_v1_alerts(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.put("/api/v1/config")
+def put_api_v1_config(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

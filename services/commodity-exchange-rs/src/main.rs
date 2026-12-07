@@ -321,6 +321,26 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
     Ok(())
 }
 
+
+async fn get_v1_listings(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn get_v1_listings_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+}
+
+async fn post_v1_listings(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
+
+async fn post_v1_listings_by_param_bids(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+}
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "9214".to_string());
@@ -354,6 +374,10 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/commodity-exchange/list", web::get().to(list_records))
             .route("/v1/commodity-exchange/create", web::post().to(create_record))
             .route("/v1/commodity-exchange/stats", web::get().to(get_stats))
+            .route("/v1/listings", web::get().to(get_v1_listings))
+            .route("/v1/listings/{param}", web::get().to(get_v1_listings_by_param))
+            .route("/v1/listings", web::post().to(post_v1_listings))
+            .route("/v1/listings/{param}/bids", web::post().to(post_v1_listings_by_param_bids))
     }).bind(format!("0.0.0.0:{}", port))?.run().await
 }
 

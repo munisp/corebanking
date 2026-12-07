@@ -397,6 +397,7 @@ func main() {
 	api.HandleFunc("/dashboard/summary", server.getDashboardSummaryHandler).Methods("GET")
 	api.HandleFunc("/dashboard/alerts", server.getAlertsHandler).Methods("GET")
 	api.HandleFunc("/dashboard/tasks", server.getTasksHandler).Methods("GET")
+	registerMissingRoutes(api)
 
 	port := os.Getenv("PORT")
 	if port == "" {

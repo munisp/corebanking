@@ -485,6 +485,7 @@ func main() {
 	})
 
 	mux.HandleFunc("/v1/fraud/stats", func(w http.ResponseWriter, _ *http.Request) {
+	registerMissingRoutes(mux)
 		respondJSON(w, 200, map[string]interface{}{
 			"scoredToday":      128400,
 			"blockedToday":     43,

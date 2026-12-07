@@ -1607,6 +1607,7 @@ func main() {
 	mux.Handle("/v1/api-marketplace/list", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "view", http.HandlerFunc(handleList))))
 	mux.Handle("/v1/api-marketplace/create", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "create", http.HandlerFunc(handleCreate))))
 	mux.Handle("/v1/api-marketplace/update", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "update", http.HandlerFunc(handleUpdate))))
+	registerMissingRoutes(mux)
 	mux.Handle("/v1/api-marketplace/process", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "process", http.HandlerFunc(handleProcess))))
 	mux.Handle("/v1/api-marketplace/audit", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "view", http.HandlerFunc(handleAudit))))
 	mux.Handle("/v1/api-marketplace/stats", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("api_marketplace", "view", http.HandlerFunc(handleStats))))

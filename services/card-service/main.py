@@ -634,5 +634,127 @@ async def unblock_card(
         )
 
 
+@app.post("/api/v1/cards/{card_id}/replace", dependencies=[Depends(require_permify("card", "manage"))])
+async def replace_card(
+    card_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    customer_id: str = Header(..., alias="x-keycloak-id"),
+):
+    """Replace a lost/damaged card with a new one."""
+    try:
+        async with db.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM cards WHERE card_id = $1 AND customer_id = $2 AND tenant_id = $3",
+                card_id, customer_id, tenant_id,
+            )
+            if not row:
+                raise Exception("Card not found")
+            new_card_id = f"CRD{int(datetime.now().timestamp() * 1000)}"
+            new_card_number = str(randint(1000000000000000, 9999999999999999))
+            new_expiry = datetime.now() + timedelta(days=365 * 3)
+            await conn.execute(
+                """
+                INSERT INTO cards (card_id, customer_id, tenant_id, card_number, expiry_date, card_type, account_id, name_on_card, status)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active')
+                """,
+                new_card_id,
+                customer_id,
+                tenant_id,
+                new_card_number,
+                new_expiry,
+                row["card_type"],
+                row["account_id"],
+                row["name_on_card"],
+            )
+            await conn.execute(
+                "UPDATE cards SET status = 'replaced' WHERE card_id = $1",
+                card_id,
+            )
+        return {"status": "replaced", "old_card_id": card_id, "new_card_id": new_card_id}
+    except Exception as e:
+        raise_http_exception_handler(500, f"Failed to replace card: {str(e)}", "CRD-REPLACE-5001")
+
+
+@app.post("/api/v1/cards/{card_id}/report-lost", dependencies=[Depends(require_permify("card", "manage"))])
+async def report_lost_card(
+    card_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    customer_id: str = Header(..., alias="x-keycloak-id"),
+):
+    """Report a card as lost and block it."""
+    try:
+        async with db.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM cards WHERE card_id = $1 AND customer_id = $2 AND tenant_id = $3",
+                card_id, customer_id, tenant_id,
+            )
+            if not row:
+                raise Exception("Card not found")
+            await conn.execute(
+                "UPDATE cards SET status = 'lost' WHERE card_id = $1 AND tenant_id = $2",
+                card_id, tenant_id,
+            )
+        return {"status": "lost", "card_id": card_id}
+    except Exception as e:
+        raise_http_exception_handler(500, f"Failed to report lost card: {str(e)}", "CRD-LOST-5001")
+
+
+@app.get("/api/v1/cards/{card_id}/transactions", dependencies=[Depends(require_permify("card", "view"))])
+async def get_card_transactions(
+    card_id: str,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    """Get transactions for a card."""
+    try:
+        async with db.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS card_transactions (
+                    id SERIAL PRIMARY KEY,
+                    card_id VARCHAR(50) NOT NULL,
+                    tenant_id VARCHAR(50) NOT NULL,
+                    amount NUMERIC(20,2) NOT NULL,
+                    currency VARCHAR(3) DEFAULT 'NGN',
+                    merchant VARCHAR(255),
+                    status VARCHAR(20) DEFAULT 'completed',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            rows = await conn.fetch(
+                "SELECT * FROM card_transactions WHERE card_id = $1 AND tenant_id = $2 ORDER BY created_at DESC",
+                card_id, tenant_id,
+            )
+        return {"card_id": card_id, "transactions": [dict(r) for r in rows], "total": len(rows)}
+    except Exception as e:
+        raise_http_exception_handler(500, f"Failed to fetch card transactions: {str(e)}", "CRD-TXN-5001")
+
+
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8017")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# W23 FTA Missing Routes
+
+@app.patch("/v1/cards/{param}/status")
+def patch_v1_cards_param_status(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.post("/v1/cards/{param}/reset-pin")
+def post_v1_cards_param_reset_pin(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

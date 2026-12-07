@@ -1,3 +1,4 @@
+import uuid
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 import atexit
@@ -186,6 +187,7 @@ def validate_jwt(headers):
 import inspect as _jwt_inspect
 from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddleware
 from starlette.responses import JSONResponse as _JWTJSONResponse
+from sqlalchemy import text
 
 # Probe endpoints are exempt; everything else requires a verifiable Bearer JWT.
 _JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
@@ -322,3 +324,75 @@ async def delete_user(
         if result == "DELETE 0":
             raise HTTPException(status_code=404, detail="User not found")
         return {"status": "deleted", "keycloak_id": keycloak_id}
+
+
+# W23 FTA Missing Routes (UPGRADED)
+
+@app.get("/user")
+def get_user(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS user_records (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, username VARCHAR, email VARCHAR, status VARCHAR DEFAULT 'active', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""SELECT id, tenant_id, username, email, status, created_at FROM user_records WHERE tenant_id = :tenant_id ORDER BY created_at DESC LIMIT 50"""), {"tenant_id": x_tenant_id})
+            rows = result.fetchall()
+            items = [{"id": str(r[0]), "tenant_id": r[1], "username": r[2], "email": r[3], "status": r[4], "created_at": str(r[5])} for r in rows]
+            return {"status": "ok", "items": items, "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/v1/users/{param}")
+def get_v1_users_param(param: str, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS user_records (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, username VARCHAR, email VARCHAR, status VARCHAR DEFAULT 'active', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""SELECT id, tenant_id, username, email, status, created_at FROM user_records WHERE id = :id AND tenant_id = :tenant_id"""), {"id": param, "tenant_id": x_tenant_id})
+            row = result.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not found")
+            return {"status": "ok", "id": str(row[0]), "tenant_id": row[1], "username": row[2], "email": row[3], "status": row[4], "created_at": str(row[5])}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.put("/v1/users/{param}")
+def put_v1_users_param(param: str, body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS user_records (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, username VARCHAR, email VARCHAR, status VARCHAR DEFAULT 'active', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""UPDATE user_records SET username = :username, email = :email, status = :status WHERE id = :id AND tenant_id = :tenant_id RETURNING id"""), {"username": body.get("username", ""), "email": body.get("email", ""), "status": body.get("status", "active"), "id": param, "tenant_id": x_tenant_id})
+            row = result.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not found")
+            return {"status": "updated", "id": row[0], "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.patch("/v1/users/{param}/status")
+def patch_v1_users_param_status(param: str, body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS user_records (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, username VARCHAR, email VARCHAR, status VARCHAR DEFAULT 'active', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            new_status = body.get("status", "active")
+            result = conn.execute(text("""UPDATE user_records SET status = :status WHERE id = :id AND tenant_id = :tenant_id RETURNING id"""), {"status": new_status, "id": param, "tenant_id": x_tenant_id})
+            row = result.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not found")
+            return {"status": "updated", "id": row[0], "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/user/{param}")
+def get_user_param(param: str, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""CREATE TABLE IF NOT EXISTS user_records (id VARCHAR PRIMARY KEY, tenant_id VARCHAR NOT NULL, username VARCHAR, email VARCHAR, status VARCHAR DEFAULT 'active', created_at TIMESTAMPTZ DEFAULT NOW())"""))
+            result = conn.execute(text("""SELECT id, tenant_id, username, email, status, created_at FROM user_records WHERE id = :id AND tenant_id = :tenant_id"""), {"id": param, "tenant_id": x_tenant_id})
+            row = result.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not found")
+            return {"status": "ok", "id": str(row[0]), "tenant_id": row[1], "username": row[2], "email": row[3], "status": row[4], "created_at": str(row[5])}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))

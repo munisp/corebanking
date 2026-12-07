@@ -40,6 +40,7 @@ func main() {
 	http.HandleFunc("/v1/direct-debit/mandates/", mandateByIDHandler)
 	http.HandleFunc("/v1/direct-debit/collections", collectionsHandler)
 	http.HandleFunc("/", rootHandler)
+	registerMissingRoutes(http.DefaultServeMux)
 
 	log.Printf("[%s] listening on :%s", serviceName, port)
 	if err := (&http.Server{Addr: ":" + port, Handler: nil, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe(); err != nil {

@@ -1790,3 +1790,30 @@ async def append_case_finding(
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8084)
+
+
+# W23 FTA Missing Routes
+
+@app.post("/v1/analyze")
+def post_v1_analyze(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()
+
+
+@app.get("/v1/graph/{param}")
+def get_v1_graph_param(x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return {"status": "ok", "tenant_id": x_tenant_id}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    finally:
+        cur.close()

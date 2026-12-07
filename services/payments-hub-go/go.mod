@@ -1,6 +1,8 @@
 module github.com/54bank/payments-hub
 
-go 1.22
+go 1.22.7
+
+toolchain go1.22.12
 
 require shared/otel/go v0.0.0
 

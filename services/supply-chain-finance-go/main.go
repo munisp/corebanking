@@ -1596,6 +1596,7 @@ func main() {
 	mux.Handle("/v1/alerts", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("factoring", "view", http.HandlerFunc(alertsHandler))))
 	mux.Handle("/v1/degradation", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("factoring", "view", http.HandlerFunc(degradationStatusHandler))))
 	mux.HandleFunc("/healthz", handleHealthz)
+	registerMissingRoutes(mux)
 	mux.Handle("/v1/supply-chain-finance/list", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("factoring", "view", http.HandlerFunc(handleList))))
 	mux.Handle("/v1/supply-chain-finance/create", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("factoring", "create", http.HandlerFunc(handleCreate))))
 	mux.Handle("/v1/supply-chain-finance/update", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("factoring", "update", http.HandlerFunc(handleUpdate))))
