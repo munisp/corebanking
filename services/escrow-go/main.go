@@ -1399,6 +1399,7 @@ func main() {
 	mux.HandleFunc("/v1/escrow/evaluate", permifyAuthzGuard("escrow", "evaluate", handleEscrowEvaluate))
 	mux.HandleFunc("/api/v1/escrow/", permifyAuthzGuard("escrow", "view", handleEscrowByID))
 	log.Printf("Escrow v2.0 (Payments) on :%s", port)
+	mux.HandleFunc("/v1/documents", permifyAuthzGuard("escrow", "view", w35dEscrowDocumentsHandler))
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
 	if tlsEnabled {
 		// TLS was explicitly requested: never silently serve plaintext.
@@ -1574,4 +1575,67 @@ func dbAuditList(service string, limit int) ([]map[string]interface{}, error) {
 		}
 	}
 	return items, nil
+}
+
+// w35dEscrowDocumentsHandler serves GET /v1/documents — tenant-scoped escrow
+// document list for the tenant-admin DocumentManagementWorkspace. Fail-closed:
+// DB errors return 503; missing X-Tenant-ID returns 400. (W35-D)
+func w35dEscrowDocumentsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if tenantID == "" {
+		http.Error(w, `{"error":"X-Tenant-ID header required"}`, http.StatusBadRequest)
+		return
+	}
+	if db == nil {
+		http.Error(w, `{"error":"store unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS escrow_documents (
+		id TEXT PRIMARY KEY,
+		tenant_id TEXT NOT NULL,
+		escrow_id TEXT,
+		name TEXT NOT NULL,
+		doc_type TEXT,
+		size_bytes BIGINT DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'uploaded',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`); err != nil {
+		log.Printf("escrow-go: escrow_documents schema ensure failed: %v", err)
+		http.Error(w, `{"error":"store unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT id, escrow_id, name, doc_type, size_bytes, status, created_at
+		   FROM escrow_documents WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200`, tenantID)
+	if err != nil {
+		log.Printf("escrow-go: escrow_documents query failed: %v", err)
+		http.Error(w, `{"error":"store unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	defer rows.Close()
+	items := []map[string]interface{}{}
+	for rows.Next() {
+		var id, name, status string
+		var escrowID, docType *string
+		var size int64
+		var createdAt time.Time
+		if err := rows.Scan(&id, &escrowID, &name, &docType, &size, &status, &createdAt); err != nil {
+			log.Printf("escrow-go: escrow_documents scan failed: %v", err)
+			http.Error(w, `{"error":"store unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		items = append(items, map[string]interface{}{
+			"id": id, "escrow_id": escrowID, "name": name, "doc_type": docType,
+			"size_bytes": size, "status": status, "created_at": createdAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		http.Error(w, `{"error":"store unavailable"}`, http.StatusServiceUnavailable)
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{"documents": items, "total": len(items)})
 }

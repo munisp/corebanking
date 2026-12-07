@@ -915,6 +915,78 @@ def init_tracing(service_name):
         logger.warning(f"Failed to init tracing: {e}")
 signal.signal(signal.SIGINT, shutdown_handler)
 
+
+
+# ── W35-D: commodity price forecast (tenant-admin agricultureApi.getForecast) ──
+
+class ForecastRequest(BaseModel):
+    commodity: str
+    horizon: int
+
+
+def _w35d_ensure_prices(cur):
+    cur.execute("""CREATE TABLE IF NOT EXISTS commodity_price_history (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id TEXT NOT NULL,
+        commodity TEXT NOT NULL,
+        price DOUBLE PRECISION NOT NULL,
+        observed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )""")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_cph_tenant_commodity ON commodity_price_history(tenant_id, commodity, observed_at)")
+
+
+@app.post("/v1/forecast", dependencies=[Depends(require_permify("commodity_price_intelligence", "view"))])
+def w35d_price_forecast(body: ForecastRequest, x_tenant_id: str = Header(..., alias="x-tenant-id")):
+    commodity = (body.commodity or "").strip().lower()
+    if not commodity:
+        raise HTTPException(status_code=422, detail="commodity is required")
+    if body.horizon < 1 or body.horizon > 365:
+        raise HTTPException(status_code=422, detail="horizon must be between 1 and 365 days")
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            _w35d_ensure_prices(cur)
+            cur.execute(
+                """SELECT price, observed_at FROM commodity_price_history
+                   WHERE tenant_id = %s AND commodity = %s ORDER BY observed_at ASC LIMIT 1000""",
+                (x_tenant_id, commodity))
+            rows = cur.fetchall()
+            conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if len(rows) < 3:
+        raise HTTPException(status_code=422,
+                            detail=f"insufficient price history for '{commodity}': {len(rows)} observation(s), need at least 3")
+    # Ordinary least squares over days-since-first-observation.
+    t0 = rows[0]["observed_at"]
+    xs = [(r["observed_at"] - t0).total_seconds() / 86400.0 for r in rows]
+    ys = [float(r["price"]) for r in rows]
+    n = len(xs)
+    sx, sy = sum(xs), sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    denom = n * sxx - sx * sx
+    if denom == 0:
+        raise HTTPException(status_code=422, detail="price history has no time variance; cannot forecast")
+    slope = (n * sxy - sx * sy) / denom
+    intercept = (sy - slope * sx) / n
+    last_x = xs[-1]
+    forecast = []
+    for day in range(1, body.horizon + 1):
+        price = intercept + slope * (last_x + day)
+        forecast.append({"date": (t0 + __import__("datetime").timedelta(days=last_x + day)).date().isoformat(),
+                         "price": round(max(price, 0.0), 4)})
+    return {"commodity": commodity, "horizon_days": body.horizon, "points_used": n,
+            "model": "ols-linear", "slope_per_day": round(slope, 6), "forecast": forecast}
+
+
 if __name__ == "__main__":
     import uvicorn
 

@@ -675,6 +675,90 @@ def w35i_record_metering_event(body: MeteringEventRequest, x_tenant_id: Optional
     return {"id": record_id, "event_id": body.event_id, "status": "recorded"}
 
 
+
+
+# ── W35-D: tenant billing plan endpoints (tenant-admin TenantManagement.tsx) ──
+
+class BillingUpdateRequest(BaseModel):
+    plan: str
+
+
+def _w35d_ensure_billing(cur):
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'starter'")
+    cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS plan_updated_at TIMESTAMPTZ")
+
+
+@app.get("/billing", dependencies=[Depends(require_permify("billing", "view"))])
+def w35d_get_billing(x_tenant_id: Optional[str] = Header(None, alias="x-tenant-id")):
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header is required")
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            _w35d_ensure_billing(cur)
+            cur.execute(
+                "SELECT id, name, plan, plan_updated_at, status FROM tenants WHERE tenant_id = %s AND status <> 'deleted'",
+                (x_tenant_id,))
+            row = cur.fetchone()
+            conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not row:
+        raise HTTPException(status_code=404, detail="tenant not found")
+    return {"billing": {"tenant_id": x_tenant_id, "name": row["name"], "plan": row["plan"],
+                        "plan_updated_at": row["plan_updated_at"].isoformat() if row["plan_updated_at"] else None,
+                        "status": row["status"]}}
+
+
+@app.put("/billing", dependencies=[Depends(require_permify("billing", "update"))])
+def w35d_update_billing(body: BillingUpdateRequest, x_tenant_id: Optional[str] = Header(None, alias="x-tenant-id")):
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header is required")
+    plan = (body.plan or "").strip().lower()
+    if not plan or len(plan) > 50 or not plan.replace("-", "").replace("_", "").isalnum():
+        raise HTTPException(status_code=422, detail="plan must be a non-empty alphanumeric identifier (<= 50 chars)")
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            _w35d_ensure_billing(cur)
+            cur.execute(
+                """UPDATE tenants SET plan = %s, plan_updated_at = now()
+                   WHERE tenant_id = %s AND status <> 'deleted'
+                   RETURNING id, name, plan, plan_updated_at, status""",
+                (plan, x_tenant_id))
+            row = cur.fetchone()
+            conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not row:
+        raise HTTPException(status_code=404, detail="tenant not found")
+    return {"billing": {"tenant_id": x_tenant_id, "name": row["name"], "plan": row["plan"],
+                        "plan_updated_at": row["plan_updated_at"].isoformat() if row["plan_updated_at"] else None,
+                        "status": row["status"]}}
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)
