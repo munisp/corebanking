@@ -14,6 +14,9 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /teller-operations/*
+          - /tellers*
+          - /tills*
+          - /vaults*
       backends:
         - serviceName: workflow-operations
           servicePort: 9705
@@ -24,6 +27,12 @@ spec:
             regex_uri:
               - "^/teller-operations/(.*)"
               - "/$1"
+              - "^/tellers(.*)"
+              - "/v1/tellers$1"
+              - "^/tills(.*)"
+              - "/v1/tills$1"
+              - "^/vaults(.*)"
+              - "/v1/vaults$1"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

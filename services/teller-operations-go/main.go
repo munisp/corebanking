@@ -1979,6 +1979,7 @@ func main() {
 		port = "8080"
 	}
 	initDB()
+	ensureW35BranchSchema()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", readyzHandler)
 
@@ -1997,7 +1998,7 @@ func main() {
 
 	mux.Handle("/v1/teller/deposit", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(cashDepositHandler)))
 	mux.Handle("/v1/teller/withdrawal", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(cashWithdrawalHandler)))
-	mux.Handle("/v1/teller/vault-balance", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(vaultBalanceHandler)))
+	mux.Handle("/v1/teller/vault-balance", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(w35VaultBalanceHandler)))
 
 	// Teller console (tenant_admin): sessions, cash desk, teller directory.
 	mux.Handle("/v1/sessions", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(sessionsHandler)))
@@ -2006,6 +2007,10 @@ func main() {
 	mux.Handle("/v1/cash/withdrawal", jwtMiddleware(jwtRealmURL(), cashDeskHandler("withdrawal")))
 	mux.Handle("/v1/tellers", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(tellersHandler)))
 	mux.Handle("/v1/tellers/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(tellerSubHandler)))
+	mux.Handle("/v1/tills", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(tillsHandler)))
+	mux.Handle("/v1/tills/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(tillSubHandler)))
+	mux.Handle("/v1/vaults", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(vaultsHandler)))
+	mux.Handle("/v1/vaults/", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(vaultSubHandler)))
 
 	log.Printf("teller-operations-go listening on port %s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
