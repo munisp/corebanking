@@ -1,0 +1,12 @@
+# APISIX route — tenant-data-browser-go (/api/db/* admin data browser)
+# Registered under global security headers and rate limits (wave-27/34).
+apisix:
+  routes:
+    - name: tenant-data-browser
+      uri: /api/db/*
+      upstream:
+        service: tenant-data-browser-go
+        port: 8151
+      plugins:
+        - global-security-headers
+        - tenant-header-required

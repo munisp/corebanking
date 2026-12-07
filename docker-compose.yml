@@ -488,3 +488,15 @@ volumes:
     restart: unless-stopped
   tbdata:
     restart: unless-stopped
+  tenant-data-browser:
+    image: 54bank/tenant-data-browser-go:latest
+    build:
+      context: ./services/tenant-data-browser-go
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://banking:banking_dev_password@postgres:5432/banking54?sslmode=disable
+      PORT: "8151"
+    ports: ["8151:8151"]
+    depends_on:
+      - postgres
+

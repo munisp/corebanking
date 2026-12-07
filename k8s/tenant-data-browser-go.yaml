@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenant-data-browser-go
+  namespace: bank-services
+  labels:
+    app: tenant-data-browser-go
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tenant-data-browser-go
+  template:
+    metadata:
+      labels:
+        app: tenant-data-browser-go
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: app
+          image: 54bank/tenant-data-browser-go:latest
+          ports:
+            - containerPort: 8151
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: bank-db
+                  key: url
+            - name: PORT
+              value: "8151"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8151
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8151
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenant-data-browser-go
+  namespace: bank-services
+spec:
+  selector:
+    app: tenant-data-browser-go
+  ports:
+    - port: 8151
+      targetPort: 8151
