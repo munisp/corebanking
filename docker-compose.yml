@@ -361,6 +361,16 @@ services:
     ports: ["8143:8143"]
     profiles: ["services"]
 
+  marketplace-service-go:
+    build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: marketplace-service-go } }
+    environment:
+      PORT: "8150"
+      DATABASE_URL: "postgresql://banking:banking_dev_password@postgres:5432/banking54"
+    ports: ["8150:8150"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    profiles: ["services"]
+
   # ── Python Services ──
 
   islamic-banking:
