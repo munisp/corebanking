@@ -12,6 +12,7 @@ services:
   # ── Infrastructure ──
 
   postgres:
+    restart: unless-stopped
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: banking54
@@ -27,6 +28,7 @@ services:
       retries: 5
 
   redis:
+    restart: unless-stopped
     image: redis:7.4.6-alpine  # CVE-2025-49844 fix: Lua use-after-free RCE (CVSS 10.0)
     ports: ["6379:6379"]
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --protected-mode yes --lua-time-limit 5000 --rename-command EVAL "" --rename-command EVALSHA ""
@@ -37,6 +39,7 @@ services:
       retries: 5
 
   kafka:
+    restart: unless-stopped
     image: confluentinc/cp-kafka:7.6.5  # mina-core, jinja2, jetty, netty CVE fixes
     environment:
       KAFKA_NODE_ID: 1
@@ -56,6 +59,7 @@ services:
       retries: 5
 
   opensearch:
+    restart: unless-stopped
     image: opensearchproject/opensearch:2.19.0  # CVE-2024-32007 and HIGH/MEDIUM CVE fixes
     environment:
       - discovery.type=single-node
@@ -72,6 +76,7 @@ services:
 
   # TigerBeetle — Financial ledger for double-entry accounting
   tigerbeetle:
+    restart: unless-stopped
     # PL-16: 0.16.11 → 0.17.0 to match tigerbeetle-go v0.17.0 clients
     # (wire protocol requires matched versions; see infrastructure/new/k8s/infrastructure.yaml).
     image: ghcr.io/tigerbeetle/tigerbeetle:0.17.0
@@ -87,6 +92,7 @@ services:
 
   # Keycloak — Identity & access management (OIDC/OAuth2)
   keycloak:
+    restart: unless-stopped
     image: quay.io/keycloak/keycloak:24.0.9  # CVE-2024-10451, CVE-2024-1132, CVE-2025-13881 fixes
     command: start-dev
     environment:
@@ -109,6 +115,7 @@ services:
 
   # Permify — Zanzibar-style authorization engine
   permify:
+    restart: unless-stopped
     image: ghcr.io/permify/permify:v1.1.4
     command: serve
     environment:
@@ -132,6 +139,7 @@ services:
   # RESIDUAL GAP: 9443 (TLS) is still published directly and bypasses the WAF
   # until the agent terminates TLS — tracked as follow-up hardening.
   apisix:
+    restart: unless-stopped
     image: apache/apisix:3.11.0-debian  # CVE-2024-32638, CVE-2026-39999 fixes
     ports: ["9443:9443", "9180:9180"]
     volumes:
@@ -144,6 +152,7 @@ services:
 
   # Dapr — Distributed application runtime (sidecar)
   dapr-placement:
+    restart: unless-stopped
     image: daprio/dapr:1.13.4
     command: ["./placement", "-port", "50005"]
     ports: ["50005:50005"]
@@ -155,6 +164,7 @@ services:
 
   # Fluvio — Streaming platform (SC + SPU)
   fluvio:
+    restart: unless-stopped
     image: infinyon/fluvio:0.11.9
     command: ["fluvio", "cluster", "start", "--local"]
     ports: ["9003:9003", "9005:9005"]
@@ -168,6 +178,7 @@ services:
 
   # Temporal — Durable workflow orchestration server
   temporal:
+    restart: unless-stopped
     image: temporalio/auto-setup:1.30.3  # CVE-2026-33186 fix: gRPC auth bypass (CRITICAL)
     ports: ["7233:7233"]
     environment:
@@ -189,6 +200,7 @@ services:
 
   # Temporal UI — Web interface for workflow visibility
   temporal-ui:
+    restart: unless-stopped
     image: temporalio/ui:2.44.0  # CVE-2026-34986, CVE-2026-33186 fixes
     ports: ["8088:8080"]
     environment:
@@ -231,6 +243,7 @@ services:
   #     (infrastructure/observability/middleware/openappsec/vector-openappsec.yaml)
   #     -> Loki -> Grafana alert on Prevent events (see that dir's README).
   openappsec:
+    restart: unless-stopped
     image: openappsec/agent:latest
     # 9080 = WAF-fronted gateway edge (was apisix); 8085 = agent management/API.
     ports: ["9080:9080", "8085:8080"]
@@ -259,6 +272,7 @@ services:
 
   # Dapr Dashboard — Web UI for Dapr observability
   dapr-dashboard:
+    restart: unless-stopped
     image: daprio/dashboard:0.14.0
     ports: ["8082:8082"]
     environment:
@@ -270,6 +284,7 @@ services:
   # ── Express Gateway (BFF) ──
 
   gateway:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: Dockerfile
@@ -302,96 +317,100 @@ services:
   # ── Go Services ──
 
   teller-operations:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: teller-operations-go } }
     environment: { PORT: "8090" }
     ports: ["8090:8090"]
     profiles: ["services"]
 
   payments-hub:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: payments-hub-go } }
     environment: { PORT: "8091" }
     ports: ["8091:8091"]
     profiles: ["services"]
 
   trade-finance:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: trade-finance-go } }
     environment: { PORT: "8093" }
     ports: ["8093:8093"]
     profiles: ["services"]
 
   esusu-groups:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: esusu-groups-go } }
     environment: { PORT: "8095" }
     ports: ["8095:8095"]
     profiles: ["services"]
 
   group-lending:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: group-lending-go } }
     environment: { PORT: "8096" }
     ports: ["8096:8096"]
     profiles: ["services"]
 
   virtual-accounts:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: virtual-accounts-go } }
     environment: { PORT: "8097" }
     ports: ["8097:8097"]
     profiles: ["services"]
 
   cheque-clearing:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: cheque-clearing-go } }
     environment: { PORT: "8132" }
     ports: ["8132:8132"]
     profiles: ["services"]
 
   nibss-direct-debit:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: nibss-direct-debit-go } }
     environment: { PORT: "8134" }
     ports: ["8134:8134"]
     profiles: ["services"]
 
   card-management:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: card-management-go } }
     environment: { PORT: "8140" }
     ports: ["8140:8140"]
     profiles: ["services"]
 
   agent-banking:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: agent-banking-go } }
     environment: { PORT: "8143" }
     ports: ["8143:8143"]
     profiles: ["services"]
 
-  marketplace-service-go:
-    build: { context: ., dockerfile: docker/Dockerfile.go, args: { SERVICE: marketplace-service-go } }
-    environment:
-      PORT: "8150"
-      DATABASE_URL: "postgresql://banking:banking_dev_password@postgres:5432/banking54"
-    ports: ["8150:8150"]
-    depends_on:
-      postgres: { condition: service_healthy }
-    profiles: ["services"]
-
   # ── Python Services ──
 
   islamic-banking:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.python, args: { SERVICE: islamic-banking-py } }
     environment: { PORT: "8092" }
     ports: ["8092:8092"]
     profiles: ["services"]
 
   batch-processing:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.python, args: { SERVICE: batch-processing-py } }
     environment: { PORT: "8117" }
     ports: ["8117:8117"]
     profiles: ["services"]
 
   customer-360:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.python, args: { SERVICE: customer-360-py } }
     environment: { PORT: "8133" }
     ports: ["8133:8133"]
     profiles: ["services"]
 
   kyc-aml:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.python, args: { SERVICE: kyc-aml-screening-py } }
     environment: { PORT: "8136" }
     ports: ["8136:8136"]
@@ -400,12 +419,14 @@ services:
   # ── Rust Services ──
 
   bulk-payments:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.rust, args: { SERVICE: bulk-payments-rs } }
     environment: { PORT: "8139" }
     ports: ["8139:8139"]
     profiles: ["services"]
 
   treasury-liquidity:
+    restart: unless-stopped
     build: { context: ., dockerfile: docker/Dockerfile.rust, args: { SERVICE: treasury-liquidity-rs } }
     environment: { PORT: "8142" }
     ports: ["8142:8142"]
@@ -460,6 +481,10 @@ services:
 
 volumes:
   ollama_data:
+    restart: unless-stopped
   pgdata:
+    restart: unless-stopped
   osdata:
+    restart: unless-stopped
   tbdata:
+    restart: unless-stopped
