@@ -261,6 +261,8 @@ func main() {
 	mux.HandleFunc("/v1/transfers", permifyAuthzGuard("transfer", "view", listTransfers))
 	mux.HandleFunc("/v1/exchange-rates", permifyAuthzGuard("transfer", "view", getExchangeRates))
 	mux.HandleFunc("/v1/corridors", permifyAuthzGuard("transfer", "view", listCorridors))
+	mux.HandleFunc("/v1/stats", permifyAuthzGuard("transfer", "view", getV1Stats))
+	mux.HandleFunc("/v1/beneficiaries", permifyAuthzGuard("transfer", "view", listBeneficiaries))
 	registerMissingRoutes(mux)
 	fmt.Printf("Remittance Service running on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(mux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()

@@ -168,6 +168,7 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
     conn.commit()
+    _ensure_wallet_schema(get_db())
     logger.info("Schema initialized")
 
 
@@ -882,47 +883,334 @@ def sanitize_input(s):
     return s[:10000] if len(s) > 10000 else s
 
 
-@app.get("/v1/wallets/{wallet_id}")
-async def get_wallet(
-    wallet_id: str,
-    db=Depends(lambda: db_pool),
+# ==================== W35: eNaira CBDC wallets / transfers (psycopg2, fail-closed) ====================
+# Replaces the wave-24 block that referenced an undefined `db_pool` and used
+# asyncpg-style calls on a psycopg2 pool (NameError/TypeError at runtime).
+# All handlers use the process-wide psycopg2 pool via get_db(), are
+# tenant-scoped on x-tenant-id (400 via Header(...)), and fail closed with
+# 503 on any database error.
+
+def _ensure_wallet_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS wallets (
+            wallet_id VARCHAR(64) PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            customer_id VARCHAR(128),
+            balance NUMERIC(18,2) NOT NULL DEFAULT 0,
+            currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+            status VARCHAR(32) NOT NULL DEFAULT 'active',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS wallet_transactions (
+            tx_id VARCHAR(64) PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            wallet_id VARCHAR(64) NOT NULL,
+            counterparty_wallet_id VARCHAR(64),
+            tx_type VARCHAR(32) NOT NULL,
+            amount NUMERIC(18,2) NOT NULL,
+            fee NUMERIC(18,2) NOT NULL DEFAULT 0,
+            currency VARCHAR(8) NOT NULL DEFAULT 'NGN',
+            narration TEXT,
+            status VARCHAR(32) NOT NULL DEFAULT 'completed',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_wallets_tenant ON wallets(tenant_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_wallet_tx_wallet ON wallet_transactions(wallet_id, created_at DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_wallet_tx_tenant ON wallet_transactions(tenant_id)")
+    conn.commit()
+
+
+@app.get("/v1/wallets")
+def list_wallets(
+    limit: int = 50,
+    offset: int = 0,
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        wallet = await conn.fetchrow("SELECT * FROM wallets WHERE wallet_id = $1 AND tenant_id = $2", wallet_id, tenant_id)
-        if not wallet:
-            raise HTTPException(status_code=404, detail="Wallet not found")
-        return dict(wallet)
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT wallet_id, customer_id, balance, currency, status, created_at, updated_at "
+                "FROM wallets WHERE tenant_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (tenant_id, limit, offset),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        logger.error(f"wallets list failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"wallets": rows, "total": len(rows)}
+
+
+@app.get("/v1/wallets/{wallet_id}")
+def get_wallet(
+    wallet_id: str,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT wallet_id, customer_id, balance, currency, status, created_at, updated_at "
+                "FROM wallets WHERE wallet_id = %s AND tenant_id = %s",
+                (wallet_id, tenant_id),
+            )
+            row = cur.fetchone()
+    except psycopg2.Error as exc:
+        logger.error(f"wallet fetch failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    return dict(row)
+
 
 @app.post("/v1/wallets", status_code=201)
-async def create_wallet(
-    payload: dict,
-    db=Depends(lambda: db_pool),
+def create_wallet(
+    payload: Dict[str, Any],
     tenant_id: str = Header(..., alias="x-tenant-id"),
     keycloak_id: str = Header(..., alias="x-keycloak-id"),
 ):
-    async with db.acquire() as conn:
-        wallet_id = f"WLT{int(datetime.now().timestamp())}"
-        await conn.execute("""
-            INSERT INTO wallets (wallet_id, tenant_id, customer_id, balance, currency, status)
-            VALUES ($1, $2, $3, 0, 'NGN', 'active')
-        """, wallet_id, tenant_id, keycloak_id)
-        return {"status": "created", "wallet_id": wallet_id}
+    currency = str(payload.get("currency") or "NGN")[:8]
+    customer_id = str(payload.get("customer_id") or keycloak_id)[:128]
+    wallet_id = f"WLT{uuid.uuid4().hex[:20].upper()}"
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO wallets (wallet_id, tenant_id, customer_id, balance, currency, status) "
+                "VALUES (%s, %s, %s, 0, %s, 'active')",
+                (wallet_id, tenant_id, customer_id, currency),
+            )
+        conn.commit()
+    except psycopg2.Error as exc:
+        logger.error(f"wallet create failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"status": "created", "wallet_id": wallet_id, "currency": currency}
+
 
 @app.post("/v1/wallets/{wallet_id}/fund")
-async def fund_wallet(
+def fund_wallet(
     wallet_id: str,
-    payload: dict,
-    db=Depends(lambda: db_pool),
+    payload: Dict[str, Any],
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        wallet = await conn.fetchrow("SELECT * FROM wallets WHERE wallet_id = $1 AND tenant_id = $2", wallet_id, tenant_id)
-        if not wallet:
-            raise HTTPException(status_code=404, detail="Wallet not found")
-        amount = payload.get("amount", 0)
-        await conn.execute("UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE wallet_id = $2", amount, wallet_id)
-        return {"status": "funded", "wallet_id": wallet_id, "amount": amount}
+    try:
+        amount = float(payload.get("amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="amount must be numeric")
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="amount must be positive")
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE wallets SET balance = balance + %s, updated_at = NOW() "
+                "WHERE wallet_id = %s AND tenant_id = %s AND status = 'active'",
+                (amount, wallet_id, tenant_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise HTTPException(status_code=404, detail="Wallet not found")
+            tx_id = f"TX{uuid.uuid4().hex[:20].upper()}"
+            cur.execute(
+                "INSERT INTO wallet_transactions (tx_id, tenant_id, wallet_id, tx_type, amount, narration) "
+                "VALUES (%s, %s, %s, 'credit', %s, %s)",
+                (tx_id, tenant_id, wallet_id, str(payload.get("narration") or "wallet funding")[:500]),
+            )
+        conn.commit()
+    except HTTPException:
+        raise
+    except psycopg2.Error as exc:
+        logger.error(f"wallet fund failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"status": "funded", "wallet_id": wallet_id, "amount": amount, "tx_id": tx_id}
+
+
+@app.post("/v1/transfers", status_code=201)
+def create_transfer(
+    payload: Dict[str, Any],
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    source = str(payload.get("source_wallet_id") or payload.get("from_wallet_id") or "")[:64]
+    dest = str(payload.get("destination_wallet_id") or payload.get("to_wallet_id") or "")[:64]
+    if not source or not dest:
+        raise HTTPException(status_code=400, detail="source_wallet_id and destination_wallet_id are required")
+    if source == dest:
+        raise HTTPException(status_code=400, detail="source and destination wallets must differ")
+    try:
+        amount = float(payload.get("amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="amount must be numeric")
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="amount must be positive")
+    narration = str(payload.get("narration") or "")[:500]
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            # Lock source row, check ownership and funds — single transaction.
+            cur.execute(
+                "SELECT balance FROM wallets WHERE wallet_id = %s AND tenant_id = %s AND status = 'active' FOR UPDATE",
+                (source, tenant_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                raise HTTPException(status_code=404, detail="Source wallet not found")
+            if float(row[0]) < amount:
+                conn.rollback()
+                raise HTTPException(status_code=422, detail="Insufficient funds")
+            cur.execute(
+                "UPDATE wallets SET balance = balance - %s, updated_at = NOW() WHERE wallet_id = %s",
+                (amount, source),
+            )
+            cur.execute(
+                "UPDATE wallets SET balance = balance + %s, updated_at = NOW() "
+                "WHERE wallet_id = %s AND tenant_id = %s AND status = 'active'",
+                (amount, dest, tenant_id),
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise HTTPException(status_code=404, detail="Destination wallet not found")
+            tx_id = f"TX{uuid.uuid4().hex[:20].upper()}"
+            cur.execute(
+                "INSERT INTO wallet_transactions (tx_id, tenant_id, wallet_id, counterparty_wallet_id, tx_type, amount, narration) "
+                "VALUES (%s, %s, %s, %s, 'debit', %s, %s)",
+                (tx_id, tenant_id, source, dest, amount, narration or "wallet transfer"),
+            )
+            cur.execute(
+                "INSERT INTO wallet_transactions (tx_id, tenant_id, wallet_id, counterparty_wallet_id, tx_type, amount, narration) "
+                "VALUES (%s, %s, %s, %s, 'credit', %s, %s)",
+                (tx_id + "C", tenant_id, dest, source, amount, narration or "wallet transfer"),
+            )
+        conn.commit()
+    except HTTPException:
+        raise
+    except psycopg2.Error as exc:
+        logger.error(f"transfer failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"status": "completed", "tx_id": tx_id, "amount": amount}
+
+
+@app.get("/v1/transfers")
+def list_transfers(
+    limit: int = 50,
+    offset: int = 0,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT tx_id, wallet_id, counterparty_wallet_id, tx_type, amount, fee, currency, narration, status, created_at "
+                "FROM wallet_transactions WHERE tenant_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (tenant_id, limit, offset),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        logger.error(f"transfers list failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"transfers": rows, "total": len(rows)}
+
+
+@app.get("/v1/transfers/{tx_id}")
+def get_transfer(
+    tx_id: str,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT tx_id, wallet_id, counterparty_wallet_id, tx_type, amount, fee, currency, narration, status, created_at "
+                "FROM wallet_transactions WHERE tx_id = %s AND tenant_id = %s",
+                (tx_id, tenant_id),
+            )
+            row = cur.fetchone()
+    except psycopg2.Error as exc:
+        logger.error(f"transfer fetch failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    return dict(row)
+
+
+@app.get("/v1/wallets/{wallet_id}/transactions")
+def list_wallet_transactions(
+    wallet_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT tx_id, counterparty_wallet_id, tx_type, amount, fee, currency, narration, status, created_at "
+                "FROM wallet_transactions WHERE wallet_id = %s AND tenant_id = %s "
+                "ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (wallet_id, tenant_id, limit, offset),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        logger.error(f"wallet transactions list failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {"transactions": rows, "total": len(rows)}
+
+
+@app.get("/v1/stats")
+def get_wallet_stats(
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT COUNT(*) AS wallet_count, COALESCE(SUM(balance), 0) AS total_balance "
+                "FROM wallets WHERE tenant_id = %s AND status = 'active'",
+                (tenant_id,),
+            )
+            w = dict(cur.fetchone())
+            cur.execute(
+                "SELECT COUNT(*) AS tx_count, COALESCE(SUM(amount), 0) AS tx_volume "
+                "FROM wallet_transactions WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            t = dict(cur.fetchone())
+    except psycopg2.Error as exc:
+        logger.error(f"wallet stats failed: {exc}")
+        raise HTTPException(status_code=503, detail="wallet store unavailable")
+    finally:
+        conn.close()
+    return {
+        "wallet_count": w["wallet_count"],
+        "total_balance": float(w["total_balance"]),
+        "transaction_count": t["tx_count"],
+        "transaction_volume": float(t["tx_volume"]),
+    }
+
 
 if __name__ == "__main__":
     import uvicorn

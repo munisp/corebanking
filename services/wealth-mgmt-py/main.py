@@ -180,6 +180,7 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
     conn.commit()
+    _ensure_wealth_schema()
     logger.info("Schema initialized")
 
 
@@ -895,30 +896,328 @@ def sanitize_input(s):
     return s[:10000] if len(s) > 10000 else s
 
 
-@app.get("/v1/portfolios/{portfolio_id}/holdings")
-async def get_portfolio_holdings(
-    portfolio_id: str,
-    db=Depends(lambda: db_pool),
+# ==================== W35: wealth management (psycopg2, fail-closed) ====================
+# Replaces the wave-24 block that referenced an undefined `db_pool` and used
+# asyncpg-style calls on a psycopg2 pool (runtime NameError/TypeError).
+# Mobile app wealth_service.dart consumes: portfolios CRUD, holdings,
+# performance, clients, investment-options, dashboard.
+
+def _ensure_wealth_schema():
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS portfolios (
+                portfolio_id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL,
+                client_id VARCHAR(128),
+                name VARCHAR(255) NOT NULL,
+                risk_profile VARCHAR(32),
+                total_value NUMERIC(18,2) NOT NULL DEFAULT 0,
+                status VARCHAR(32) NOT NULL DEFAULT 'active',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                holding_id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL,
+                portfolio_id VARCHAR(64) NOT NULL,
+                asset_class VARCHAR(64),
+                symbol VARCHAR(64),
+                units NUMERIC(18,6) NOT NULL DEFAULT 0,
+                unit_price NUMERIC(18,4) NOT NULL DEFAULT 0,
+                market_value NUMERIC(18,2) NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS investment_options (
+                option_id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                asset_class VARCHAR(64),
+                risk_level VARCHAR(32),
+                min_investment NUMERIC(18,2) NOT NULL DEFAULT 0,
+                expected_return NUMERIC(8,4),
+                status VARCHAR(32) NOT NULL DEFAULT 'active',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS wealth_clients (
+                client_id VARCHAR(64) PRIMARY KEY,
+                tenant_id VARCHAR(64) NOT NULL,
+                full_name VARCHAR(255) NOT NULL,
+                email VARCHAR(255),
+                kyc_status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                aum NUMERIC(18,2) NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_portfolios_tenant ON portfolios(tenant_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_holdings_portfolio ON portfolio_holdings(portfolio_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_wealth_clients_tenant ON wealth_clients(tenant_id)")
+        conn.commit()
+    except psycopg2.Error as exc:
+        logger.error(f"wealth schema init failed: {exc}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _wm503(exc):
+    logger.error(f"wealth store failure: {exc}")
+    return HTTPException(status_code=503, detail="wealth store unavailable")
+
+
+@app.get("/v1/portfolios")
+def list_portfolios(
+    limit: int = 50,
+    offset: int = 0,
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        holdings = await conn.fetch("""
-            SELECT h.* FROM portfolio_holdings h
-            JOIN portfolios p ON h.portfolio_id = p.portfolio_id
-            WHERE p.portfolio_id = $1 AND p.tenant_id = $2
-        """, portfolio_id, tenant_id)
-        return {"holdings": [dict(h) for h in holdings], "total": len(holdings)}
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT portfolio_id, client_id, name, risk_profile, total_value, status, created_at, updated_at "
+                "FROM portfolios WHERE tenant_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (tenant_id, limit, offset),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"portfolios": rows, "total": len(rows)}
+
+
+@app.post("/v1/portfolios", status_code=201)
+def create_portfolio(
+    payload: Dict[str, Any],
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    name = str(payload.get("name") or "").strip()[:255]
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    portfolio_id = f"PF{uuid.uuid4().hex[:20].upper()}"
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO portfolios (portfolio_id, tenant_id, client_id, name, risk_profile, status) "
+                "VALUES (%s, %s, %s, %s, %s, 'active')",
+                (portfolio_id, tenant_id, str(payload.get("client_id") or "")[:128] or None,
+                 name, str(payload.get("risk_profile") or "moderate")[:32]),
+            )
+        conn.commit()
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"status": "created", "portfolio_id": portfolio_id}
+
+
+@app.get("/v1/portfolios/{portfolio_id}")
+def get_portfolio(
+    portfolio_id: str,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT portfolio_id, client_id, name, risk_profile, total_value, status, created_at, updated_at "
+                "FROM portfolios WHERE portfolio_id = %s AND tenant_id = %s",
+                (portfolio_id, tenant_id),
+            )
+            row = cur.fetchone()
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Portfolio not found")
+    return dict(row)
+
+
+@app.put("/v1/portfolios/{portfolio_id}")
+def update_portfolio(
+    portfolio_id: str,
+    payload: Dict[str, Any],
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    allowed = {"name", "risk_profile", "status", "client_id"}
+    sets, vals = [], []
+    for k in allowed:
+        if k in payload:
+            sets.append(f"{k} = %s")
+            vals.append(str(payload[k])[:255])
+    if not sets:
+        raise HTTPException(status_code=400, detail="no updatable fields supplied")
+    vals.extend([portfolio_id, tenant_id])
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE portfolios SET {', '.join(sets)}, updated_at = NOW() "
+                "WHERE portfolio_id = %s AND tenant_id = %s",
+                vals,
+            )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise HTTPException(status_code=404, detail="Portfolio not found")
+        conn.commit()
+    except HTTPException:
+        raise
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"status": "updated", "portfolio_id": portfolio_id}
+
+
+@app.get("/v1/portfolios/{portfolio_id}/holdings")
+def get_portfolio_holdings(
+    portfolio_id: str,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT h.holding_id, h.asset_class, h.symbol, h.units, h.unit_price, h.market_value, h.created_at "
+                "FROM portfolio_holdings h JOIN portfolios p ON h.portfolio_id = p.portfolio_id "
+                "WHERE p.portfolio_id = %s AND p.tenant_id = %s ORDER BY h.created_at DESC",
+                (portfolio_id, tenant_id),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"holdings": rows, "total": len(rows)}
+
+
+@app.get("/v1/portfolios/{portfolio_id}/performance")
+def get_portfolio_performance(
+    portfolio_id: str,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT total_value FROM portfolios WHERE portfolio_id = %s AND tenant_id = %s",
+                (portfolio_id, tenant_id),
+            )
+            p = cur.fetchone()
+            if not p:
+                raise HTTPException(status_code=404, detail="Portfolio not found")
+            cur.execute(
+                "SELECT COALESCE(SUM(market_value),0), COALESCE(SUM(units * unit_price),0), COUNT(*) "
+                "FROM portfolio_holdings WHERE portfolio_id = %s AND tenant_id = %s",
+                (portfolio_id, tenant_id),
+            )
+            mv, cost, n = cur.fetchone()
+    except HTTPException:
+        raise
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    market_value = float(mv or 0)
+    cost_basis = float(cost or 0)
+    gain = market_value - cost_basis
+    return {
+        "portfolio_id": portfolio_id,
+        "total_value": float(p[0]),
+        "market_value": market_value,
+        "cost_basis": cost_basis,
+        "unrealized_gain": gain,
+        "return_pct": round(100.0 * gain / cost_basis, 4) if cost_basis > 0 else 0.0,
+        "holdings_count": int(n or 0),
+    }
+
+
+@app.get("/v1/clients")
+def list_wealth_clients(
+    limit: int = 50,
+    offset: int = 0,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT client_id, full_name, email, kyc_status, aum, created_at "
+                "FROM wealth_clients WHERE tenant_id = %s ORDER BY created_at DESC LIMIT %s OFFSET %s",
+                (tenant_id, limit, offset),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"clients": rows, "total": len(rows)}
+
 
 @app.get("/v1/investment-options")
-async def get_investment_options(
-    db=Depends(lambda: db_pool),
+def get_investment_options(
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        options = await conn.fetch("""
-            SELECT * FROM investment_options WHERE tenant_id = $1 AND status = 'active'
-        """, tenant_id)
-        return {"options": [dict(o) for o in options], "total": len(options)}
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT option_id, name, asset_class, risk_level, min_investment, expected_return, status, created_at "
+                "FROM investment_options WHERE tenant_id = %s AND status = 'active' ORDER BY created_at DESC",
+                (tenant_id,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {"options": rows, "total": len(rows)}
+
+
+@app.get("/v1/dashboard")
+def get_wealth_dashboard(
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+):
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT COUNT(*), COALESCE(SUM(total_value),0) FROM portfolios WHERE tenant_id = %s AND status = 'active'",
+                (tenant_id,),
+            )
+            portfolios_n, aum = cur.fetchone()
+            cur.execute(
+                "SELECT COUNT(*) FROM wealth_clients WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            clients_n = cur.fetchone()[0]
+            cur.execute(
+                "SELECT COUNT(*) FROM investment_options WHERE tenant_id = %s AND status = 'active'",
+                (tenant_id,),
+            )
+            options_n = cur.fetchone()[0]
+    except psycopg2.Error as exc:
+        raise _wm503(exc)
+    finally:
+        conn.close()
+    return {
+        "active_portfolios": int(portfolios_n or 0),
+        "total_aum": float(aum or 0),
+        "clients": int(clients_n or 0),
+        "active_investment_options": int(options_n or 0),
+    }
+
 
 if __name__ == "__main__":
     import uvicorn

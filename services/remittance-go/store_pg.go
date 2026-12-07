@@ -76,6 +76,7 @@ func initDB() {
 		return
 	}
 	pgDB = db
+	ensureW35Schema()
 	if err := seedRows(); err != nil {
 		log.Printf("[remittance-go] seed failed: %v", err)
 	}
