@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<goAML xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <report>
+    <rentity_id>054</rentity_id>
+    <rentity_branch>HQ</rentity_branch>
+    <submission_code>E</submission_code>
+    <report_indicator>A</report_indicator>
+    <submission_date>2026-01-15T10:00:00</submission_date>
+    <currency_code_local>NGN</currency_code_local>
+    <report_code>CTR</report_code>
+    <fiu_ref_no>TEST-CTR-001</fiu_ref_no>
+    <report_date_period>2026-01-15</report_date_period>
+    <reporting_institution>
+      <institution_name>54link-test</institution_name>
+      <institution_code>054</institution_code>
+    </reporting_institution>
+    <involved_parties>
+      <party>
+        <party_type>T</party_type>
+        <person>
+          <first_name>John</first_name>
+          <last_name>Doe</last_name>
+          <identification>
+            <id_type>BVN</id_type>
+            <id_number>12345678901</id_number>
+          </identification>
+        </person>
+        <account>
+          <institution_name>54link-test</institution_name>
+          <account_number>C001</account_number>
+          <currency_code>NGN</currency_code>
+        </account>
+      </party>
+    </involved_parties>
+    <transaction>
+      <transaction_number>TXN001</transaction_number>
+      <date_transaction>2026-01-15T10:00:00</date_transaction>
+      <transaction_type>CASH_DEPOSIT</transaction_type>
+      <transaction_location>Lagos Branch</transaction_location>
+      <currency_amount>
+        <transaction_amount>5000000.00</transaction_amount>
+        <currency_code>NGN</currency_code>
+      </currency_amount>
+    </transaction>
+  </report>
+</goAML>

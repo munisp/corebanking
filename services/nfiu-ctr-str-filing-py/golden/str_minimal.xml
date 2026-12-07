@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<goAML xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <report>
+    <rentity_id>054</rentity_id>
+    <submission_code>E</submission_code>
+    <report_indicator>A</report_indicator>
+    <submission_date>2026-01-15T10:00:00</submission_date>
+    <currency_code_local>NGN</currency_code_local>
+    <report_code>STR</report_code>
+    <fiu_ref_no>TEST-STR-001</fiu_ref_no>
+    <report_date_period>2026-01-31</report_date_period>
+    <reporting_institution>
+      <institution_name>54link-test</institution_name>
+      <institution_code>054</institution_code>
+    </reporting_institution>
+    <suspicious_activity>
+      <activity_type>STRUCTURING</activity_type>
+      <description>Suspicious structuring pattern</description>
+      <risk_level>HIGH</risk_level>
+      <risk_score>85</risk_score>
+    </suspicious_activity>
+    <involved_parties>
+      <party>
+        <party_type>S</party_type>
+        <person>
+          <first_name>Alice</first_name>
+          <last_name>Bob</last_name>
+          <identification>
+            <id_type>BVN</id_type>
+            <id_number>98765432109</id_number>
+          </identification>
+        </person>
+      </party>
+    </involved_parties>
+    <transaction>
+      <transaction_type>AGGREGATE</transaction_type>
+      <transaction_count>15</transaction_count>
+      <currency_amount>
+        <transaction_amount>15000000.00</transaction_amount>
+        <currency_code>NGN</currency_code>
+      </currency_amount>
+    </transaction>
+    <linked_transaction>
+      <transaction_number>T1</transaction_number>
+    </linked_transaction>
+  </report>
+</goAML>

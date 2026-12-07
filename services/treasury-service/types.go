@@ -302,3 +302,220 @@ type CashFlowProjection struct {
 	NetFlow  int64  `json:"netFlow"`
 	Balance  int64  `json:"balance"`
 }
+
+// Counterparty represents a treasury counterparty with limit information
+type Counterparty struct {
+	CounterpartyID  string                 `json:"counterpartyID"`
+	TenantID        string                 `json:"tenantID"`
+	Name            string                 `json:"name"`
+	Type            string                 `json:"type"` // bank, corporate, sovereign
+	Currency        string                 `json:"currency"`
+	LimitValue      int64                  `json:"limitValue"`
+	CurrentExposure int64                  `json:"currentExposure"`
+	Utilization     float64                `json:"utilization"`
+	Status          string                 `json:"status"` // active, suspended, blacklisted
+	CountryCode     string                 `json:"countryCode"`
+	Rating          string                 `json:"rating"`
+	Metadata        map[string]interface{} `json:"metadata"`
+	CreatedAt       time.Time              `json:"createdAt"`
+	UpdatedAt       time.Time              `json:"updatedAt"`
+}
+
+// CounterpartyLimitCheckResult is returned when checking a deal against limits
+type CounterpartyLimitCheckResult struct {
+	Allowed         bool   `json:"allowed"`
+	CounterpartyID  string `json:"counterpartyID"`
+	DealAmount      int64  `json:"dealAmount"`
+	LimitValue      int64  `json:"limitValue"`
+	CurrentExposure int64  `json:"currentExposure"`
+	RemainingLimit  int64  `json:"remainingLimit"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+// DealBlotterEntry represents a unified view across all deal types
+type DealBlotterEntry struct {
+	DealID         string     `json:"dealID"`
+	DealNumber     string     `json:"dealNumber"`
+	DealType       string     `json:"dealType"` // fx_spot, fx_forward, fx_swap, money_market_placement, money_market_borrowing, fixed_income
+	AssetClass     string     `json:"assetClass"` // fx, money_market, fixed_income
+	TenantID       string     `json:"tenantID"`
+	CounterParty   string     `json:"counterParty"`
+	CounterPartyID string     `json:"counterPartyID"`
+	Currency       string     `json:"currency"`
+	Amount         int64      `json:"amount"`
+	Rate           float64    `json:"rate,omitempty"`
+	ValueDate      time.Time  `json:"valueDate"`
+	MaturityDate   *time.Time `json:"maturityDate,omitempty"`
+	Status         string     `json:"status"` // pending, approved, executed, settled, cancelled
+	DealerID       string     `json:"dealerID"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
+}
+
+// MarkToMarketConfig drives the rate source for revaluation
+type MarkToMarketConfig struct {
+	ConfigID        string    `json:"configID"`
+	TenantID        string    `json:"tenantID"`
+	RateSourceURL   string    `json:"rateSourceURL"`
+	AssetClass      string    `json:"assetClass"` // fx, fixed_income
+	Enabled         bool      `json:"enabled"`
+	RefreshInterval int       `json:"refreshInterval"` // minutes
+	LastRefreshed   time.Time `json:"lastRefreshed"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
+// MarkToMarketValuation holds revalued positions
+type MarkToMarketValuation struct {
+	ValuationID   string    `json:"valuationID"`
+	TenantID      string    `json:"tenantID"`
+	AssetClass    string    `json:"assetClass"`
+	Currency      string    `json:"currency"`
+	BookValue     int64     `json:"bookValue"`
+	MarketValue   int64     `json:"marketValue"`
+	UnrealizedPnL int64     `json:"unrealizedPnL"`
+	RateUsed      float64   `json:"rateUsed"`
+	RateSource    string    `json:"rateSource"`
+	ValuationDate time.Time `json:"valuationDate"`
+	CreatedAt     time.Time `json:"createdAt"`
+}
+
+// ExposureSummary provides VaR-style exposure metrics
+type ExposureSummary struct {
+	SummaryID                 string            `json:"summaryID"`
+	TenantID                  string            `json:"tenantID"`
+	Date                      time.Time         `json:"date"`
+	TotalExposure             int64             `json:"totalExposure"`
+	FXExposure                int64             `json:"fxExposure"`
+	MMAExposure               int64             `json:"mmExposure"` // money market
+	FixedIncomeExposure       int64             `json:"fixedIncomeExposure"`
+	CounterpartyConcentration map[string]int64  `json:"counterpartyConcentration"`
+	CurrencyBreakdown         map[string]int64  `json:"currencyBreakdown"`
+	Var95                     int64             `json:"var95"` // simplified VaR at 95%
+	Var99                     int64             `json:"var99"` // simplified VaR at 99%
+	Status                    string            `json:"status"` // within_limit, warning, breached
+	CreatedAt                 time.Time         `json:"createdAt"`
+}
+
+// DealConfirmation represents a generated deal confirmation document
+type DealConfirmation struct {
+	ConfirmationID string     `json:"confirmationID"`
+	TenantID       string     `json:"tenantID"`
+	DealID         string     `json:"dealID"`
+	DealType       string     `json:"dealType"`
+	CounterParty   string     `json:"counterParty"`
+	CounterPartyID string     `json:"counterPartyID"`
+	Details        string     `json:"details"`
+	Status         string     `json:"status"` // generated, sent, acknowledged, disputed
+	GeneratedAt    time.Time  `json:"generatedAt"`
+	SentAt         *time.Time `json:"sentAt,omitempty"`
+	AcknowledgedAt *time.Time `json:"acknowledgedAt,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+}
+
+// SettlementInstruction represents a back-office settlement instruction
+type SettlementInstruction struct {
+	InstructionID  string                 `json:"instructionID"`
+	TenantID       string                 `json:"tenantID"`
+	DealID         string                 `json:"dealID"`
+	DealType       string                 `json:"dealType"`
+	CounterParty   string                 `json:"counterParty"`
+	CounterPartyID string                 `json:"counterPartyID"`
+	OurAccount     string                 `json:"ourAccount"`
+	TheirAccount   string                 `json:"theirAccount"`
+	SettlementDate time.Time              `json:"settlementDate"`
+	Currency       string                 `json:"currency"`
+	Amount         int64                  `json:"amount"`
+	Status         string                 `json:"status"` // pending, instructed, confirmed, failed
+	SwiftPayload   *SwiftMessagePayload   `json:"swiftPayload,omitempty"`
+	Metadata       map[string]interface{} `json:"metadata"`
+	CreatedAt      time.Time              `json:"createdAt"`
+	UpdatedAt      time.Time              `json:"updatedAt"`
+}
+
+// SwiftMessagePayload holds SWIFT MT300/320-style message data
+type SwiftMessagePayload struct {
+	MessageType    string `json:"messageType"` // MT300, MT320, MT202, MT103
+	SenderBIC      string `json:"senderBIC"`
+	ReceiverBIC    string `json:"receiverBIC"`
+	TransactionRef string `json:"transactionRef"`
+	ValueDate      string `json:"valueDate"` // YYMMDD
+	Currency       string `json:"currency"`
+	Amount         string `json:"amount"`
+	Rate           string `json:"rate,omitempty"`
+	Narrative      string `json:"narrative"`
+}
+
+// NostroReconciliationEntry represents a nostro reconciliation item
+type NostroReconciliationEntry struct {
+	EntryID       string    `json:"entryID"`
+	TenantID      string    `json:"tenantID"`
+	NostroAccount string    `json:"nostroAccount"`
+	Currency      string    `json:"currency"`
+	LedgerBalance int64     `json:"ledgerBalance"`
+	NostroBalance int64     `json:"nostroBalance"`
+	Difference    int64     `json:"difference"`
+	Status        string    `json:"status"` // matched, unmatched, investigating
+	DealID        string    `json:"dealID,omitempty"`
+	StatementDate time.Time `json:"statementDate"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// IdempotencyKey tracks idempotent requests
+type IdempotencyKey struct {
+	Key         string    `json:"key"`
+	TenantID    string    `json:"tenantID"`
+	RequestPath string    `json:"requestPath"`
+	Response    string    `json:"response"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+// AuditEvent represents a treasury audit event persisted to PG
+type AuditEvent struct {
+	EventID    string                 `json:"eventID"`
+	TenantID   string                 `json:"tenantID"`
+	ActorID    string                 `json:"actorID"`
+	EventType  string                 `json:"eventType"`
+	EntityType string                 `json:"entityType"`
+	EntityID   string                 `json:"entityID"`
+	EventData  map[string]interface{} `json:"eventData"`
+	CreatedAt  time.Time              `json:"createdAt"`
+}
+
+// Request types for new endpoints
+type CreateCounterpartyRequest struct {
+	Name        string `json:"name"`
+	Type        string `json:"type"`
+	Currency    string `json:"currency"`
+	LimitValue  int64  `json:"limitValue"`
+	CountryCode string `json:"countryCode"`
+	Rating      string `json:"rating"`
+}
+
+type CreateSettlementInstructionRequest struct {
+	DealID         string `json:"dealID"`
+	DealType       string `json:"dealType"`
+	CounterParty   string `json:"counterParty"`
+	CounterPartyID string `json:"counterPartyID"`
+	OurAccount     string `json:"ourAccount"`
+	TheirAccount   string `json:"theirAccount"`
+	SettlementDate string `json:"settlementDate"`
+	Currency       string `json:"currency"`
+	Amount         int64  `json:"amount"`
+}
+
+type CreateNostroReconciliationRequest struct {
+	NostroAccount string `json:"nostroAccount"`
+	Currency      string `json:"currency"`
+	LedgerBalance int64  `json:"ledgerBalance"`
+	NostroBalance int64  `json:"nostroBalance"`
+	StatementDate string `json:"statementDate"`
+}
+
+type CheckCounterpartyLimitRequest struct {
+	CounterpartyID string `json:"counterpartyID"`
+	DealAmount     int64  `json:"dealAmount"`
+	Currency       string `json:"currency"`
+	DealType       string `json:"dealType"`
+}

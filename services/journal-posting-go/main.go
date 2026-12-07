@@ -810,7 +810,8 @@ func handlePostJournal(w http.ResponseWriter, r *http.Request) {
 	results, err := tbClient.CreateTransfers(r.Context(), transfers)
 	if err != nil {
 		w.WriteHeader(502)
-		json.NewEncoder(w).Encode(map[string]string{"error": "ledger_posting_failed", "detail": err.Error()})
+		log.Printf("[%s] ledger posting failed: %v", serviceName, err)
+		json.NewEncoder(w).Encode(map[string]string{"error": "ledger_posting_failed"})
 		return
 	}
 	allExisted := true
@@ -918,7 +919,8 @@ func handleGetJournal(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		log.Printf("[%s] journal lookup failed: %v", serviceName, err)
+		json.NewEncoder(w).Encode(map[string]string{"error": "journal_lookup_failed"})
 		return
 	}
 	w.Write([]byte(payload))
@@ -967,7 +969,8 @@ func handleLockPeriod(w http.ResponseWriter, r *http.Request) {
 		req.TenantID, req.Period, lockedBy)
 	if err != nil {
 		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": "lock_failed", "detail": err.Error()})
+		log.Printf("[%s] period lock failed: %v", serviceName, err)
+		json.NewEncoder(w).Encode(map[string]string{"error": "lock_failed"})
 		return
 	}
 	log.Printf("[%s] period locked tenant=%s period=%s by=%s role=%s", serviceName, req.TenantID, req.Period, lockedBy, role)
@@ -1015,7 +1018,8 @@ func handleUnlockPeriod(w http.ResponseWriter, r *http.Request) {
 	res, err := db.Exec(`DELETE FROM gl_period_locks WHERE tenant_id = $1 AND period = $2`, req.TenantID, req.Period)
 	if err != nil {
 		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": "unlock_failed", "detail": err.Error()})
+		log.Printf("[%s] period unlock failed: %v", serviceName, err)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unlock_failed"})
 		return
 	}
 	rowsAffected, _ := res.RowsAffected()
@@ -1050,7 +1054,8 @@ func handleListPeriodLocks(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.Query(`SELECT period, locked_at, locked_by FROM gl_period_locks WHERE tenant_id = $1 ORDER BY locked_at DESC`, tid)
 	if err != nil {
 		w.WriteHeader(500)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		log.Printf("[%s] lock list failed: %v", serviceName, err)
+		json.NewEncoder(w).Encode(map[string]string{"error": "lock_list_failed"})
 		return
 	}
 	defer rows.Close()

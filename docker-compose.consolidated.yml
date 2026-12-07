@@ -114,31 +114,31 @@ services:
       - "com.54link-dev.description=Data pipeline — lakehouse, ETL, CDC, analytics, insights"
     profiles: ["services"]
 
-  # Graph & Search — Neo4j, FalkorDB, Qdrant, KGQA, LangChain
-  # Services: 19 | Ports: 9107-9125 | Primary: rust
+  # Graph & Search — Neo4j, FalkorDB, Qdrant, KGQA, LangChain, AI Copilot
+  # Services: 20 | Ports: 9107-9126 | Primary: rust
   ai-graph-search:
     build:
       context: .
       dockerfile: docker/Dockerfile.consolidated
       args:
-        SERVICES: "cocoindex-pipeline-py,epr-kgqa-engine-py,epr-kgqa-go,epr-kgqa-py,epr-kgqa-rs,falkordb-coa-go,falkordb-coa-py,falkordb-coa-rs,falkordb-graph-engine-rs,falkordb-graph-rs,kgqa-reasoning-engine-py,langchain-agent-go,neo4j-coa-graph-go,neo4j-coa-graph-rs,neo4j-knowledge-graph-go,ollama-inference-go,qdrant-financial-search-go,qdrant-vector-store-rs,search-service"
+        SERVICES: "ai-copilot-py,cocoindex-pipeline-py,epr-kgqa-engine-py,epr-kgqa-go,epr-kgqa-py,epr-kgqa-rs,falkordb-coa-go,falkordb-coa-py,falkordb-coa-rs,falkordb-graph-engine-rs,falkordb-graph-rs,kgqa-reasoning-engine-py,langchain-agent-go,neo4j-coa-graph-go,neo4j-coa-graph-rs,neo4j-knowledge-graph-go,ollama-inference-go,qdrant-financial-search-go,qdrant-vector-store-rs,search-service"
         PRIMARY_LANG: "rust"
     environment:
       <<: *common-env
       SERVICE_GROUP: "ai-graph-search"
-      SERVICES: "cocoindex-pipeline-py,epr-kgqa-engine-py,epr-kgqa-go,epr-kgqa-py,epr-kgqa-rs,falkordb-coa-go,falkordb-coa-py,falkordb-coa-rs,falkordb-graph-engine-rs,falkordb-graph-rs,kgqa-reasoning-engine-py,langchain-agent-go,neo4j-coa-graph-go,neo4j-coa-graph-rs,neo4j-knowledge-graph-go,ollama-inference-go,qdrant-financial-search-go,qdrant-vector-store-rs,search-service"
+      SERVICES: "ai-copilot-py,cocoindex-pipeline-py,epr-kgqa-engine-py,epr-kgqa-go,epr-kgqa-py,epr-kgqa-rs,falkordb-coa-go,falkordb-coa-py,falkordb-coa-rs,falkordb-graph-engine-rs,falkordb-graph-rs,kgqa-reasoning-engine-py,langchain-agent-go,neo4j-coa-graph-go,neo4j-coa-graph-rs,neo4j-knowledge-graph-go,ollama-inference-go,qdrant-financial-search-go,qdrant-vector-store-rs,search-service"
       PORT_BASE: "9107"
-    ports: ["9107-9125:9107-9125"]
+    ports: ["9107-9126:9107-9126"]
     restart: unless-stopped
     deploy:
       resources:
         limits:
-          memory: 960M
+          memory: 1088M
     labels:
       - "com.54link-dev.group=ai-graph-search"
-      - "com.54link-dev.services=19"
-      - "com.54link-dev.ports=9107-9125"
-      - "com.54link-dev.description=Graph & Search — Neo4j, FalkorDB, Qdrant, KGQA, LangChain"
+      - "com.54link-dev.services=20"
+      - "com.54link-dev.ports=9107-9126"
+      - "com.54link-dev.description=Graph & Search — Neo4j, FalkorDB, Qdrant, KGQA, LangChain, AI Copilot"
     profiles: ["services"]
 
   # ML inference — fraud, credit, AML, churn, anomaly, GNN models

@@ -34,7 +34,7 @@ func NewPostgresStore(ctx context.Context) (*PostgresStore, error) {
 		}
 		password := os.Getenv("POSTGRES_PASSWORD")
 		if password == "" {
-			password = "coa_password"
+			return nil, fmt.Errorf("POSTGRES_PASSWORD environment variable is required")
 		}
 		dbname := os.Getenv("POSTGRES_DB")
 		if dbname == "" {

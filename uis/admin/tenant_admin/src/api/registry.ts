@@ -321,6 +321,11 @@ export const APISIX = {
   CBN_TIERED_KYC:       "/cbn",                   // merged → cbn-service :80
   IDENTITY_VERIFICATION:"/identity-verification", // identity-verification-service :80
 
+  // ── AI & Copilot ────────────────────────────────────────────────────────────
+  AI_COPILOT:           "/ai-copilot",             // ai-copilot-py :9126
+  AI_DOCUMENT_ANALYSIS: "/ai-copilot",             // merged → ai-copilot-py :9126
+  AI_NARRATIVE:         "/ai-copilot",             // merged → ai-copilot-py :9126
+
 } as const;
 
 export type ApisixPrefix = typeof APISIX[keyof typeof APISIX];
@@ -611,6 +616,11 @@ export const ROUTE_REGISTRY: RouteRegistryEntry[] = [
   { uiPath: "/admin/admins",    label: "Admin Management", apisixPrefix: APISIX.ADMIN,       backendService: "admin-service",        port: 80,   section: "Administration", featureFlag: "admin_management", permission: "DASHBOARD" },
   { uiPath: "/institutions",    label: "Institution Mgmt", apisixPrefix: APISIX.TENANT_MGMT, backendService: "tenant-management",    port: 80,   section: "Administration", featureFlag: "auth",             permission: "MANAGE_EMPLOYEES" },
   { uiPath: "/admin/analytics", label: "Analytics",        apisixPrefix: APISIX.ANALYTICS_ENGINE, backendService: "analytics-engine-py", port: 9208, section: "Administration", featureFlag: "reporting",       permission: "ANALYTICS" },
+
+  // ── AI & Copilot ────────────────────────────────────────────────────────────
+  { uiPath: "/ai-copilot",           label: "AI Copilot",          apisixPrefix: APISIX.AI_COPILOT,           backendService: "ai-copilot-py", port: 9126, section: "AI & Copilot", featureFlag: "ai_copilot",     permission: "VIEW_ALL_DATA" },
+  { uiPath: "/ai-document-analysis", label: "Document Analysis",   apisixPrefix: APISIX.AI_DOCUMENT_ANALYSIS, backendService: "ai-copilot-py", port: 9126, section: "AI & Copilot", featureFlag: "ai_copilot",     permission: "VIEW_ALL_DATA" },
+  { uiPath: "/ai-narrative",         label: "Narrative Generator", apisixPrefix: APISIX.AI_NARRATIVE,         backendService: "ai-copilot-py", port: 9126, section: "AI & Copilot", featureFlag: "ai_copilot",     permission: "VIEW_ALL_DATA" },
 ] as const;
 
 // ─── Lookup helpers ───────────────────────────────────────────────────────────

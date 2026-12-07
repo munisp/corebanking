@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,7 +400,10 @@ func falkorProvisionChain() string {
 }
 
 func falkorConcentrationRisk(threshold float64) string {
-	return fmt.Sprintf("MATCH (a:Account {category:'asset'}) WHERE a.balance > %f RETURN a.code, a.name, a.balance ORDER BY a.balance DESC", threshold)
+	if threshold < 0 {
+		threshold = 0
+	}
+	return "MATCH (a:Account {category:'asset'}) WHERE a.balance > " + strconv.FormatFloat(threshold, 'f', -1, 64) + " RETURN a.code, a.name, a.balance ORDER BY a.balance DESC"
 }
 
 // cypherWriteClause matches Cypher write/administrative clauses as whole words.

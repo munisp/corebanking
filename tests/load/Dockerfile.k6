@@ -1,0 +1,19 @@
+# 54Bank k6 Load Test Runner Image
+# Extends the official k6 image with our shared scripts and utilities.
+
+FROM grafana/k6:0.54.0
+
+LABEL maintainer="platform@54bank.ng"
+LABEL description="54Bank core banking load test runner"
+
+# Install jq for report parsing and basic utils
+USER root
+RUN apk add --no-cache jq curl python3 py3-pip 2>/dev/null || true
+
+# Copy shared scripts
+COPY tests/load/k6/shared /k6/scripts/shared
+
+# Default working directory
+WORKDIR /k6/scripts
+
+USER k6

@@ -832,30 +832,38 @@ def generate_str_xml(str_report: dict) -> str:
 
 
 # ── goAML submission to NFIU ───────────────────────────────────────────────────
+# CP-Gap2: Delegated to gateway adapter (live mTLS + sandbox/conformance modes).
+
+from gateway import get_gateway, SubmissionResult
+
 
 async def submit_to_nfiu(xml_content: str, report_type: str, fiu_ref: str) -> dict:
     """
-    POST the goAML XML to the NFIU portal.
+    POST the goAML XML to the NFIU portal via the configured gateway adapter.
     Returns the NFIU acknowledgement response.
-    """
-    if not GOAML_API_URL or not GOAML_API_KEY:
-        raise ValueError(
-            "GOAML_API_URL and GOAML_API_KEY must be configured for live NFIU submission"
-        )
 
-    url = f"{GOAML_API_URL}/api/reports/submit"
-    headers = {
-        "Authorization": f"Bearer {GOAML_API_KEY}",
-        "Content-Type": "application/xml",
-        "X-Report-Type": report_type,
-        "X-FIU-Ref": fiu_ref,
-    }
-    resp = await get_http().post(url, content=xml_content.encode("utf-8"), headers=headers)
-    if resp.status_code not in (200, 201, 202):
+    Mode is controlled by NFIU_GATEWAY_MODE:
+      - "live"    : real HTTPS to NFIU with mTLS client certs
+      - "sandbox" : local mock gateway (default; used by conformance tests)
+    """
+    gw = get_gateway()
+    if report_type == "CTR":
+        result = await gw.submit_ctr(xml_content, fiu_ref)
+    elif report_type == "STR":
+        result = await gw.submit_str(xml_content, fiu_ref)
+    else:
+        raise ValueError(f"Unknown report_type: {report_type}")
+
+    if not result.success:
         raise ValueError(
-            f"NFIU goAML submission failed HTTP {resp.status_code}: {resp.text[:500]}"
+            f"NFIU goAML submission failed ({result.status}): {result.detail}"
         )
-    return resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {"raw": resp.text}
+    return {
+        "reference": result.gateway_ref,
+        "status": result.status,
+        "ack_xml": result.ack_xml,
+        "detail": result.detail,
+    }
 
 
 # ── Dapr publishing ────────────────────────────────────────────────────────────
@@ -982,26 +990,21 @@ async def _file_ctr_background(ctr_id: str, tenant_id: str) -> None:
             xml_content, ctr_id,
         )
 
-        if GOAML_API_URL and GOAML_API_KEY:
-            result = await submit_to_nfiu(xml_content, "CTR", fiu_ref)
-            goaml_ref = result.get("reference", result.get("raw", ""))
-            await pool.execute(
-                """UPDATE nfiu_ctrs
-                   SET status='filed', filed_at=now(), filed_by='system',
-                       goaml_ref=$1
-                   WHERE id=$2""",
-                str(goaml_ref), ctr_id,
-            )
-            await publish_event("nfiu.ctr-filed", {
-                "tenantId": tenant_id, "ctrId": ctr_id,
-                "fiuRef": fiu_ref, "goamlRef": str(goaml_ref),
-            })
-            logger.info("CTR %s filed to NFIU goaml_ref=%s", ctr_id, goaml_ref)
-        else:
-            logger.warning("CTR %s XML generated but GOAML_API_URL not configured — not submitted to NFIU", ctr_id)
-            await pool.execute(
-                "UPDATE nfiu_ctrs SET status='generated' WHERE id=$1", ctr_id
-            )
+        # CP-Gap2: gateway adapter handles live vs sandbox transparently
+        result = await submit_to_nfiu(xml_content, "CTR", fiu_ref)
+        goaml_ref = result.get("reference", "")
+        await pool.execute(
+            """UPDATE nfiu_ctrs
+               SET status='filed', filed_at=now(), filed_by='system',
+                   goaml_ref=$1
+               WHERE id=$2""",
+            str(goaml_ref), ctr_id,
+        )
+        await publish_event("nfiu.ctr-filed", {
+            "tenantId": tenant_id, "ctrId": ctr_id,
+            "fiuRef": fiu_ref, "goamlRef": str(goaml_ref),
+        })
+        logger.info("CTR %s filed to NFIU goaml_ref=%s", ctr_id, goaml_ref)
     except Exception as exc:
         logger.error("CTR %s filing failed: %s", ctr_id, exc)
         await pool.execute(
@@ -1033,20 +1036,20 @@ async def _file_str_background(str_id: str, tenant_id: str) -> None:
             xml_content, str_id,
         )
 
-        if GOAML_API_URL and GOAML_API_KEY:
-            result = await submit_to_nfiu(xml_content, "STR", fiu_ref)
-            goaml_ref = result.get("reference", result.get("raw", ""))
-            await pool.execute(
-                """UPDATE nfiu_strs
-                   SET status='filed', filed_at=now(), goaml_ref=$1
-                   WHERE id=$2""",
-                str(goaml_ref), str_id,
-            )
-            await publish_event("nfiu.str-filed", {
-                "tenantId": tenant_id, "strId": str_id,
-                "fiuRef": fiu_ref, "goamlRef": str(goaml_ref),
-            })
-            logger.info("STR %s filed to NFIU goaml_ref=%s", str_id, goaml_ref)
+        # CP-Gap2: gateway adapter handles live vs sandbox transparently
+        result = await submit_to_nfiu(xml_content, "STR", fiu_ref)
+        goaml_ref = result.get("reference", "")
+        await pool.execute(
+            """UPDATE nfiu_strs
+               SET status='filed', filed_at=now(), goaml_ref=$1
+               WHERE id=$2""",
+            str(goaml_ref), str_id,
+        )
+        await publish_event("nfiu.str-filed", {
+            "tenantId": tenant_id, "strId": str_id,
+            "fiuRef": fiu_ref, "goamlRef": str(goaml_ref),
+        })
+        logger.info("STR %s filed to NFIU goaml_ref=%s", str_id, goaml_ref)
     except Exception as exc:
         logger.error("STR %s filing failed: %s", str_id, exc)
         await pool.execute(

@@ -7,7 +7,10 @@ import setupAfterMiddlewares from "./setup/setupAfterMiddlewares";
 
 const app = express();
 
-app.use(cors({ origin: "*" }));
+const allowedOrigins = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(",")
+  : ["https://admin.54bank.ng", "https://app.54bank.ng"];
+app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
 
 app.use(compression());

@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,14 +66,19 @@ var (
 
 // TreasuryServer holds all services
 type TreasuryServer struct {
-	liquidityService  *LiquidityService
-	fxService         *FXService
-	investmentService *InvestmentService
-	interbankService  *InterbankService
-	almService        *ALMService
-	limitService      *LimitService
-	officerService    *OfficerService
-	middleware        *MiddlewareIntegration
+	liquidityService      *LiquidityService
+	fxService             *FXService
+	investmentService     *InvestmentService
+	interbankService      *InterbankService
+	almService            *ALMService
+	limitService          *LimitService
+	officerService        *OfficerService
+	counterpartyService   *CounterpartyService
+	dealBlotterService    *DealBlotterService
+	markToMarketService   *MarkToMarketService
+	exposureService       *ExposureService
+	settlementService     *SettlementService
+	middleware            *MiddlewareIntegration
 }
 
 // NewTreasuryServer creates a new server instance
@@ -83,14 +89,19 @@ func NewTreasuryServer() *TreasuryServer {
 	}
 
 	return &TreasuryServer{
-		liquidityService:  NewLiquidityService(tenantID),
-		fxService:         NewFXService(tenantID),
-		investmentService: NewInvestmentService(tenantID),
-		interbankService:  NewInterbankService(tenantID),
-		almService:        NewALMService(tenantID),
-		limitService:      NewLimitService(tenantID),
-		officerService:    NewOfficerService(tenantID),
-		middleware:        NewMiddlewareIntegration(tenantID),
+		liquidityService:      NewLiquidityService(tenantID),
+		fxService:             NewFXService(tenantID),
+		investmentService:     NewInvestmentService(tenantID),
+		interbankService:      NewInterbankService(tenantID),
+		almService:            NewALMService(tenantID),
+		limitService:          NewLimitService(tenantID),
+		officerService:        NewOfficerService(tenantID),
+		counterpartyService:   NewCounterpartyService(tenantID),
+		dealBlotterService:    NewDealBlotterService(tenantID),
+		markToMarketService:   NewMarkToMarketService(tenantID),
+		exposureService:       NewExposureService(tenantID),
+		settlementService:     NewSettlementService(tenantID),
+		middleware:            NewMiddlewareIntegration(tenantID),
 	}
 }
 
@@ -417,6 +428,50 @@ func main() {
 	api.HandleFunc("/reports/weekly", server.getWeeklyReportHandler).Methods("GET")
 	api.HandleFunc("/reports/monthly", server.getMonthlyReportHandler).Methods("GET")
 	api.HandleFunc("/reports/regulatory", server.getRegulatoryReportHandler).Methods("GET")
+
+	// Front Office: Deal Blotter
+	api.HandleFunc("/blotter", server.getDealBlotterHandler).Methods("GET")
+
+	// Front Office: Counterparty Limits
+	api.HandleFunc("/counterparties", server.listCounterpartiesHandler).Methods("GET")
+	api.HandleFunc("/counterparties", server.createCounterpartyHandler).Methods("POST")
+	api.HandleFunc("/counterparties/{counterparty_id}", server.getCounterpartyHandler).Methods("GET")
+	api.HandleFunc("/counterparties/{counterparty_id}", server.updateCounterpartyHandler).Methods("PUT")
+	api.HandleFunc("/counterparties/{counterparty_id}/check-limit", server.checkCounterpartyLimitHandler).Methods("POST")
+
+	// Middle Office: Mark-to-Market
+	api.HandleFunc("/mtm/configs", server.listMTMConfigsHandler).Methods("GET")
+	api.HandleFunc("/mtm/configs/{config_id}", server.updateMTMConfigHandler).Methods("PUT")
+	api.HandleFunc("/mtm/revalue/fx", server.revalueFXHandler).Methods("POST")
+	api.HandleFunc("/mtm/revalue/fixed-income", server.revalueFixedIncomeHandler).Methods("POST")
+	api.HandleFunc("/mtm/valuations", server.getMTMValuationsHandler).Methods("GET")
+
+	// Middle Office: Exposure / VaR
+	api.HandleFunc("/exposure", server.getExposureHandler).Methods("GET")
+	api.HandleFunc("/exposure/compute", server.computeExposureHandler).Methods("POST")
+	api.HandleFunc("/exposure/history", server.getExposureHistoryHandler).Methods("GET")
+
+	// Back Office: Deal Confirmations
+	api.HandleFunc("/confirmations", server.listConfirmationsHandler).Methods("GET")
+	api.HandleFunc("/confirmations", server.createConfirmationHandler).Methods("POST")
+	api.HandleFunc("/confirmations/{confirmation_id}/send", server.sendConfirmationHandler).Methods("POST")
+
+	// Back Office: Settlement Instructions
+	api.HandleFunc("/settlement-instructions", server.listSettlementInstructionsHandler).Methods("GET")
+	api.HandleFunc("/settlement-instructions", server.createSettlementInstructionHandler).Methods("POST")
+	api.HandleFunc("/settlement-instructions/{instruction_id}", server.getSettlementInstructionHandler).Methods("GET")
+	api.HandleFunc("/settlement-instructions/{instruction_id}/instruct", server.instructSettlementHandler).Methods("POST")
+	api.HandleFunc("/settlement-instructions/{instruction_id}/confirm", server.confirmSettlementHandler).Methods("POST")
+
+	// Back Office: Nostro Reconciliation
+	api.HandleFunc("/nostro-reconciliation", server.listNostroReconciliationHandler).Methods("GET")
+	api.HandleFunc("/nostro-reconciliation", server.createNostroReconciliationHandler).Methods("POST")
+	api.HandleFunc("/nostro-reconciliation/{entry_id}", server.getNostroReconciliationHandler).Methods("GET")
+	api.HandleFunc("/nostro-reconciliation/{entry_id}/status", server.updateNostroReconciliationStatusHandler).Methods("PUT")
+
+	// Audit Events
+	api.HandleFunc("/audit-events", server.listAuditEventsHandler).Methods("GET")
+
 	registerMissingRoutes(api)
 
 	port := os.Getenv("PORT")
@@ -632,16 +687,53 @@ func (s *TreasuryServer) createFXDealHandler(w http.ResponseWriter, r *http.Requ
 	tenantID := getTenantID(r)
 	officerID := getOfficerID(r)
 
+	// Idempotency check
+	if key := idempotencyKey(r); key != "" {
+		if handleIdempotency(w, r, tenantID) {
+			return
+		}
+	}
+
 	var req CreateFXDealRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
+	// Counterparty limit check before deal confirmation
+	if req.CounterPartyID != "" {
+		checkReq := &CheckCounterpartyLimitRequest{
+			CounterpartyID: req.CounterPartyID,
+			DealAmount:     req.BuyAmount,
+			Currency:       req.BuyCurrency,
+			DealType:       "fx_" + req.DealType,
+		}
+		result, err := s.counterpartyService.CheckLimit(tenantID, checkReq, s.fxService, s.interbankService, s.investmentService)
+		if err != nil {
+			respondError(w, http.StatusServiceUnavailable, "counterparty limit check failed: "+err.Error())
+			return
+		}
+		if !result.Allowed {
+			respondError(w, http.StatusBadRequest, result.Reason)
+			return
+		}
+	}
+
 	deal, err := s.fxService.CreateFXDeal(tenantID, officerID, &req)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	// Audit event
+	logAuditEvent(tenantID, officerID, "fx_deal_created", "fx_deal", deal.DealID, map[string]interface{}{
+		"dealType": req.DealType, "buyAmount": req.BuyAmount, "buyCurrency": req.BuyCurrency,
+		"sellAmount": req.SellAmount, "sellCurrency": req.SellCurrency, "counterparty": req.CounterParty,
+	})
+
+	// Store idempotency response
+	if key := idempotencyKey(r); key != "" {
+		storeIdempotencyResponse(tenantID, key, r.URL.Path, deal)
 	}
 
 	fxDealsTotal.WithLabelValues(req.DealType, "pending").Inc()
@@ -903,16 +995,53 @@ func (s *TreasuryServer) createInterbankDealHandler(w http.ResponseWriter, r *ht
 	tenantID := getTenantID(r)
 	officerID := getOfficerID(r)
 
+	// Idempotency check
+	if key := idempotencyKey(r); key != "" {
+		if handleIdempotency(w, r, tenantID) {
+			return
+		}
+	}
+
 	var req CreateInterbankDealRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
+	// Counterparty limit check before deal confirmation
+	if req.CounterPartyID != "" {
+		checkReq := &CheckCounterpartyLimitRequest{
+			CounterpartyID: req.CounterPartyID,
+			DealAmount:     req.Principal,
+			Currency:       req.Currency,
+			DealType:       "money_market_" + req.DealType,
+		}
+		result, err := s.counterpartyService.CheckLimit(tenantID, checkReq, s.fxService, s.interbankService, s.investmentService)
+		if err != nil {
+			respondError(w, http.StatusServiceUnavailable, "counterparty limit check failed: "+err.Error())
+			return
+		}
+		if !result.Allowed {
+			respondError(w, http.StatusBadRequest, result.Reason)
+			return
+		}
+	}
+
 	deal, err := s.interbankService.CreateInterbankDeal(tenantID, officerID, &req)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+
+	// Audit event
+	logAuditEvent(tenantID, officerID, "interbank_deal_created", "interbank_deal", deal.DealID, map[string]interface{}{
+		"dealType": req.DealType, "principal": req.Principal, "currency": req.Currency,
+		"counterparty": req.CounterParty, "interestRate": req.InterestRate,
+	})
+
+	// Store idempotency response
+	if key := idempotencyKey(r); key != "" {
+		storeIdempotencyResponse(tenantID, key, r.URL.Path, deal)
 	}
 
 	interbankDealsTotal.WithLabelValues(req.DealType, "pending").Inc()
@@ -1488,4 +1617,422 @@ func (s *TreasuryServer) generateRegulatoryReport(tenantID, reportType string) m
 		"fxPosition":  "within_limit",
 		"generatedAt": time.Now().Format(time.RFC3339),
 	}
+}
+
+
+
+// --- Idempotency helper for deal capture paths ---
+
+func idempotencyKey(r *http.Request) string {
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" {
+		key = r.Header.Get("x-idempotency-key")
+	}
+	return key
+}
+
+func handleIdempotency(w http.ResponseWriter, r *http.Request, tenantID string) bool {
+	key := idempotencyKey(r)
+	if key == "" {
+		return false // no idempotency key, proceed normally
+	}
+	ik, err := checkIdempotency(tenantID, key)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, "idempotency check failed")
+		return true
+	}
+	if ik != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Idempotency-Replay", "true")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(ik.Response))
+		return true
+	}
+	return false
+}
+
+func storeIdempotencyResponse(tenantID, key, path string, data interface{}) {
+	b, _ := json.Marshal(data)
+	if err := storeIdempotency(tenantID, key, path, string(b)); err != nil {
+		log.Printf("[idempotency] store failed: %v", err)
+	}
+}
+
+// --- Front Office: Deal Blotter handlers ---
+
+func (s *TreasuryServer) getDealBlotterHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	assetClass := r.URL.Query().Get("asset_class")
+	status := r.URL.Query().Get("status")
+	fromDate := r.URL.Query().Get("from_date")
+	toDate := r.URL.Query().Get("to_date")
+	entries, err := s.dealBlotterService.GetBlotter(tenantID, assetClass, status, fromDate, toDate)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"entries": entries})
+}
+
+// --- Front Office: Counterparty handlers ---
+
+func (s *TreasuryServer) listCounterpartiesHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	cps, err := s.counterpartyService.ListCounterparties(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"counterparties": cps})
+}
+
+func (s *TreasuryServer) createCounterpartyHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	var req CreateCounterpartyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	cp, err := s.counterpartyService.CreateCounterparty(tenantID, &req)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusCreated, cp)
+}
+
+func (s *TreasuryServer) getCounterpartyHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	cpID := vars["counterparty_id"]
+	tenantID := getTenantID(r)
+	cp, err := s.counterpartyService.GetCounterparty(tenantID, cpID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "counterparty not found")
+		return
+	}
+	respondJSON(w, http.StatusOK, cp)
+}
+
+func (s *TreasuryServer) updateCounterpartyHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	cpID := vars["counterparty_id"]
+	tenantID := getTenantID(r)
+	var cp Counterparty
+	if err := json.NewDecoder(r.Body).Decode(&cp); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	cp.CounterpartyID = cpID
+	cp.TenantID = tenantID
+	if err := s.counterpartyService.UpdateCounterparty(tenantID, &cp); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, cp)
+}
+
+func (s *TreasuryServer) checkCounterpartyLimitHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	cpID := vars["counterparty_id"]
+	tenantID := getTenantID(r)
+	var req CheckCounterpartyLimitRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	req.CounterpartyID = cpID
+	result, err := s.counterpartyService.CheckLimit(tenantID, &req, s.fxService, s.interbankService, s.investmentService)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, result)
+}
+
+// --- Middle Office: Mark-to-Market handlers ---
+
+func (s *TreasuryServer) listMTMConfigsHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	configs, err := s.markToMarketService.GetConfigs(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"configs": configs})
+}
+
+func (s *TreasuryServer) updateMTMConfigHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	configID := vars["config_id"]
+	tenantID := getTenantID(r)
+	var cfg MarkToMarketConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	cfg.ConfigID = configID
+	cfg.TenantID = tenantID
+	if err := s.markToMarketService.UpdateConfig(tenantID, &cfg); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, cfg)
+}
+
+func (s *TreasuryServer) revalueFXHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	vals, err := s.markToMarketService.RevalueFX(tenantID, s.fxService)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"valuations": vals})
+}
+
+func (s *TreasuryServer) revalueFixedIncomeHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	vals, err := s.markToMarketService.RevalueFixedIncome(tenantID, s.investmentService)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"valuations": vals})
+}
+
+func (s *TreasuryServer) getMTMValuationsHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	vals, err := s.markToMarketService.GetLatestValuations(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"valuations": vals})
+}
+
+// --- Middle Office: Exposure handlers ---
+
+func (s *TreasuryServer) getExposureHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	exposure, err := s.exposureService.GetLatestExposure(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, exposure)
+}
+
+func (s *TreasuryServer) computeExposureHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	exposure, err := s.exposureService.ComputeExposure(tenantID, s.fxService, s.interbankService, s.investmentService)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, exposure)
+}
+
+func (s *TreasuryServer) getExposureHistoryHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	limit := 30
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	history, err := s.exposureService.GetExposureHistory(tenantID, limit)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"history": history})
+}
+
+// --- Back Office: Confirmation handlers ---
+
+func (s *TreasuryServer) listConfirmationsHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	confs, err := s.settlementService.ListConfirmations(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"confirmations": confs})
+}
+
+func (s *TreasuryServer) createConfirmationHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	var req struct {
+		DealID         string `json:"dealID"`
+		DealType       string `json:"dealType"`
+		CounterParty   string `json:"counterParty"`
+		CounterPartyID string `json:"counterPartyID"`
+		Details        string `json:"details"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	conf, err := s.settlementService.GenerateConfirmation(tenantID, req.DealID, req.DealType, req.CounterParty, req.CounterPartyID, req.Details)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusCreated, conf)
+}
+
+func (s *TreasuryServer) sendConfirmationHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	confID := vars["confirmation_id"]
+	tenantID := getTenantID(r)
+	conf, err := s.settlementService.MarkConfirmationSent(tenantID, confID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, conf)
+}
+
+// --- Back Office: Settlement Instruction handlers ---
+
+func (s *TreasuryServer) listSettlementInstructionsHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	insts, err := s.settlementService.ListSettlementInstructions(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"instructions": insts})
+}
+
+func (s *TreasuryServer) createSettlementInstructionHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	var req CreateSettlementInstructionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	inst, err := s.settlementService.CreateSettlementInstruction(tenantID, &req)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusCreated, inst)
+}
+
+func (s *TreasuryServer) getSettlementInstructionHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	instID := vars["instruction_id"]
+	tenantID := getTenantID(r)
+	inst, err := s.settlementService.GetSettlementInstruction(tenantID, instID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "settlement instruction not found")
+		return
+	}
+	respondJSON(w, http.StatusOK, inst)
+}
+
+func (s *TreasuryServer) instructSettlementHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	instID := vars["instruction_id"]
+	tenantID := getTenantID(r)
+	inst, err := s.settlementService.MarkInstructionInstructed(tenantID, instID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, inst)
+}
+
+func (s *TreasuryServer) confirmSettlementHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	instID := vars["instruction_id"]
+	tenantID := getTenantID(r)
+	inst, err := s.settlementService.ConfirmSettlementInstruction(tenantID, instID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, inst)
+}
+
+// --- Back Office: Nostro Reconciliation handlers ---
+
+func (s *TreasuryServer) listNostroReconciliationHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	entries, err := s.settlementService.ListNostroReconciliationEntries(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"entries": entries})
+}
+
+func (s *TreasuryServer) createNostroReconciliationHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	var req CreateNostroReconciliationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	entry, err := s.settlementService.CreateNostroReconciliationEntry(tenantID, &req)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusCreated, entry)
+}
+
+func (s *TreasuryServer) getNostroReconciliationHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	entryID := vars["entry_id"]
+	tenantID := getTenantID(r)
+	entry, err := s.settlementService.GetNostroReconciliationEntry(tenantID, entryID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "nostro reconciliation entry not found")
+		return
+	}
+	respondJSON(w, http.StatusOK, entry)
+}
+
+func (s *TreasuryServer) updateNostroReconciliationStatusHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	entryID := vars["entry_id"]
+	tenantID := getTenantID(r)
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	entry, err := s.settlementService.UpdateNostroReconciliationStatus(tenantID, entryID, req.Status)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondJSON(w, http.StatusOK, entry)
+}
+
+// --- Audit Events handler ---
+
+func (s *TreasuryServer) listAuditEventsHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := getTenantID(r)
+	entityType := r.URL.Query().Get("entity_type")
+	entityID := r.URL.Query().Get("entity_id")
+	all, err := auditEventRepo.list(tenantID)
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	var filtered []*AuditEvent
+	for _, e := range all {
+		if entityType != "" && e.EntityType != entityType {
+			continue
+		}
+		if entityID != "" && e.EntityID != entityID {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"events": filtered})
 }

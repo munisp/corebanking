@@ -1,8 +1,6 @@
 module journal-posting
 
-go 1.22.7
-
-toolchain go1.22.12
+go 1.23.0
 
 require shared/otel/go v0.0.0
 
@@ -12,7 +10,7 @@ require (
 	github.com/IBM/sarama v1.43.3
 	github.com/lib/pq v1.10.9
 	github.com/munisp/corebanking/pkg/tbclient v0.0.0
-	golang.org/x/sync v0.10.0
+	golang.org/x/sync v0.11.0
 )
 
 require (
@@ -72,8 +70,8 @@ require (
 	go.temporal.io/sdk v1.33.0 // indirect
 	go.temporal.io/sdk/contrib/opentelemetry v0.6.0 // indirect
 	golang.org/x/arch v0.12.0 // indirect
-	golang.org/x/sys v0.28.0 // indirect
-	golang.org/x/text v0.21.0 // indirect
+	golang.org/x/sys v0.30.0 // indirect
+	golang.org/x/text v0.22.0 // indirect
 	golang.org/x/time v0.3.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20241209162323-e6fa225c2576 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20241209162323-e6fa225c2576 // indirect
@@ -99,10 +97,10 @@ require (
 	github.com/klauspost/compress v1.17.9 // indirect
 	github.com/pierrec/lz4/v4 v4.1.21 // indirect
 	github.com/rcrowley/go-metrics v0.0.0-20201227073835-cf1acfcdf475 // indirect
-	github.com/redis/go-redis/v9 v9.7.0
+	github.com/redis/go-redis/v9 v9.7.3
 	github.com/tigerbeetle/tigerbeetle-go v0.17.0 // indirect
-	golang.org/x/crypto v0.31.0 // indirect
-	golang.org/x/net v0.32.0 // indirect
+	golang.org/x/crypto v0.35.0 // indirect
+	golang.org/x/net v0.36.0 // indirect
 )
 
 replace github.com/munisp/corebanking/pkg/tbclient => ../../pkg/tbclient

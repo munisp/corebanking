@@ -7,12 +7,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"github.com/IBM/sarama"
 	"io"
 	"log"
+	"math/big"
 	"math/rand"
 	"net"
 	"net/http"
@@ -428,7 +433,7 @@ var (
 func init() {
 	jwtSecret = os.Getenv("JWT_SECRET")
 	if jwtSecret == "" {
-		jwtSecret = "54link-dev-jwt-secret-change-in-production"
+		log.Fatal("JWT_SECRET environment variable is required")
 	}
 	rateLimiter.maxRate = 100
 	rateLimiter.tokens = 100

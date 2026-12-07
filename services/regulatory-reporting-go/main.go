@@ -403,6 +403,146 @@ func initDB() {
 	log.Printf("[regulatory-reporting-go] DB initialized")
 }
 
+// ── Gap-2: CBN eFASS handlers ────────────────────────────────────────────────
+
+func handleEFASSTypes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		respondJSON(w, 405, map[string]string{"error": "GET required"})
+		return
+	}
+	types := []map[string]interface{}{}
+	for rt, rules := range efassFieldCatalog {
+		types = append(types, map[string]interface{}{
+			"return_type": rt,
+			"field_count": len(rules),
+		})
+	}
+	respondJSON(w, 200, map[string]interface{}{"return_types": types, "count": len(types)})
+}
+
+func handleEFASSValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		ReturnType EFASSReturnType        `json:"return_type"`
+		Payload    map[string]interface{} `json:"payload"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid json", "detail": err.Error()})
+		return
+	}
+	if body.ReturnType == "" {
+		respondJSON(w, 400, map[string]string{"error": "return_type is required"})
+		return
+	}
+	errs := ValidateEFASSReturn(body.ReturnType, body.Payload)
+	valid := len(errs) == 0
+	result := map[string]interface{}{
+		"valid":   valid,
+		"errors":  errs,
+		"checked": len(efassFieldCatalog[body.ReturnType]),
+	}
+	if !valid {
+		respondJSON(w, 422, result)
+		return
+	}
+	respondJSON(w, 200, result)
+}
+
+func handleEFASSSubmit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		ReturnType  EFASSReturnType        `json:"return_type"`
+		Period      string                 `json:"period"`
+		BankCode    string                 `json:"bank_code"`
+		Payload     map[string]interface{} `json:"payload"`
+		SubmittedBy string                 `json:"submitted_by"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid json", "detail": err.Error()})
+		return
+	}
+	if body.ReturnType == "" || body.Period == "" || body.BankCode == "" {
+		respondJSON(w, 400, map[string]string{"error": "return_type, period, and bank_code are required"})
+		return
+	}
+	// Validate before submission
+	validationErrs := ValidateEFASSReturn(body.ReturnType, body.Payload)
+	if len(validationErrs) > 0 {
+		respondJSON(w, 422, map[string]interface{}{
+			"error":  "validation_failed",
+			"errors": validationErrs,
+		})
+		return
+	}
+
+	// Tenant from verified JWT claims (fail-closed)
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if tenantID == "" {
+		respondJSON(w, 403, map[string]string{"error": "tenant required"})
+		return
+	}
+
+	sub := EFASSSubmission{
+		ReturnType:  body.ReturnType,
+		Period:      body.Period,
+		BankCode:    body.BankCode,
+		Payload:     body.Payload,
+		TenantID:    tenantID,
+		SubmittedBy: body.SubmittedBy,
+		SubmittedAt: time.Now().UTC(),
+	}
+
+	gw := getEFASSGateway()
+	result, err := gw.Submit(sub)
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"error": "gateway_error", "detail": err.Error()})
+		return
+	}
+
+	// Persist audit record
+	if db != nil {
+		auditJSON, _ := json.Marshal(map[string]interface{}{
+			"return_type": body.ReturnType,
+			"period":      body.Period,
+			"bank_code":   body.BankCode,
+			"tenant_id":   tenantID,
+			"gateway_ref": result.GatewayRef,
+			"status":      result.Status,
+			"errors":      result.Errors,
+		})
+		_, _ = db.Exec(`
+			INSERT INTO regulatory_reports (id, report_type, status, metadata, tenant_id, created_at)
+			VALUES ($1, $2, $3, $4, $5, NOW())
+		`, result.GatewayRef, string(body.ReturnType), result.Status, string(auditJSON), tenantID)
+	}
+
+	code := 200
+	if !result.Success {
+		code = 422
+	}
+	respondJSON(w, code, result)
+}
+
+func handleEFASSGatewayHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		respondJSON(w, 405, map[string]string{"error": "GET required"})
+		return
+	}
+	gw := getEFASSGateway()
+	h, err := gw.Health()
+	if err != nil {
+		respondJSON(w, 503, map[string]interface{}{"reachable": false, "error": err.Error()})
+		return
+	}
+	respondJSON(w, 200, h)
+}
+
 func main() {
 	startJWKSRefresh()
 	initDB()
@@ -417,6 +557,11 @@ func main() {
 	http.HandleFunc("/v1/regulatory-reporting/list", handleList)
 	http.HandleFunc("/v1/regulatory-reporting/create", handleCreate)
 	http.HandleFunc("/v1/regulatory-reporting/stats", handleStats)
+	// Gap-2: CBN eFASS certification endpoints
+	http.HandleFunc("/v1/efass/types", handleEFASSTypes)
+	http.HandleFunc("/v1/efass/validate", handleEFASSValidate)
+	http.HandleFunc("/v1/efass/submit", handleEFASSSubmit)
+	http.HandleFunc("/v1/efass/gateway-health", handleEFASSGatewayHealth)
 	log.Printf("Regulatory Reporting Service (Go) on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

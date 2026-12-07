@@ -3,6 +3,8 @@ import unittest
 import json
 from unittest.mock import patch, MagicMock
 import sys, os
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost/test")
+os.environ.setdefault("JWT_SECRET", "test-secret-for-unit-tests-only")
 sys.path.insert(0, os.path.dirname(__file__))
 
 class TestHealthEndpoints(unittest.TestCase):

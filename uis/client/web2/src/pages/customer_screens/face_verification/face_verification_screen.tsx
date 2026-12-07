@@ -11,8 +11,11 @@ const FaceVerificationScreen = () => {
   // Check if this is from onboarding or KYC
   const isFromOnboarding = location.pathname.includes('/onboarding-');
   
-  // Face verification URL with query parameters
-  const verificationUrl = 'https://e5b5cb9fed75.ngrok-free.app?verification_id=2673c57a-d2b0-48f9-b622-6d0a5a4d4a5d&identity_provider=default&metadata={"keycloak_id":"d73e9fee-0ab4-467b-bb8c-54742e2e8a2c","tenant_id":"lilia"}';
+  // Face verification URL — must be configured per tenant via env
+  const verificationUrl = import.meta.env.VITE_FACE_VERIFICATION_URL || '';
+  if (!verificationUrl) {
+    console.error('VITE_FACE_VERIFICATION_URL is not configured');
+  }
   
   const handleVerificationComplete = () => {
     // Update tier status

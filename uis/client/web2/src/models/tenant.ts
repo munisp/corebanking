@@ -302,7 +302,7 @@ export const DEFAULT_TENANT_DATA: TenantServerResponse = {
         config: {
           realm: '51link_54link-dev',
           public_rsa_key:
-            'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3RWvyq55AnZjQ5VIEVjdRPBfvwdMJTMT3tVel94cI9sim25ePnMUOpWdQdSt+NGmMFkEa42ys9e/+NVdnCA9/WjPw10M+gzFM6Ml913o6smwl5qTAvvYJnK3QlUisrt0sul617gfx6aRS6nt/W4f297R0I3p12R/nLpCaqZ5TYIQkTpCewab3mHmsJr+cnrD6mJC5Gfkzrl2HtqaHokPucYs/ClyogdT0aALpXoi7EQsYGlUp4W94ZLx9XD9XaHPxCZk+qobeKVU3Z0CxWp60CPdeJviHehOWTfFwyH1WAkoTFBoCexbH4BzqWJRTn4h3N0ES2DBXyu6CMwEalETLQIDAQAB',
+            'CONFIGURED_AT_RUNTIME',
         },
       },
       {
@@ -325,7 +325,7 @@ export const DEFAULT_TENANT_DATA: TenantServerResponse = {
             created_at: '2025-12-10 11:51:56',
             deleted_at: null,
             updated_at: '2025-12-10 11:51:56',
-            keycloak_id: 'mint_account_54link-dev',
+            keycloak_id: 'CONFIGURED_AT_RUNTIME',
             account_number: '5400000001',
           },
           message: 'Success',

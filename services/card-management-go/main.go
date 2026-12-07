@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"card-management-go/hsm"
 )
 
 // _jitterW11 applies full jitter to retry backoff sleeps (GPT-04): returns a
@@ -82,6 +84,54 @@ var coreBankURL = func() string {
 	}
 	return v
 }()
+
+// --- HSM Provider (global, safe for concurrent use) ---
+var (
+	hsmProvider hsm.Provider
+	hsmOnce     sync.Once
+	hsmInitErr  error
+)
+
+// getHSM returns the singleton HSM provider, initializing it on first call.
+// If initialization fails, subsequent calls return the same error (fail-closed).
+func getHSM() (hsm.Provider, error) {
+	hsmOnce.Do(func() {
+		providerName := os.Getenv("HSM_PROVIDER")
+		if providerName == "" {
+			providerName = "software"
+		}
+		cfg := map[string]string{
+			"kek_env":     os.Getenv("HSM_SOFTWARE_KEK"),
+			"kek_file":    os.Getenv("HSM_SOFTWARE_KEK_FILE"),
+			"kek_version": os.Getenv("HSM_KEK_VERSION"),
+		}
+		hsmProvider, hsmInitErr = hsm.DefaultRegistry().Create(providerName, cfg)
+	})
+	if hsmInitErr != nil {
+		return nil, hsmInitErr
+	}
+	return hsmProvider, nil
+}
+
+// hsmHealthOr503 writes a 503 if the HSM provider is unavailable.
+func hsmHealthOr503(w http.ResponseWriter, r *http.Request) bool {
+	provider, err := getHSM()
+	if err != nil {
+		log.Printf("[%s] HSM unavailable: %v", serviceName, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "hsm_unavailable", "detail": err.Error()})
+		return false
+	}
+	if err := provider.Health(r.Context()); err != nil {
+		log.Printf("[%s] HSM health check failed: %v", serviceName, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "hsm_unavailable", "detail": err.Error()})
+		return false
+	}
+	return true
+}
 
 type CardRequest struct {
 	CustomerID string `json:"customer_id"`
@@ -246,12 +296,84 @@ func validateCardAction(action string, status string) bool {
 }
 
 func issueCardHandler(w http.ResponseWriter, r *http.Request) {
+	if !hsmHealthOr503(w, r) {
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+
 	var req CardRequest
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResp(w, 400, map[string]interface{}{"error": "invalid JSON"})
+		return
+	}
+
 	masked := generateMaskedPAN(req.Scheme)
 	limit := cardLimit(req.CardType)
 	fee := annualFee(req.CardType)
-	jsonResp(w, 200, map[string]interface{}{"masked_pan": masked, "card_type": req.CardType, "limit": limit, "annual_fee": fee, "status": "inactive"})
+
+	// Generate a synthetic full PAN for storage (in production this comes from
+	// a BIN range manager / card personalization bureau).
+	fullPAN := fmt.Sprintf("%s%012d", func() string {
+		if req.Scheme == "visa" {
+			return "4061"
+		}
+		return "5399"
+	}(), time.Now().UnixNano()%1000000000000)
+
+	// Generate HSM-backed key for this card's PIN block
+	provider, _ := getHSM()
+	keyID, err := provider.GenerateKey(r.Context(), tenantID, hsm.PurposePINBlock, "AES-256")
+	if err != nil {
+		log.Printf("[%s] HSM key generation failed: %v", serviceName, err)
+		jsonResp(w, 503, map[string]interface{}{"error": "hsm_key_generation_failed"})
+		return
+	}
+
+	// Encrypt card number under the HSM (PG stores only ciphertext reference)
+	encPAN, err := provider.Encrypt(r.Context(), tenantID, keyID, []byte(fullPAN))
+	if err != nil {
+		log.Printf("[%s] HSM encrypt failed: %v", serviceName, err)
+		jsonResp(w, 503, map[string]interface{}{"error": "hsm_encrypt_failed"})
+		return
+	}
+
+	var cardID string
+	if db != nil {
+		err = db.QueryRowContext(r.Context(),
+			`INSERT INTO cards (card_number_hash, masked_pan, customer_id, account_id, card_type, scheme, status, expiry_month, expiry_year, daily_limit_kobo, monthly_limit_kobo, tenant_id, hsm_key_id, issued_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, NOW()) RETURNING id`,
+			base64.StdEncoding.EncodeToString(encPAN), // encrypted PAN, not a hash
+			masked,
+			req.CustomerID,
+			req.CustomerID, // account_id placeholder
+			req.CardType,
+			req.Scheme,
+			int(time.Now().Month()),
+			int(time.Now().Year()+3),
+			int64(limit*100),      // kobo
+			int64(limit*100*10),   // monthly = 10x daily
+			tenantID,
+			keyID,
+		).Scan(&cardID)
+		if err != nil {
+			log.Printf("[%s] card insert failed: %v", serviceName, err)
+			jsonResp(w, 500, map[string]interface{}{"error": "db_insert_failed"})
+			return
+		}
+	}
+
+	jsonResp(w, 200, map[string]interface{}{
+		"masked_pan": masked,
+		"card_type":  req.CardType,
+		"limit":      limit,
+		"annual_fee": fee,
+		"status":     "inactive",
+		"card_id":    cardID,
+		"hsm_key_id": keyID,
+	})
 }
 
 func cardActionHandler(w http.ResponseWriter, r *http.Request) {
@@ -270,11 +392,253 @@ func cardActionHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func pinGenHandler(w http.ResponseWriter, r *http.Request) {
+	if !hsmHealthOr503(w, r) {
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+
 	var req struct {
 		CardID string `json:"card_id"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	jsonResp(w, 200, map[string]interface{}{"card_id": req.CardID, "pin_block_generated": true, "delivery": "sms"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResp(w, 400, map[string]interface{}{"error": "invalid JSON"})
+		return
+	}
+
+	provider, _ := getHSM()
+
+	// Fetch card details including HSM key reference and masked PAN
+	var maskedPAN, keyID string
+	var encPAN string
+	if db != nil {
+		err := db.QueryRowContext(r.Context(),
+			`SELECT masked_pan, hsm_key_id, card_number_hash FROM cards WHERE id = $1 AND tenant_id::text = $2`,
+			req.CardID, tenantID).Scan(&maskedPAN, &keyID, &encPAN)
+		if err == sql.ErrNoRows {
+			jsonResp(w, 404, map[string]interface{}{"error": "card_not_found"})
+			return
+		}
+		if err != nil {
+			log.Printf("[%s] DB query failed: %v", serviceName, err)
+			jsonResp(w, 500, map[string]interface{}{"error": "db_query_failed"})
+			return
+		}
+	} else {
+		jsonResp(w, 503, map[string]interface{}{"error": "database_unavailable"})
+		return
+	}
+
+	// Generate a random 4-digit PIN and pack into ISO 9564 Format 0 PIN block
+	pin, err := hsm.SecureRandomPIN(4)
+	if err != nil {
+		log.Printf("[%s] PIN generation failed: %v", serviceName, err)
+		jsonResp(w, 503, map[string]interface{}{"error": "pin_generation_failed"})
+		return
+	}
+
+	// We need the clear PAN to build the PIN block. Decrypt it under the HSM.
+	encPANBytes, err := base64.StdEncoding.DecodeString(encPAN)
+	if err != nil {
+		log.Printf("[%s] decode encPAN failed: %v", serviceName, err)
+		jsonResp(w, 500, map[string]interface{}{"error": "decode_failed"})
+		return
+	}
+	clearPANBytes, err := provider.Decrypt(r.Context(), tenantID, keyID, encPANBytes)
+	if err != nil {
+		log.Printf("[%s] HSM decrypt failed: %v", serviceName, err)
+		jsonResp(w, 503, map[string]interface{}{"error": "hsm_decrypt_failed"})
+		return
+	}
+	clearPAN := string(clearPANBytes)
+
+	pinBlockEnc, err := hsm.FormatPINBlockForStorage(r.Context(), provider, tenantID, keyID, pin, clearPAN, 0)
+	if err != nil {
+		log.Printf("[%s] PIN block formatting failed: %v", serviceName, err)
+		jsonResp(w, 503, map[string]interface{}{"error": "pin_block_format_failed"})
+		return
+	}
+
+	// Persist encrypted PIN block in PG (never the clear PIN)
+	if db != nil {
+		_, err = db.ExecContext(r.Context(),
+			`UPDATE cards SET pin_block_encrypted = $1, pin_retries = 0, updated_at = NOW() WHERE id = $2 AND tenant_id::text = $3`,
+			base64.StdEncoding.EncodeToString(pinBlockEnc), req.CardID, tenantID)
+		if err != nil {
+			log.Printf("[%s] PIN persist failed: %v", serviceName, err)
+			jsonResp(w, 500, map[string]interface{}{"error": "pin_persist_failed"})
+			return
+		}
+	}
+
+	// In production the PIN is sent via secure channel (HSM-to-HSM) to SMS/gateway.
+	// We never log or return the clear PIN.
+	jsonResp(w, 200, map[string]interface{}{
+		"card_id":             req.CardID,
+		"pin_block_generated": true,
+		"delivery":            "sms",
+		"masked_pan":          maskedPAN,
+	})
+}
+
+// pinVerifyHandler validates a PIN entered by the cardholder.
+func pinVerifyHandler(w http.ResponseWriter, r *http.Request) {
+	if !hsmHealthOr503(w, r) {
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+
+	var req struct {
+		CardID string `json:"card_id"`
+		PIN    string `json:"pin"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResp(w, 400, map[string]interface{}{"error": "invalid JSON"})
+		return
+	}
+
+	provider, _ := getHSM()
+
+	var keyID string
+	var encPINBlock string
+	var pinRetries int
+	var encPAN string
+	if db != nil {
+		err := db.QueryRowContext(r.Context(),
+			`SELECT hsm_key_id, pin_block_encrypted, pin_retries, card_number_hash FROM cards WHERE id = $1 AND tenant_id::text = $2`,
+			req.CardID, tenantID).Scan(&keyID, &encPINBlock, &pinRetries, &encPAN)
+		if err == sql.ErrNoRows {
+			jsonResp(w, 404, map[string]interface{}{"error": "card_not_found"})
+			return
+		}
+		if err != nil {
+			jsonResp(w, 500, map[string]interface{}{"error": "db_query_failed"})
+			return
+		}
+	} else {
+		jsonResp(w, 503, map[string]interface{}{"error": "database_unavailable"})
+		return
+	}
+
+	if pinRetries >= 3 {
+		jsonResp(w, 403, map[string]interface{}{"error": "card_blocked", "reason": "too_many_pin_attempts"})
+		return
+	}
+
+	// Validate PIN policy
+	if err := hsm.ValidatePINPolicy(req.PIN); err != nil {
+		jsonResp(w, 400, map[string]interface{}{"error": "invalid_pin_policy"})
+		return
+	}
+
+	// Decrypt PAN for PIN block construction
+	encPANBytes, _ := base64.StdEncoding.DecodeString(encPAN)
+	clearPANBytes, err := provider.Decrypt(r.Context(), tenantID, keyID, encPANBytes)
+	if err != nil {
+		jsonResp(w, 503, map[string]interface{}{"error": "hsm_decrypt_failed"})
+		return
+	}
+
+	storedBlock, _ := base64.StdEncoding.DecodeString(encPINBlock)
+	if err := hsm.VerifyClearPIN(r.Context(), provider, tenantID, keyID, req.PIN, string(clearPANBytes), 0, storedBlock); err != nil {
+		// Increment retry counter
+		if db != nil {
+			db.ExecContext(r.Context(),
+				`UPDATE cards SET pin_retries = pin_retries + 1, updated_at = NOW() WHERE id = $1`,
+				req.CardID)
+		}
+		jsonResp(w, 401, map[string]interface{}{"error": "pin_verification_failed", "retries_remaining": 2 - pinRetries})
+		return
+	}
+
+	// Success: reset retries
+	if db != nil {
+		db.ExecContext(r.Context(),
+			`UPDATE cards SET pin_retries = 0, last_used_at = NOW(), updated_at = NOW() WHERE id = $1`,
+			req.CardID)
+	}
+
+	jsonResp(w, 200, map[string]interface{}{"verified": true, "card_id": req.CardID})
+}
+
+// --- Key Ceremony Admin Endpoints ---
+
+func keyCeremonyHandler(w http.ResponseWriter, r *http.Request) {
+	if !hsmHealthOr503(w, r) {
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+
+	var req hsm.CeremonyConfig
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResp(w, 400, map[string]interface{}{"error": "invalid JSON"})
+		return
+	}
+	req.TenantID = tenantID
+
+	ceremony := hsm.NewKeyCeremony(db, hsmProvider)
+	result, err := ceremony.PerformCeremony(r.Context(), req)
+	if err != nil {
+		log.Printf("[%s] Key ceremony failed: %v", serviceName, err)
+		jsonResp(w, 500, map[string]interface{}{"error": "ceremony_failed", "detail": err.Error()})
+		return
+	}
+
+	jsonResp(w, 200, map[string]interface{}{
+		"ceremony_id": result.CeremonyID,
+		"key_id":      result.KeyID,
+		"components":  len(result.Components),
+		"created_at":  result.CreatedAt,
+	})
+}
+
+func keyListHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	if db == nil {
+		jsonResp(w, 503, map[string]interface{}{"error": "database_unavailable"})
+		return
+	}
+	ceremony := hsm.NewKeyCeremony(db, hsmProvider)
+	keys, err := ceremony.ListActiveKeys(r.Context(), tenantID)
+	if err != nil {
+		jsonResp(w, 500, map[string]interface{}{"error": "list_failed", "detail": err.Error()})
+		return
+	}
+	jsonResp(w, 200, map[string]interface{}{"keys": keys})
+}
+
+func keyAuditHandler(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	if db == nil {
+		jsonResp(w, 503, map[string]interface{}{"error": "database_unavailable"})
+		return
+	}
+	ceremonyID := r.URL.Query().Get("ceremony_id")
+	if ceremonyID == "" {
+		jsonResp(w, 400, map[string]interface{}{"error": "ceremony_id required"})
+		return
+	}
+	ceremony := hsm.NewKeyCeremony(db, hsmProvider)
+	log, err := ceremony.AuditLog(r.Context(), ceremonyID)
+	if err != nil {
+		jsonResp(w, 500, map[string]interface{}{"error": "audit_failed", "detail": err.Error()})
+		return
+	}
+	jsonResp(w, 200, map[string]interface{}{"ceremony_id": ceremonyID, "log": log})
 }
 
 // --- Production Hardening ---
@@ -978,11 +1342,44 @@ func initSchema() {
     last_used_at TIMESTAMPTZ,
     blocked_reason VARCHAR(100),
     tenant_id UUID NOT NULL,
+    hsm_key_id VARCHAR(128),
+    pin_block_encrypted TEXT,
     issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ
 	)`)
 	if err != nil {
 		log.Fatalf("schema init failed: %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS hsm_key_metadata (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		tenant_id UUID NOT NULL,
+		purpose VARCHAR(32) NOT NULL,
+		algorithm VARCHAR(32) NOT NULL,
+		key_type VARCHAR(32) NOT NULL DEFAULT 'ZONE',
+		status VARCHAR(16) NOT NULL DEFAULT 'active',
+		hsm_key_handle VARCHAR(128) NOT NULL,
+		parent_key_id UUID,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		rotated_at TIMESTAMPTZ,
+		destroyed_at TIMESTAMPTZ
+	)`)
+	if err != nil {
+		log.Fatalf("hsm_key_metadata init failed: %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS key_ceremony_log (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		ceremony_id VARCHAR(64) NOT NULL,
+		tenant_id UUID NOT NULL,
+		step VARCHAR(64) NOT NULL,
+		actor VARCHAR(128) NOT NULL,
+		details JSONB,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	if err != nil {
+		log.Fatalf("key_ceremony_log init failed: %v", err)
 	}
 
 	// Outbox for event sourcing
@@ -1002,6 +1399,9 @@ func initSchema() {
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_cards_created ON cards(created_at DESC)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_key_meta_tenant ON hsm_key_metadata(tenant_id)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_key_meta_status ON hsm_key_metadata(status)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_ceremony_log_ceremony ON key_ceremony_log(ceremony_id)`)
 }
 
 func domainHandler(w http.ResponseWriter, r *http.Request) {
@@ -1390,6 +1790,17 @@ func main() {
 		port = "8080"
 	}
 	initDB()
+	if db != nil {
+		initSchema()
+	}
+
+	// Initialize HSM provider eagerly so that misconfiguration fails fast.
+	if _, err := getHSM(); err != nil {
+		log.Printf("[%s] WARNING: HSM provider not available: %v", serviceName, err)
+	} else {
+		log.Printf("[%s] HSM provider initialized: %s", serviceName, hsmProvider.Name())
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", readyzHandler)
 
@@ -1408,6 +1819,12 @@ func main() {
 	mux.Handle("/v1/cards/issue", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(issueCardHandler)))
 	mux.Handle("/v1/cards/action", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(cardActionHandler)))
 	mux.Handle("/v1/cards/pin-gen", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(pinGenHandler)))
+	mux.Handle("/v1/cards/pin-verify", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(pinVerifyHandler)))
+
+	// Key ceremony admin endpoints
+	mux.Handle("/v1/admin/keys/ceremony", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(keyCeremonyHandler)))
+	mux.Handle("/v1/admin/keys/list", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(keyListHandler)))
+	mux.Handle("/v1/admin/keys/audit", jwtMiddleware(jwtRealmURL(), http.HandlerFunc(keyAuditHandler)))
 
 	log.Printf("card-management-go listening on port %s", port)
 	tlsEnabled, tlsCert, tlsKey := getTLSConfig()
@@ -1434,6 +1851,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
+	if hsmProvider != nil {
+		_ = hsmProvider.Close()
+	}
 	log.Println("[card-management-go] Server stopped gracefully")
 }
 

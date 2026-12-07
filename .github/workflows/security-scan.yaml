@@ -1,0 +1,110 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [main, master, wave-12-alignment-integration, development]
+  pull_request:
+    branches: [main, master, wave-12-alignment-integration, development]
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  go-vuln-scan:
+    name: Go Vulnerability Scan (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Scan Go services
+        run: |
+          FAILED=0
+          for gomod in $(find services -maxdepth 2 -name "go.mod"); do
+            svc="$(dirname "$gomod")"
+            echo "::group::govulncheck $(basename "$svc")"
+            if ! (cd "$svc" && govulncheck ./...); then
+              FAILED=$((FAILED + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} Go service(s) have vulnerabilities"
+            exit 1
+          fi
+
+  rust-vuln-scan:
+    name: Rust Vulnerability Scan (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit
+      - name: Scan Rust services
+        run: |
+          FAILED=0
+          for cargotoml in $(find services -maxdepth 2 -name "Cargo.toml"); do
+            svc="$(dirname "$cargotoml")"
+            echo "::group::cargo-audit $(basename "$svc")"
+            if ! (cd "$svc" && cargo audit); then
+              FAILED=$((FAILED + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} Rust service(s) have vulnerabilities"
+            exit 1
+          fi
+
+  python-vuln-scan:
+    name: Python Vulnerability Scan (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pip-audit
+        run: pip install pip-audit
+      - name: Scan Python services
+        run: |
+          FAILED=0
+          for req in $(find services -maxdepth 2 -name "requirements.txt"); do
+            svc="$(dirname "$req")"
+            echo "::group::pip-audit $(basename "$svc")"
+            if ! pip-audit -r "$req" --desc --format=json; then
+              FAILED=$((FAILED + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} Python service(s) have vulnerabilities"
+            exit 1
+          fi
+
+  node-vuln-scan:
+    name: Node.js Vulnerability Scan (npm audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Scan Node services
+        run: |
+          FAILED=0
+          for pkg in $(find services uis -maxdepth 2 -name "package.json"); do
+            svc="$(dirname "$pkg")"
+            echo "::group::npm audit $(basename "$svc")"
+            if ! (cd "$svc" && npm audit --audit-level=high); then
+              FAILED=$((FAILED + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} Node service(s) have high/critical vulnerabilities"
+            exit 1
+          fi

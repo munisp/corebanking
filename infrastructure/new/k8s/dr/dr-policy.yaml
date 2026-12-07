@@ -1,0 +1,202 @@
+# 54Bank Disaster Recovery Policy — Machine-Readable Service Tier Definitions
+# Encodes RPO/RTO targets per service tier, validated by the DR drill harness.
+#
+# Tiers:
+#   tier-0: Money paths — payments, ledger, deposits (RPO<=5min, RTO<=30min)
+#   tier-1: Core banking — accounts, cards, lending, KYC (RPO<=15min, RTO<=60min)
+#   tier-2: Operations — reporting, batch, analytics (RPO<=60min, RTO<=4h)
+#   tier-3: Support — notifications, CRM, non-critical (RPO<=4h, RTO<=24h)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dr-policy
+  namespace: dr-management
+  labels:
+    app.kubernetes.io/part-of: 54bank-dr
+    app.kubernetes.io/component: policy
+data:
+  policy.yaml: |
+    version: "1.0"
+    updated_at: "2024-12-01T00:00:00Z"
+    bank: "54Bank"
+    regulator: "CBN"
+    dr_sites:
+      primary:
+        name: lagos-dc1
+        region: lagos
+      secondary:
+        name: abuja-dc1
+        region: abuja
+
+    tiers:
+      tier-0:
+        name: "Money Paths"
+        description: "Customer-facing financial transactions, ledger, settlement"
+        services:
+          - core-payments
+          - core-deposits
+          - ledger-gl
+          - tigerbeetle
+          - reconciliation-service
+          - payments-hub-go
+          - fee-management-go
+          - interest-rate-engine-go
+          - account-service
+          - core-accounts
+        rpo_minutes: 5
+        rto_minutes: 30
+        rpo_seconds: 300
+        rto_seconds: 1800
+        data_loss_acceptable: false
+        synchronous_replication: true
+        cross_site_replication: true
+        automated_failover: false
+        manual_approval_required: true
+        backup_frequency: "5m"
+        wal_archiving: true
+        priority: 1
+
+      tier-1:
+        name: "Core Banking"
+        description: "Account management, cards, lending, KYC/AML, customer data"
+        services:
+          - core-lending
+          - core-cards
+          - card-management
+          - customer-management
+          - kyc-aml-screening-py
+          - compliance-kyc-aml
+          - compliance-fraud
+          - risk-manager-service
+          - auth-service
+          - identity-auth
+          - core-accounts
+          - account-opening-go
+          - account-lien-go
+          - account-statement-go
+          - savings-service
+        rpo_minutes: 15
+        rto_minutes: 60
+        rpo_seconds: 900
+        rto_seconds: 3600
+        data_loss_acceptable: false
+        synchronous_replication: false
+        cross_site_replication: true
+        automated_failover: false
+        manual_approval_required: true
+        backup_frequency: "15m"
+        wal_archiving: true
+        priority: 2
+
+      tier-2:
+        name: "Operations & Reporting"
+        description: "Batch processing, reporting, analytics, EOD, regulatory returns"
+        services:
+          - eod-processor-go
+          - batch-processing-py
+          - analytics-engine-py
+          - reporting-service
+          - regulatory-returns-service
+          - audit-service
+          - internal-auditor-service
+          - compliance-regulatory
+          - compliance-service
+          - carbon-service
+        rpo_minutes: 60
+        rto_minutes: 240
+        rpo_seconds: 3600
+        rto_seconds: 14400
+        data_loss_acceptable: true
+        data_loss_max_minutes: 60
+        synchronous_replication: false
+        cross_site_replication: true
+        automated_failover: false
+        manual_approval_required: false
+        backup_frequency: "1h"
+        wal_archiving: true
+        priority: 3
+
+      tier-3:
+        name: "Support & Channels"
+        description: "Notifications, CRM, helpdesk, non-critical web apps"
+        services:
+          - notification-service
+          - communication-hub
+          - channels-mobile-web
+          - channels-agents
+          - channels-messaging
+          - channels-voice
+          - customer-360-py
+          - relationship-manager-service
+          - employee-service
+          - admin-service
+          - client-web-app
+          - admin-web-app
+        rpo_minutes: 240
+        rto_minutes: 1440
+        rpo_seconds: 14400
+        rto_seconds: 86400
+        data_loss_acceptable: true
+        data_loss_max_minutes: 240
+        synchronous_replication: false
+        cross_site_replication: false
+        automated_failover: false
+        manual_approval_required: false
+        backup_frequency: "6h"
+        wal_archiving: false
+        priority: 4
+
+    infrastructure:
+      postgres:
+        rpo_minutes: 5
+        rto_minutes: 15
+        replication_mode: streaming
+        replication_sync: async
+        pitr_enabled: true
+        backup_retention_days: 30
+        wal_retention_hours: 48
+        cross_site: true
+
+      redis:
+        rpo_minutes: 1
+        rto_minutes: 5
+        replication_mode: sentinel
+        sentinel_nodes: 3
+        cross_site: true
+
+      kafka:
+        rpo_minutes: 5
+        rto_minutes: 15
+        replication_mode: mirrormaker2
+        replication_factor: 3
+        min_isr: 2
+        cross_site: true
+
+      tigerbeetle:
+        rpo_minutes: 0
+        rto_minutes: 10
+        replication_mode: raft
+        cluster_size: 3
+        cross_site: true
+
+      apisix:
+        rpo_minutes: 0
+        rto_minutes: 5
+        replication_mode: config_sync
+        cross_site: true
+
+    dr_drill:
+      schedule: "monthly"
+      notification_channel: "#dr-drills"
+      required_stakeholders:
+        - platform-engineering
+        - database-administration
+        - security-operations
+        - business-continuity
+        - compliance
+      success_criteria:
+        - rto_measured <= rto_target * 1.1
+        - rpo_measured <= rpo_target * 1.2
+        - data_integrity_verified: true
+        - all_tier_services_healthy: true
