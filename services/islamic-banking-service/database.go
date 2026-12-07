@@ -150,6 +150,17 @@ func initTables(db *sql.DB) {
 	initSalamTables(db)
 	initIstisnaTables(db)
 	initSukukTrancheAndCouponTables(db)
+	// New product tables
+	initWakalaTables(db)
+	initQardTables(db)
+	initArRahnTables(db)
+	// Profit distribution engine tables
+	initProfitDistributionTables(db)
+	// Enhanced feature tables
+	initSalamEnhancedTables(db)
+	initIstisnaEnhancedTables(db)
+	initMusharakaDiminishingTables(db)
+	initMurabahaEarlySettlementTable(db)
 
 	log.Println("Database tables initialized")
 }
@@ -779,6 +790,31 @@ func fetchProductByIDFromAllTypes(id, tenantID string) (interface{}, error) {
 		return product, nil
 	}
 
+	// Try Salam
+	if product, err := fetchSalamByIDTenant(id, tenantID); err == nil {
+		return product, nil
+	}
+
+	// Try Istisna
+	if product, err := fetchIstisnaByIDTenant(id, tenantID); err == nil {
+		return product, nil
+	}
+
+	// Try Wakala
+	if product, err := fetchWakalaByIDTenant(id, tenantID); err == nil {
+		return product, nil
+	}
+
+	// Try Qard
+	if product, err := fetchQardByIDTenant(id, tenantID); err == nil {
+		return product, nil
+	}
+
+	// Try Ar-Rahn
+	if product, err := fetchArRahnByIDTenant(id, tenantID); err == nil {
+		return product, nil
+	}
+
 	return nil, sql.ErrNoRows
 }
 
@@ -794,6 +830,11 @@ func updateProductStatusInAllTypes(id, tenantID string, status ProductStatus) er
 		`UPDATE ijara_products SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
 		`UPDATE takaful_products SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
 		`UPDATE sukuk_products SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
+		`UPDATE salam_contracts SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
+		`UPDATE istisna_contracts SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
+		`UPDATE wakala_accounts SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
+		`UPDATE qard_al_hasan_loans SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
+		`UPDATE ar_rahna_pawns SET status = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4`,
 	}
 
 	now := time.Now()
@@ -924,4 +965,170 @@ func fetchSukukByIDTenant(id, tenantID string) (*SukukProduct, error) {
 	}
 
 	return &p, nil
+}
+
+func fetchSalamByIDTenant(id, tenantID string) (*SalamContract, error) {
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var c SalamContract
+	err := db.QueryRow(`SELECT id, tenant_id, user_id, commodity, quantity, unit, contract_price, advance_ratio, delivery_date, status, reference_number, created_at, updated_at FROM salam_contracts WHERE id = $1 AND tenant_id = $2`, id, tenantID).Scan(&c.ID, &c.TenantID, &c.UserID, &c.Commodity, &c.Quantity, &c.Unit, &c.ContractPrice, &c.AdvanceRatio, &c.DeliveryDate, &c.Status, &c.ReferenceNumber, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func fetchIstisnaByIDTenant(id, tenantID string) (*IstisnaContract, error) {
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var c IstisnaContract
+	err := db.QueryRow(`SELECT id, tenant_id, user_id, project_name, manufacturer, total_contract_value, delivery_date, status, reference_number, created_at, updated_at FROM istisna_contracts WHERE id = $1 AND tenant_id = $2`, id, tenantID).Scan(&c.ID, &c.TenantID, &c.UserID, &c.ProjectName, &c.Manufacturer, &c.TotalContractValue, &c.DeliveryDate, &c.Status, &c.ReferenceNumber, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func fetchWakalaByIDTenant(id, tenantID string) (*WakalaAccount, error) {
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var a WakalaAccount
+	err := db.QueryRow(`SELECT id, tenant_id, user_id, account_name, investment_mandate, agency_fee_rate, performance_fee_rate, hurdle_rate, total_invested, current_nav, status, reference_number, created_at, updated_at FROM wakala_accounts WHERE id = $1 AND tenant_id = $2`, id, tenantID).Scan(&a.ID, &a.TenantID, &a.UserID, &a.AccountName, &a.InvestmentMandate, &a.AgencyFeeRate, &a.PerformanceFeeRate, &a.HurdleRate, &a.TotalInvested, &a.CurrentNAV, &a.Status, &a.ReferenceNumber, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func fetchQardByIDTenant(id, tenantID string) (*QardAlHasanLoan, error) {
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var l QardAlHasanLoan
+	err := db.QueryRow(`SELECT id, tenant_id, user_id, loan_amount, purpose, repayment_term_months, monthly_repayment, charity_pool_id, status, reference_number, application_date, approval_date, completion_date, created_at, updated_at FROM qard_al_hasan_loans WHERE id = $1 AND tenant_id = $2`, id, tenantID).Scan(&l.ID, &l.TenantID, &l.UserID, &l.LoanAmount, &l.Purpose, &l.RepaymentTermMonths, &l.MonthlyRepayment, &l.CharityPoolID, &l.Status, &l.ReferenceNumber, &l.ApplicationDate, &l.ApprovalDate, &l.CompletionDate, &l.CreatedAt, &l.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &l, nil
+}
+
+func fetchArRahnByIDTenant(id, tenantID string) (*ArRahnPawn, error) {
+	if db == nil {
+		return nil, sql.ErrNoRows
+	}
+	var p ArRahnPawn
+	err := db.QueryRow(`SELECT id, tenant_id, user_id, loan_amount, collateral_value, ltv_ratio, custody_fee_rate, custody_fee_monthly, auction_reserve_price, status, reference_number, application_date, maturity_date, default_date, created_at, updated_at FROM ar_rahna_pawns WHERE id = $1 AND tenant_id = $2`, id, tenantID).Scan(&p.ID, &p.TenantID, &p.UserID, &p.LoanAmount, &p.CollateralValue, &p.LTVRatio, &p.CustodyFeeRate, &p.CustodyFeeMonthly, &p.AuctionReservePrice, &p.Status, &p.ReferenceNumber, &p.ApplicationDate, &p.MaturityDate, &p.DefaultDate, &p.CreatedAt, &p.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// Tenant-scoped fetchAll for new products
+func fetchAllSalamByTenant(tenantID string) ([]SalamContract, error) {
+	if db == nil {
+		return []SalamContract{}, nil
+	}
+	rows, err := db.Query(`SELECT id, tenant_id, user_id, commodity, quantity, unit, contract_price, advance_ratio, delivery_date, status, reference_number, created_at, updated_at FROM salam_contracts WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SalamContract
+	for rows.Next() {
+		var c SalamContract
+		err := rows.Scan(&c.ID, &c.TenantID, &c.UserID, &c.Commodity, &c.Quantity, &c.Unit, &c.ContractPrice, &c.AdvanceRatio, &c.DeliveryDate, &c.Status, &c.ReferenceNumber, &c.CreatedAt, &c.UpdatedAt)
+		if err != nil {
+			continue
+		}
+		items = append(items, c)
+	}
+	return items, nil
+}
+
+func fetchAllIstisnaByTenant(tenantID string) ([]IstisnaContract, error) {
+	if db == nil {
+		return []IstisnaContract{}, nil
+	}
+	rows, err := db.Query(`SELECT id, tenant_id, user_id, project_name, manufacturer, total_contract_value, delivery_date, status, reference_number, created_at, updated_at FROM istisna_contracts WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []IstisnaContract
+	for rows.Next() {
+		var c IstisnaContract
+		err := rows.Scan(&c.ID, &c.TenantID, &c.UserID, &c.ProjectName, &c.Manufacturer, &c.TotalContractValue, &c.DeliveryDate, &c.Status, &c.ReferenceNumber, &c.CreatedAt, &c.UpdatedAt)
+		if err != nil {
+			continue
+		}
+		items = append(items, c)
+	}
+	return items, nil
+}
+
+func fetchAllWakalaByTenant(tenantID string) ([]WakalaAccount, error) {
+	if db == nil {
+		return []WakalaAccount{}, nil
+	}
+	rows, err := db.Query(`SELECT id, tenant_id, user_id, account_name, investment_mandate, agency_fee_rate, performance_fee_rate, hurdle_rate, total_invested, current_nav, status, reference_number, created_at, updated_at FROM wakala_accounts WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WakalaAccount
+	for rows.Next() {
+		var a WakalaAccount
+		err := rows.Scan(&a.ID, &a.TenantID, &a.UserID, &a.AccountName, &a.InvestmentMandate, &a.AgencyFeeRate, &a.PerformanceFeeRate, &a.HurdleRate, &a.TotalInvested, &a.CurrentNAV, &a.Status, &a.ReferenceNumber, &a.CreatedAt, &a.UpdatedAt)
+		if err != nil {
+			continue
+		}
+		items = append(items, a)
+	}
+	return items, nil
+}
+
+func fetchAllQardByTenant(tenantID string) ([]QardAlHasanLoan, error) {
+	if db == nil {
+		return []QardAlHasanLoan{}, nil
+	}
+	rows, err := db.Query(`SELECT id, tenant_id, user_id, loan_amount, purpose, repayment_term_months, monthly_repayment, charity_pool_id, status, reference_number, application_date, approval_date, completion_date, created_at, updated_at FROM qard_al_hasan_loans WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []QardAlHasanLoan
+	for rows.Next() {
+		var l QardAlHasanLoan
+		err := rows.Scan(&l.ID, &l.TenantID, &l.UserID, &l.LoanAmount, &l.Purpose, &l.RepaymentTermMonths, &l.MonthlyRepayment, &l.CharityPoolID, &l.Status, &l.ReferenceNumber, &l.ApplicationDate, &l.ApprovalDate, &l.CompletionDate, &l.CreatedAt, &l.UpdatedAt)
+		if err != nil {
+			continue
+		}
+		items = append(items, l)
+	}
+	return items, nil
+}
+
+func fetchAllArRahnByTenant(tenantID string) ([]ArRahnPawn, error) {
+	if db == nil {
+		return []ArRahnPawn{}, nil
+	}
+	rows, err := db.Query(`SELECT id, tenant_id, user_id, loan_amount, collateral_value, ltv_ratio, custody_fee_rate, custody_fee_monthly, auction_reserve_price, status, reference_number, application_date, maturity_date, default_date, created_at, updated_at FROM ar_rahna_pawns WHERE tenant_id = $1 ORDER BY created_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ArRahnPawn
+	for rows.Next() {
+		var p ArRahnPawn
+		err := rows.Scan(&p.ID, &p.TenantID, &p.UserID, &p.LoanAmount, &p.CollateralValue, &p.LTVRatio, &p.CustodyFeeRate, &p.CustodyFeeMonthly, &p.AuctionReservePrice, &p.Status, &p.ReferenceNumber, &p.ApplicationDate, &p.MaturityDate, &p.DefaultDate, &p.CreatedAt, &p.UpdatedAt)
+		if err != nil {
+			continue
+		}
+		items = append(items, p)
+	}
+	return items, nil
 }

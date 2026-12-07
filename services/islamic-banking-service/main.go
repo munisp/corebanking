@@ -97,6 +97,11 @@ const (
 	ProductIjara     ProductType = "ijara"
 	ProductTakaful   ProductType = "takaful"
 	ProductSukuk     ProductType = "sukuk"
+	ProductSalam     ProductType = "salam"
+	ProductIstisna   ProductType = "istisna"
+	ProductWakala    ProductType = "wakala"
+	ProductQard      ProductType = "qard"
+	ProductArRahn    ProductType = "ar_rahn"
 )
 
 // Lease Type for Ijara
@@ -540,6 +545,12 @@ func registerRoutes(router *gin.Engine) {
 			murabaha.POST("", applyForMurabaha)
 			murabaha.DELETE("/:id", cancelMurabaha)
 			murabaha.PATCH("/:id/status", updateMurabahaStatus)
+			// Feature 1: Installment Schedule
+			murabaha.POST("/:id/schedule", generateMurabahaScheduleHandler)
+			murabaha.GET("/:id/schedule", getMurabahaScheduleHandler)
+			// Early Settlement (Ibra/Rebate)
+			murabaha.POST("/:id/early-settlement", calculateMurabahaEarlySettlementHandler)
+			murabaha.GET("/:id/early-settlements", getMurabahaEarlySettlementsHandler)
 		}
 
 		// Musharaka Endpoints
@@ -550,6 +561,13 @@ func registerRoutes(router *gin.Engine) {
 			musharaka.POST("", applyForMusharaka)
 			musharaka.DELETE("/:id", cancelMusharaka)
 			musharaka.PATCH("/:id/status", updateMusharakaStatus)
+			// Feature 3: Equity Schedule
+			musharaka.POST("/:id/schedule", generateMusharakaScheduleHandler)
+			musharaka.GET("/:id/schedule", getMusharakaScheduleHandler)
+			// Diminishing Partnership: Rental Schedule
+			musharaka.POST("/:id/diminishing-schedule", generateMusharakaDiminishingScheduleHandler)
+			musharaka.GET("/:id/rental-schedule", getMusharakaRentalScheduleHandler)
+			musharaka.POST("/:id/rental-schedule/:periodId/pay", payMusharakaRentalHandler)
 		}
 
 		// Ijara Endpoints
@@ -560,7 +578,12 @@ func registerRoutes(router *gin.Engine) {
 			ijara.POST("", applyForIjara)
 			ijara.DELETE("/:id", cancelIjara)
 			ijara.PATCH("/:id/status", updateIjaraStatus)
+			// Feature 4: Rental Schedule
+			ijara.POST("/:id/rental-schedule", generateIjaraRentalScheduleHandler)
+			ijara.GET("/:id/rental-schedule", getIjaraRentalScheduleHandler)
 		}
+		api.POST("/ijara/assets", createIjaraAssetHandler)
+		api.GET("/ijara/assets", getAllIjaraAssetsHandler)
 
 		// Takaful Endpoints
 		takaful := api.Group("/takaful")
@@ -587,11 +610,7 @@ func registerRoutes(router *gin.Engine) {
 			sukuk.GET("/:id/coupon-schedule", getSukukCouponScheduleHandler)
 		}
 
-		// Feature 1: Murabaha Installment Schedule
-		murabaha.POST("/:id/schedule", generateMurabahaScheduleHandler)
-		murabaha.GET("/:id/schedule", getMurabahaScheduleHandler)
-
-		// Feature 2: Mudaraba Profit-Sharing
+		// Feature 2: Mudaraba Profit-Sharing (legacy individual accounts)
 		mudaraba := api.Group("/mudaraba")
 		{
 			mudaraba.GET("", getAllMudarabaHandler)
@@ -601,17 +620,7 @@ func registerRoutes(router *gin.Engine) {
 			mudaraba.GET("/:id/distributions", getMudarabaDistributionsHandler)
 		}
 
-		// Feature 3: Musharaka Equity Schedule
-		musharaka.POST("/:id/schedule", generateMusharakaScheduleHandler)
-		musharaka.GET("/:id/schedule", getMusharakaScheduleHandler)
-
-		// Feature 4: Ijara Asset Registry + Rental Schedule
-		ijara.POST("/:id/rental-schedule", generateIjaraRentalScheduleHandler)
-		ijara.GET("/:id/rental-schedule", getIjaraRentalScheduleHandler)
-		api.POST("/ijara/assets", createIjaraAssetHandler)
-		api.GET("/ijara/assets", getAllIjaraAssetsHandler)
-
-		// Feature 5: Salam Forward Contracts
+		// Feature 5: Salam Forward Contracts (Enhanced)
 		salam := api.Group("/salam")
 		{
 			salam.GET("", getAllSalamHandler)
@@ -619,9 +628,19 @@ func registerRoutes(router *gin.Engine) {
 			salam.POST("", createSalamHandler)
 			salam.POST("/:id/deliver", recordSalamDeliveryHandler)
 			salam.GET("/:id/deliveries", getSalamDeliveriesHandler)
+			// Enhanced: Delivery Schedule
+			salam.POST("/:id/delivery-schedule", createSalamDeliveryScheduleHandler)
+			salam.GET("/:id/delivery-schedule", getSalamDeliveryScheduleHandler)
+			// Enhanced: Delivery with Penalty
+			salam.POST("/:id/deliver-enhanced", recordSalamDeliveryEnhancedHandler)
+			// Enhanced: Collateral
+			salam.POST("/:id/collateral", createSalamCollateralHandler)
+			salam.GET("/:id/collateral", getSalamCollateralHandler)
+			// Enhanced: Penalties
+			salam.GET("/:id/penalties", getSalamPenaltiesHandler)
 		}
 
-		// Feature 6: Istisna Manufacturing
+		// Feature 6: Istisna Manufacturing (Enhanced)
 		istisna := api.Group("/istisna")
 		{
 			istisna.GET("", getAllIstisnaHandler)
@@ -630,7 +649,72 @@ func registerRoutes(router *gin.Engine) {
 			istisna.POST("/:id/milestones", createIstisnaMilestonesHandler)
 			istisna.PATCH("/:id/milestones/:milestoneId/pay", payIstisnaMilestoneHandler)
 			istisna.GET("/:id/milestones", getIstisnaMilestonesHandler)
+			// Enhanced: Progress Certification
+			istisna.POST("/:id/progress-certifications", createIstisnaProgressCertificationHandler)
+			istisna.GET("/:id/progress-certifications", getIstisnaProgressCertificationsHandler)
+			// Enhanced: Completion Guarantee
+			istisna.POST("/:id/completion-guarantees", createIstisnaCompletionGuaranteeHandler)
+			istisna.GET("/:id/completion-guarantees", getIstisnaCompletionGuaranteesHandler)
 		}
+
+		// Wakala bi-al-Istithmar (Investment Agency)
+		wakala := api.Group("/wakala")
+		{
+			wakala.GET("", getAllWakalaHandler)
+			wakala.GET("/:id", getWakalaByIDHandler)
+			wakala.POST("", createWakalaHandler)
+			wakala.POST("/:id/investments", createWakalaInvestmentHandler)
+			wakala.GET("/:id/investments", getWakalaInvestmentsHandler)
+			wakala.POST("/:id/nav", generateWakalaNAVHandler)
+			wakala.GET("/:id/nav", getWakalaNAVReportsHandler)
+		}
+
+		// Qard al-Hasan (Benevolent Loan)
+		qard := api.Group("/qard")
+		{
+			qard.GET("", getAllQardHandler)
+			qard.GET("/:id", getQardByIDHandler)
+			qard.POST("", createQardHandler)
+			qard.POST("/:id/schedule", generateQardScheduleHandler)
+			qard.GET("/:id/schedule", getQardScheduleHandler)
+		}
+		api.GET("/qard/charity-pools", getAllQardCharityPoolsHandler)
+		api.POST("/qard/charity-pools", createQardCharityPoolHandler)
+
+		// Ar-Rahn (Islamic Pawn)
+		rahn := api.Group("/ar-rahn")
+		{
+			rahn.GET("", getAllArRahnHandler)
+			rahn.GET("/:id", getArRahnByIDHandler)
+			rahn.POST("", createArRahnHandler)
+			rahn.POST("/:id/collateral", createArRahnCollateralHandler)
+			rahn.GET("/:id/collateral", getArRahnCollateralHandler)
+			rahn.POST("/:id/auction", initiateArRahnAuctionHandler)
+			rahn.GET("/:id/auctions", getArRahnAuctionsHandler)
+		}
+		api.POST("/ar-rahn/auctions/:auctionId/complete", completeArRahnAuctionHandler)
+
+		// Profit Distribution Engine
+		pools := api.Group("/profit-pools")
+		{
+			pools.GET("", getAllProfitPoolsHandler)
+			pools.GET("/:id", getProfitPoolByIDHandler)
+			pools.POST("", createProfitPoolHandler)
+			pools.POST("/:id/accounts", createProfitPoolAccountHandler)
+			pools.GET("/:id/accounts", getProfitPoolAccountsHandler)
+			pools.POST("/:id/accruals", recordDailyAccrualHandler)
+			pools.GET("/:id/accruals", getDailyAccrualsHandler)
+			pools.POST("/:id/distribute", runDistributionHandler)
+			pools.GET("/:id/distributions", getDistributionRunsHandler)
+			pools.GET("/:id/reserves", getReserveBalancesHandler)
+			pools.GET("/:id/reserve-transactions", getReserveTransactionsHandler)
+			pools.POST("/:id/reserves/:reserveType/credit", creditReserveHandler)
+		}
+		api.GET("/profit-distributions/:runId/postings", getDistributionPostingsHandler)
+		api.GET("/profit-statements/:accountId", getProfitStatementsHandler)
+
+		// Audit Events
+		api.GET("/audit-events", getAuditEventsHandler)
 
 		// Common Endpoints
 		api.GET("/products", getAllProducts)
@@ -1427,6 +1511,11 @@ func getAllProducts(c *gin.Context) {
 	ijara, _ := fetchAllIjara(tenantID, userID)
 	takaful, _ := fetchAllTakaful(tenantID, userID)
 	sukuk, _ := fetchAllSukuk(tenantID, userID)
+	salam, _ := fetchAllSalam(tenantID, userID)
+	istisna, _ := fetchAllIstisna(tenantID, userID)
+	wakala, _ := fetchAllWakala(tenantID, userID)
+	qard, _ := fetchAllQardLoans(tenantID, userID)
+	rahn, _ := fetchAllArRahnPawns(tenantID, userID)
 
 	c.JSON(200, gin.H{
 		"success": true,
@@ -1436,6 +1525,11 @@ func getAllProducts(c *gin.Context) {
 			"ijara":     ijara,
 			"takaful":   takaful,
 			"sukuk":     sukuk,
+			"salam":     salam,
+			"istisna":   istisna,
+			"wakala":    wakala,
+			"qard":      qard,
+			"ar_rahn":   rahn,
 		},
 	})
 }
@@ -1449,6 +1543,11 @@ func getProductsByTenant(c *gin.Context) {
 	ijara, _ := fetchAllIjaraByTenant(tenantID)
 	takaful, _ := fetchAllTakafulByTenant(tenantID)
 	sukuk, _ := fetchAllSukukByTenant(tenantID)
+	salam, _ := fetchAllSalamByTenant(tenantID)
+	istisna, _ := fetchAllIstisnaByTenant(tenantID)
+	wakala, _ := fetchAllWakalaByTenant(tenantID)
+	qard, _ := fetchAllQardByTenant(tenantID)
+	rahn, _ := fetchAllArRahnByTenant(tenantID)
 
 	c.JSON(200, gin.H{
 		"success": true,
@@ -1458,6 +1557,11 @@ func getProductsByTenant(c *gin.Context) {
 			"ijara":     ijara,
 			"takaful":   takaful,
 			"sukuk":     sukuk,
+			"salam":     salam,
+			"istisna":   istisna,
+			"wakala":    wakala,
+			"qard":      qard,
+			"ar_rahn":   rahn,
 		},
 	})
 }
