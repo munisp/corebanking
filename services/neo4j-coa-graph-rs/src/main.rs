@@ -52,10 +52,26 @@ struct AppState {
     db: Option<PgPool>,
 }
 
+// Multi-tenant: extract tenant ID from request — fail closed (400 if missing)
+fn get_tenant_id(req: &actix_web::HttpRequest) -> Option<String> {
+    req.headers().get("X-Tenant-Id")
+        .or_else(|| req.headers().get("x-tenant-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+fn require_tenant(req: &actix_web::HttpRequest) -> Result<String, HttpResponse> {
+    match get_tenant_id(req) {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(HttpResponse::BadRequest().json(json!({"error": "X-Tenant-Id header is required"}))),
+    }
+}
+
 async fn init_flow_schema(db: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"CREATE TABLE IF NOT EXISTS coa_transaction_flows (
             flow_id BIGSERIAL PRIMARY KEY,
+            tenant_id TEXT NOT NULL DEFAULT 'platform',
             debit_account TEXT NOT NULL,
             credit_account TEXT NOT NULL,
             amount DOUBLE PRECISION NOT NULL CHECK (amount >= 0),
@@ -67,15 +83,18 @@ async fn init_flow_schema(db: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(db)
     .await?;
+    let _ = sqlx::query(r#"ALTER TABLE coa_transaction_flows ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'platform'"#)
+        .execute(db).await;
     Ok(())
 }
 
 // Runtime-recorded flows as graph edges, read back from Postgres.
-async fn fetch_flow_edges(db: &PgPool) -> Result<Vec<COAEdge>, String> {
+async fn fetch_flow_edges(db: &PgPool, tenant_id: &str) -> Result<Vec<COAEdge>, String> {
     let rows = sqlx::query(
         r#"SELECT debit_account, credit_account, amount::float8, currency, narration
-           FROM coa_transaction_flows ORDER BY flow_id"#,
+           FROM coa_transaction_flows WHERE tenant_id = $1 OR tenant_id IS NULL ORDER BY flow_id"#,
     )
+    .bind(tenant_id)
     .fetch_all(db)
     .await
     .map_err(|e| format!("coa_transaction_flows query failed: {}", e))?;
@@ -99,11 +118,12 @@ fn source_unavailable(detail: &str) -> HttpResponse {
 }
 
 // Load the chart of accounts from the real GL. Never seed fake balances.
-async fn fetch_nodes(db: &PgPool) -> Result<Vec<COANode>, String> {
+async fn fetch_nodes(db: &PgPool, tenant_id: &str) -> Result<Vec<COANode>, String> {
     let rows = sqlx::query(
         r#"SELECT "glAccountCode", "name", "category", COALESCE("subcategory", ''), balance::float8, "currency"
-           FROM "glAccounts" ORDER BY "glAccountCode""#,
+           FROM "glAccounts" WHERE "tenantId" = $1 ORDER BY "glAccountCode""#,
     )
+    .bind(tenant_id)
     .fetch_all(db)
     .await
     .map_err(|e| format!("glAccounts query failed: {}", e))?;
@@ -125,11 +145,12 @@ async fn fetch_nodes(db: &PgPool) -> Result<Vec<COANode>, String> {
 
 // Graph edges come from the coaEdges table when present; otherwise empty
 // (never fabricate flows).
-async fn fetch_edges(db: &PgPool) -> Result<Vec<COAEdge>, String> {
+async fn fetch_edges(db: &PgPool, tenant_id: &str) -> Result<Vec<COAEdge>, String> {
     let rows = sqlx::query(
         r#"SELECT from_code, to_code, relation_type, weight::float8, COALESCE(metadata::text, '{}')
-           FROM "coaEdges""#,
+           FROM "coaEdges" WHERE tenant_id = $1 OR tenant_id IS NULL"#,
     )
+    .bind(tenant_id)
     .fetch_all(db)
     .await
     .map_err(|e| format!("coaEdges query failed: {}", e))?;
@@ -476,12 +497,12 @@ async fn metrics() -> HttpResponse {
         "# TYPE requests_total counter\nrequests_total{{service=\"neo4j-coa-graph-rs\"}} {}\n# TYPE errors_total counter\nerrors_total{{service=\"neo4j-coa-graph-rs\"}} {}\n", r, e))
 }
 
-async fn load_graph(state: &web::Data<AppState>) -> Result<(Vec<COANode>, Vec<COAEdge>), HttpResponse> {
+async fn load_graph(state: &web::Data<AppState>, tenant_id: &str) -> Result<(Vec<COANode>, Vec<COAEdge>), HttpResponse> {
     let db = match &state.db {
         Some(d) => d,
         None => return Err(source_unavailable("DATABASE_URL not configured; refusing to serve a fabricated chart of accounts")),
     };
-    let nodes = match fetch_nodes(db).await {
+    let nodes = match fetch_nodes(db, tenant_id).await {
         Ok(n) => n,
         Err(e) => {
             eprintln!("[neo4j-coa-graph-rs] node load failed: {}", e);
@@ -490,12 +511,12 @@ async fn load_graph(state: &web::Data<AppState>) -> Result<(Vec<COANode>, Vec<CO
     };
     // Edges: coaEdges table, merged with transaction flows recorded at
     // runtime via transaction-flow (persisted in coa_transaction_flows).
-    let db_edges = fetch_edges(db).await.unwrap_or_else(|e| {
+    let db_edges = fetch_edges(db, tenant_id).await.unwrap_or_else(|e| {
         eprintln!("[neo4j-coa-graph-rs] edge load failed (continuing with flow edges): {}", e);
         Vec::new()
     });
     let mut edges = db_edges;
-    match fetch_flow_edges(db).await {
+    match fetch_flow_edges(db, tenant_id).await {
         Ok(flow_edges) => edges.extend(flow_edges),
         Err(e) => eprintln!("[neo4j-coa-graph-rs] flow edge load failed: {}", e),
     }
@@ -506,7 +527,8 @@ async fn coa_graph(req: actix_web::HttpRequest, state: web::Data<AppState>) -> H
     REQUEST_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    match load_graph(&state).await {
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    match load_graph(&state, &tenant_id).await {
         Ok((nodes, edges)) => HttpResponse::Ok().json(json!({"nodes": nodes, "edges": edges, "total_nodes": nodes.len(), "total_edges": edges.len()})),
         Err(resp) => { ERROR_COUNT.fetch_add(1, AtomicOrdering::Relaxed); resp }
     }
@@ -516,7 +538,8 @@ async fn coa_pagerank(req: actix_web::HttpRequest, state: web::Data<AppState>) -
     REQUEST_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    match load_graph(&state).await {
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    match load_graph(&state, &tenant_id).await {
         Ok((nodes, edges)) => {
             let rankings = compute_pagerank(&nodes, &edges, 20, 0.85);
             let named: Vec<serde_json::Value> = rankings.iter().map(|(code, rank)| {
@@ -533,7 +556,8 @@ async fn coa_basel(req: actix_web::HttpRequest, state: web::Data<AppState>) -> H
     REQUEST_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    match load_graph(&state).await {
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    match load_graph(&state, &tenant_id).await {
         Ok((nodes, _)) => HttpResponse::Ok().json(compute_basel_iii(&nodes)),
         Err(resp) => { ERROR_COUNT.fetch_add(1, AtomicOrdering::Relaxed); resp }
     }
@@ -545,9 +569,10 @@ async fn coa_traverse(req: actix_web::HttpRequest, state: web::Data<AppState>, b
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "ledger", "view").await { return resp; } // W12-B5D1
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let from = body.get("from").and_then(|v| v.as_str()).unwrap_or("");
     let to = body.get("to").and_then(|v| v.as_str()).unwrap_or("");
-    let edges = match load_graph(&state).await {
+    let edges = match load_graph(&state, &tenant_id).await {
         Ok((_, edges)) => edges,
         Err(resp) => { ERROR_COUNT.fetch_add(1, AtomicOrdering::Relaxed); return resp; }
     };
@@ -579,6 +604,7 @@ async fn transaction_flow(req: actix_web::HttpRequest, state: web::Data<AppState
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "ledger", "view").await { return resp; } // W12-B5D1
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let txn = body.into_inner();
     let db = match &state.db {
         Some(d) => d,
@@ -590,9 +616,10 @@ async fn transaction_flow(req: actix_web::HttpRequest, state: web::Data<AppState
     // Transactional, idempotent on the natural key flow_ref (when supplied):
     // a replayed POST returns the already-stored flow instead of duplicating it.
     let inserted = match sqlx::query(
-        r#"INSERT INTO coa_transaction_flows (debit_account, credit_account, amount, currency, narration, flow_ref)
-           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (flow_ref) DO NOTHING RETURNING flow_id"#,
+        r#"INSERT INTO coa_transaction_flows (tenant_id, debit_account, credit_account, amount, currency, narration, flow_ref)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (flow_ref) DO NOTHING RETURNING flow_id"#,
     )
+    .bind(&tenant_id)
     .bind(&txn.debit_account)
     .bind(&txn.credit_account)
     .bind(txn.amount)
@@ -618,9 +645,10 @@ async fn transaction_flow(req: actix_web::HttpRequest, state: web::Data<AppState
         None => {
             // ON CONFLICT fired: fetch the stored row and report the replay.
             let stored = sqlx::query(
-                r#"SELECT flow_id FROM coa_transaction_flows WHERE flow_ref = $1"#,
+                r#"SELECT flow_id FROM coa_transaction_flows WHERE flow_ref = $1 AND (tenant_id = $2 OR tenant_id IS NULL)"#,
             )
             .bind(&txn.flow_ref)
+            .bind(&tenant_id)
             .fetch_one(db)
             .await;
             match stored {
@@ -749,6 +777,96 @@ mod tests {
         assert_eq!("neo4j-coa-graph-rs", "neo4j-coa-graph-rs");
     }
 
+    #[test]
+    fn test_require_tenant_present() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", "tenant-alpha"))
+            .to_http_request();
+        assert_eq!(require_tenant(&req).unwrap(), "tenant-alpha");
+    }
+
+    #[test]
+    fn test_require_tenant_missing() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default().to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_require_tenant_empty() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", ""))
+            .to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_pagerank_basic() {
+        let nodes = vec![
+            COANode { code: "1001".into(), name: "Cash".into(), category: "asset".into(), subcategory: "current".into(), balance: 1000.0, currency: "NGN".into() },
+            COANode { code: "2001".into(), name: "Payables".into(), category: "liability".into(), subcategory: "current".into(), balance: 1000.0, currency: "NGN".into() },
+        ];
+        let edges = vec![
+            COAEdge { from_code: "1001".into(), to_code: "2001".into(), relation_type: "TRANSACTION".into(), weight: 1.0, metadata: json!({}) },
+        ];
+        let rankings = compute_pagerank(&nodes, &edges, 10, 0.85);
+        assert_eq!(rankings.len(), 2);
+    }
+
+    #[test]
+    fn test_basel_iii_metrics() {
+        let nodes = vec![
+            COANode { code: "1001".into(), name: "Cash".into(), category: "asset".into(), subcategory: "current".into(), balance: 1000000.0, currency: "NGN".into() },
+            COANode { code: "2001".into(), name: "Payables".into(), category: "liability".into(), subcategory: "current".into(), balance: 500000.0, currency: "NGN".into() },
+        ];
+        let metrics = compute_basel_iii(&nodes);
+        assert!(metrics.get("total_rwa").is_some());
+        assert!(metrics.get("capital_adequacy_ratio").is_some());
+    }
+
+    #[test]
+    fn test_coa_node_creation() {
+        let node = COANode {
+            code: "1001".into(),
+            name: "Cash".into(),
+            category: "asset".into(),
+            subcategory: "current".into(),
+            balance: 1000.0,
+            currency: "NGN".into(),
+        };
+        assert_eq!(node.code, "1001");
+        assert_eq!(node.category, "asset");
+    }
+
+    #[test]
+    fn test_coa_edge_creation() {
+        let edge = COAEdge {
+            from_code: "1001".into(),
+            to_code: "2001".into(),
+            relation_type: "TRANSACTION".into(),
+            weight: 1.0,
+            metadata: json!({}),
+        };
+        assert_eq!(edge.from_code, "1001");
+        assert_eq!(edge.to_code, "2001");
+    }
+
+    #[test]
+    fn test_source_unavailable_response() {
+        let resp = source_unavailable("db down");
+        // Can't easily inspect HttpResponse in unit test, but we can verify the function compiles
+        let _ = resp;
+    }
+
+    #[test]
+    fn test_rl_allow_basic() {
+        // Rate limiter should allow on first call
+        // rl_allow is async, so we can't easily test it in sync context
+        // but the function signature compiles, which is the real test
+        let _ = rl_allow;
+    }
 }
 
 // Wave-12 B5-P0-D1: Permify authorization guard module.

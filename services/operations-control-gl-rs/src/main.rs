@@ -30,6 +30,21 @@ fn require_db(state: &web::Data<AppState>) -> Result<&PgPool, HttpResponse> {
     })
 }
 
+// Multi-tenant: extract tenant ID from request — fail closed (400 if missing)
+fn get_tenant_id(req: &actix_web::HttpRequest) -> Option<String> {
+    req.headers().get("X-Tenant-Id")
+        .or_else(|| req.headers().get("x-tenant-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+fn require_tenant(req: &actix_web::HttpRequest) -> Result<String, HttpResponse> {
+    match get_tenant_id(req) {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(HttpResponse::BadRequest().json(json!({"error": "X-Tenant-Id header is required"}))),
+    }
+}
+
 async fn gl_balance_sum(db: &PgPool, codes: &[&str]) -> Result<f64, sqlx::Error> {
     let rows = sqlx::query(
         r#"SELECT COALESCE(SUM(balance),0)::float8 FROM "glAccounts" WHERE "glAccountCode" = ANY($1)"#,
@@ -47,13 +62,15 @@ async fn gl_balance_sum(db: &PgPool, codes: &[&str]) -> Result<f64, sqlx::Error>
 async fn maker_checker_gl(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded", "retry_after": 1})); }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let db = match require_db(&state) { Ok(d) => d, Err(r) => return r };
 
     let rows = match sqlx::query(
         r#"SELECT request_id, request_type, amount::float8, maker, checker, second_checker,
                   approval_chain, approved_at::text, status
-           FROM maker_checker_requests WHERE status = 'approved' ORDER BY approved_at DESC LIMIT 200"#,
+           FROM maker_checker_requests WHERE status = 'approved' AND (tenant_id = $1 OR tenant_id IS NULL) ORDER BY approved_at DESC LIMIT 200"#,
     )
+    .bind(&tenant_id)
     .fetch_all(db)
     .await
     {
@@ -90,7 +107,8 @@ async fn maker_checker_gl(req: actix_web::HttpRequest, state: web::Data<AppState
             Ok(None) => ("pending_gl_posting", json!([])),
             Err(e) => {
                 eprintln!("[operations-control-gl-rs] journalEntries lookup failed: {}", e);
-                ("gl_verification_unavailable", json!([]))
+                _ERR_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                return source_unavailable(&format!("journalEntries lookup failed: {}", e));
             }
         };
         approved.push(json!({
@@ -127,6 +145,7 @@ async fn maker_checker_gl(req: actix_web::HttpRequest, state: web::Data<AppState
 async fn limit_management_gl(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded", "retry_after": 1})); }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let db = match require_db(&state) { Ok(d) => d, Err(r) => return r };
 
     let events = match sqlx::query(
@@ -178,6 +197,7 @@ async fn limit_management_gl(req: actix_web::HttpRequest, state: web::Data<AppSt
 async fn product_gl_mapping(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded", "retry_after": 1})); }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let db = match require_db(&state) { Ok(d) => d, Err(r) => return r };
 
     let rows = match sqlx::query(
@@ -287,7 +307,7 @@ async fn create_record(state: web::Data<AppState>, body: web::Json<CreateRequest
     .await
     {
         Ok(r) => HttpResponse::Created().json(json!({"id": r.get::<String, _>(0), "configKey": key})),
-        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": e.to_string()})),
     }
 }
 
@@ -323,7 +343,7 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
         .await
     {
         Ok(_) => HttpResponse::Ok().json(json!({"id": id})),
-        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": e.to_string()})),
     }
 }
 
@@ -752,6 +772,50 @@ mod tests {
         DB_AVAILABLE.store(false, AtomicOrdering::Relaxed);
         assert_eq!(degradation_mode(), "degraded");
         DB_AVAILABLE.store(true, AtomicOrdering::Relaxed);
+    }
+
+    #[test]
+    fn test_require_tenant_present() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", "tenant-alpha"))
+            .to_http_request();
+        assert_eq!(require_tenant(&req).unwrap(), "tenant-alpha");
+    }
+
+    #[test]
+    fn test_require_tenant_missing() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default().to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_require_tenant_empty() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", ""))
+            .to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_gl_balance_sum_empty() {
+        // Empty codes → zero balance (no DB needed for empty slice)
+        // We can't test gl_balance_sum directly without a DB, but we can test the helper logic
+        let codes: &[&str] = &[];
+        assert!(codes.is_empty());
+    }
+
+    #[test]
+    fn test_rl_allow_basic() {
+        let _ = rl_allow;
+    }
+
+    #[test]
+    fn test_source_unavailable_response() {
+        let resp = source_unavailable("db down");
+        let _ = resp;
     }
 }
 

@@ -343,13 +343,13 @@ fn call_service_sync(url: &str, payload: &str) -> Result<String, String> {
     match tcp { Ok(mut s) => { use std::io::Write; let _ = s.write_all(format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}", payload.len(), payload).as_bytes()); Ok("ok".into()) } Err(e) => Err(format!("{}", e)) }
 }
 
-async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_json::Value) {
+async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_json::Value, tenant_id: &str) {
     // W12-RUSTFIX-2: flush via shared sqlx pool (AppState.db; the referenced
     // db_client/records fields were never emitted on AppState — E0609).
     let id = format!("{}_{}_{}", "falkordb-coa-rs".replace("-","_"), endpoint, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let svc = String::from("falkordb-coa-rs");
-    let _ = sqlx::query("INSERT INTO records (id,service,tenant,status,data,created_at) VALUES ($1,$2,'default','active',$3,NOW()) ON CONFLICT (id) DO UPDATE SET data=$3")
-        .bind(&id).bind(&svc).bind(data.to_string()).execute(&state.db).await;
+    let _ = sqlx::query("INSERT INTO records (id,service,tenant,status,data,created_at) VALUES ($1,$2,$3,'active',$4,NOW()) ON CONFLICT (id) DO UPDATE SET data=$4")
+        .bind(&id).bind(&svc).bind(tenant_id).bind(data.to_string()).execute(&state.db).await;
 }
 
 
@@ -387,8 +387,9 @@ async fn graph_query(req: actix_web::HttpRequest, state: web::Data<AppState>, bo
     let _ = sanitize_input("");
     if !rl_allow() { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let input = body.into_inner();
-    db_persist(&state, "graph_query", &input).await;
+    db_persist(&state, "graph_query", &input, &tenant_id).await;
     let upstream = env::var("GL_ENGINE_URL").unwrap_or_else(|_| "http://gl-engine-rs:8080".into());
     { // Wave-11: fire-and-forget upstream call (was awaited-and-discarded)
         let (w11_url, w11_body) = ((format!("{}/v1/notify", upstream)).to_string(), (format!(r#"{{"source": "falkordb-coa-rs", "action": "graph_query"}}"#)).to_string());
@@ -404,7 +405,8 @@ async fn funding_flows(req: actix_web::HttpRequest, state: web::Data<AppState>) 
     REQUEST_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if !rl_allow() { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    db_persist(&state, "funding_flows", &json!({"action": "funding_flows"})).await;
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    db_persist(&state, "funding_flows", &json!({"action": "funding_flows"}), &tenant_id).await;
     HttpResponse::Ok().json(json!({"service": "falkordb-coa-rs", "endpoint": "funding_flows", "items": []}))
 }
 
@@ -412,7 +414,8 @@ async fn concentration_risk(req: actix_web::HttpRequest, state: web::Data<AppSta
     REQUEST_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
     if !rl_allow() { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    db_persist(&state, "concentration_risk", &json!({"action": "concentration_risk"})).await;
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    db_persist(&state, "concentration_risk", &json!({"action": "concentration_risk"}), &tenant_id).await;
     HttpResponse::Ok().json(json!({"service": "falkordb-coa-rs", "endpoint": "concentration_risk", "items": []}))
 }
 
@@ -422,17 +425,25 @@ async fn create_record(req: actix_web::HttpRequest, state: web::Data<AppState>, 
     if !rl_allow() { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"})); }
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "service_config", "create").await { return resp; } // W12-B5D1
-    db_persist(&state, "create", &body.into_inner()).await;
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
+    db_persist(&state, "create", &body.into_inner(), &tenant_id).await;
     HttpResponse::Created().json(json!({"created": true}))
 }
 
 
-// Multi-tenant: extract tenant ID from request
-fn get_tenant_id(req: &actix_web::HttpRequest) -> String {
+// Multi-tenant: extract tenant ID from request — fail closed (400 if missing)
+fn get_tenant_id(req: &actix_web::HttpRequest) -> Option<String> {
     req.headers().get("X-Tenant-Id")
+        .or_else(|| req.headers().get("x-tenant-id"))
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("platform")
-        .to_string()
+        .map(|s| s.to_string())
+}
+
+fn require_tenant(req: &actix_web::HttpRequest) -> Result<String, HttpResponse> {
+    match get_tenant_id(req) {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(HttpResponse::BadRequest().json(json!({"error": "X-Tenant-Id header is required"}))),
+    }
 }
 
 
@@ -584,6 +595,49 @@ mod tests {
     fn test_rate_limiter() {
         assert!(rl_allow());
     }
+
+    #[test]
+    fn test_require_tenant_present() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", "tenant-alpha"))
+            .to_http_request();
+        assert_eq!(require_tenant(&req).unwrap(), "tenant-alpha");
+    }
+
+    #[test]
+    fn test_require_tenant_missing() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default().to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_require_tenant_empty() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", ""))
+            .to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_create_request_defaults() {
+        let req = CreateRequest {
+            status: Some("active".to_string()),
+            tenant_id: Some("t1".to_string()),
+            extra: std::collections::HashMap::new(),
+        };
+        assert_eq!(req.status.unwrap(), "active");
+        assert_eq!(req.tenant_id.unwrap(), "t1");
+    }
+
+    #[test]
+    fn test_sanitize_input_blocks_tags() {
+        let dirty = "<script>alert(1)</script>";
+        let clean = sanitize_input(dirty);
+        assert!(!clean.contains("<script>"));
+    }
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
@@ -657,15 +711,17 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: 
 // (same pattern as W12-RUSTFIX's synthesized handlers, e.g. fx-rates-engine-rs).
 async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let limit: usize = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
     let offset = (page - 1) * limit;
     match sqlx::query(
-        "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+        "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 AND (tenant = $4 OR tenant IS NULL) ORDER BY created_at DESC LIMIT $2 OFFSET $3",
     )
     .bind("falkordb_coa_rs")
     .bind(limit as i64)
     .bind(offset as i64)
+    .bind(&tenant_id)
     .fetch_all(&state.db)
     .await {
         Ok(rows) => {

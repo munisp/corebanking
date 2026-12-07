@@ -275,6 +275,7 @@ fn row_to_account(r: &sqlx::postgres::PgRow) -> GLAccount {
 async fn post_journal(body: web::Json<Vec<JournalEntry>>, state: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "journal_entry", "create").await { return resp; } // W12-B5D1
+    let _tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let entries = body.into_inner();
     if let Err(e) = validate_double_entry(&entries) {
         return HttpResponse::BadRequest().json(json!({"error": e}));
@@ -400,6 +401,7 @@ async fn chart_of_accounts(req: actix_web::HttpRequest, state: web::Data<AppStat
 
 async fn account_balance(path: web::Path<String>, state: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
+    let _tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let code = path.into_inner();
     let result = sqlx::query(
         r#"SELECT a.account_code, a.account_name, a.account_type, a.currency,
@@ -854,12 +856,19 @@ async fn rl_allow() -> bool {
 }
 
 
-// Multi-tenant: extract tenant ID from request
-fn get_tenant_id(req: &actix_web::HttpRequest) -> String {
+// Multi-tenant: extract tenant ID from request — fail closed (400 if missing)
+fn get_tenant_id(req: &actix_web::HttpRequest) -> Option<String> {
     req.headers().get("X-Tenant-Id")
+        .or_else(|| req.headers().get("x-tenant-id"))
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("platform")
-        .to_string()
+        .map(|s| s.to_string())
+}
+
+fn require_tenant(req: &actix_web::HttpRequest) -> Result<String, HttpResponse> {
+    match get_tenant_id(req) {
+        Some(t) if !t.trim().is_empty() => Ok(t),
+        _ => Err(HttpResponse::BadRequest().json(json!({"error": "X-Tenant-Id header is required"}))),
+    }
 }
 
 
@@ -1117,10 +1126,12 @@ async fn main() -> std::io::Result<()> {
 
 async fn list_records(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let result = sqlx::query(
         "SELECT id::text AS id, config_key, config_value::text AS config_value, environment, status, version, is_active \
-         FROM service_configs ORDER BY created_at DESC LIMIT 100",
+         FROM service_configs WHERE tenant_id = $1 OR tenant_id IS NULL ORDER BY created_at DESC LIMIT 100",
     )
+    .bind(&tenant_id)
     .fetch_all(&data.db)
     .await;
     match result {
@@ -1148,6 +1159,7 @@ async fn list_records(data: web::Data<AppState>, req: actix_web::HttpRequest) ->
 async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "service_config", "create").await { return resp; } // W12-B5D1
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let config_key = body
         .extra
         .get("config_key")
@@ -1168,13 +1180,14 @@ async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>
         .to_string();
     let status = body.status.clone().unwrap_or_else(|| "active".to_string());
     let result = sqlx::query(
-        "INSERT INTO service_configs (config_key, config_value, environment, status) \
-         VALUES ($1, $2::jsonb, $3, $4) RETURNING id::text AS id",
+        "INSERT INTO service_configs (config_key, config_value, environment, status, tenant_id) \
+         VALUES ($1, $2::jsonb, $3, $4, $5) RETURNING id::text AS id",
     )
     .bind(config_key.as_str())
     .bind(config_value.as_str())
     .bind(environment.as_str())
     .bind(status.as_str())
+    .bind(&tenant_id)
     .fetch_one(&data.db)
     .await;
     match result {
@@ -1182,18 +1195,20 @@ async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>
             let id: String = row.try_get("id").unwrap_or_default();
             HttpResponse::Created().json(json!({"id": id, "config_key": config_key, "status": status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(json!({"error": e.to_string()})),
+        Err(e) => HttpResponse::ServiceUnavailable().json(json!({"error": e.to_string()})),
     }
 }
 
 async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let id = path.into_inner();
     let result = sqlx::query(
         "SELECT id::text AS id, config_key, config_value::text AS config_value, environment, status, version, is_active \
-         FROM service_configs WHERE id = $1::uuid",
+         FROM service_configs WHERE id = $1::uuid AND (tenant_id = $2 OR tenant_id IS NULL)",
     )
     .bind(id.as_str())
+    .bind(&tenant_id)
     .fetch_optional(&data.db)
     .await;
     match result {
@@ -1214,16 +1229,18 @@ async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: act
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "service_config", "update").await { return resp; } // W12-B5D1
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let id = path.into_inner();
     let status = body.status.clone().unwrap_or_else(|| "updated".to_string());
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
-    let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
+    let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid AND (tenant_id = $3 OR tenant_id IS NULL)")
         .bind(status.as_str())
         .bind(id.as_str())
+        .bind(&tenant_id)
         .execute(&mut *tx)
         .await;
 
@@ -1235,30 +1252,32 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
                 .bind(id.as_str())
                 .bind(payload.as_str())
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
 async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     if let Err(resp) = permify::require_permify(&req, "service_config", "delete").await { return resp; } // W12-B5D1
+    let tenant_id = match require_tenant(&req) { Ok(t) => t, Err(r) => return r };
     let id = path.into_inner();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
-    if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
+    if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid AND (tenant_id = $2 OR tenant_id IS NULL)")
         .bind(id.as_str())
+        .bind(&tenant_id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id}).to_string();
@@ -1267,11 +1286,11 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: 
         .bind(id.as_str())
         .bind(payload.as_str())
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
 }
@@ -1376,6 +1395,46 @@ mod tests {
         assert_eq!(classify_account("4001"), "revenue");
         assert_eq!(classify_account("5001"), "expense");
         assert_eq!(classify_account("9999"), "unknown");
+    }
+
+    #[test]
+    fn test_require_tenant_present() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", "tenant-alpha"))
+            .to_http_request();
+        assert_eq!(require_tenant(&req).unwrap(), "tenant-alpha");
+    }
+
+    #[test]
+    fn test_require_tenant_missing() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default().to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_require_tenant_empty() {
+        use actix_web::test::TestRequest;
+        let req = TestRequest::default()
+            .insert_header(("X-Tenant-Id", ""))
+            .to_http_request();
+        assert!(require_tenant(&req).is_err());
+    }
+
+    #[test]
+    fn test_validate_double_entry_same_account() {
+        let entries = vec![make_entry("1001", "1001", 1000)];
+        assert!(validate_double_entry(&entries).is_err());
+    }
+
+    #[test]
+    fn test_validate_double_entry_negative_total() {
+        let entries = vec![
+            make_entry("1001", "2001", -500),
+            make_entry("1001", "2001", -500),
+        ];
+        assert!(validate_double_entry(&entries).is_err());
     }
 }
 

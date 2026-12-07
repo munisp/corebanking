@@ -293,6 +293,9 @@ func coaGraphHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	// W12-C3-P2-B2: served from Neo4j (was shadow InMemoryGraph).
 	neo, err := connectedNeo4j()
 	if err != nil {
@@ -329,6 +332,9 @@ func coaNodeHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	code := strings.TrimPrefix(r.URL.Path, "/v1/coa/node/")
 	// W12-C3-P2-B2: served from Neo4j (was shadow InMemoryGraph).
 	neo, err := connectedNeo4j()
@@ -366,6 +372,9 @@ func coaTraverseHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 10240))
 	body = []byte(sanitizeInput(string(body)))
 	var req struct {
@@ -405,6 +414,9 @@ func coaCypherHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 10240))
 	body = []byte(sanitizeInput(string(body)))
 	var req struct {
@@ -442,6 +454,9 @@ func pagerankHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	// W12-C3-P2-B2: PageRank computed over a Neo4j snapshot (was shadow
 	// InMemoryGraph).
 	neo, err := connectedNeo4j()
@@ -487,6 +502,9 @@ func baselHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	// W12-C3-P2-B2: Basel III metrics over a Neo4j snapshot (was shadow graph).
 	neo, err := connectedNeo4j()
 	if err != nil {
@@ -514,6 +532,9 @@ func liquidityHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	// W12-C3-P2-B2: liquidity ratio over a Neo4j snapshot (was shadow graph).
 	neo, err := connectedNeo4j()
 	if err != nil {
@@ -541,6 +562,9 @@ func transactionFlowHandler(w http.ResponseWriter, r *http.Request) {
 		jsonResp(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
+	tenantID, ok := getTenantID(w, r)
+	if !ok { return }
+	_ = tenantID
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 10240))
 	body = []byte(sanitizeInput(string(body)))
 	var txn TransactionFlow
@@ -570,6 +594,19 @@ func transactionFlowHandler(w http.ResponseWriter, r *http.Request) {
 		"glAccountCode": txn.DebitAccount, "amount": txn.Amount, "entryType": "debit",
 	})
 	jsonResp(w, 201, map[string]interface{}{"recorded": true, "debit": txn.DebitAccount, "credit": txn.CreditAccount, "amount": txn.Amount})
+}
+
+// getTenantID extracts the tenant from the request header and enforces presence.
+func getTenantID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	tenant := r.Header.Get("X-Tenant-Id")
+	if tenant == "" {
+		tenant = r.Header.Get("x-tenant-id")
+	}
+	if tenant == "" {
+		jsonResp(w, 400, map[string]string{"error": "X-Tenant-Id header is required"})
+		return "", false
+	}
+	return tenant, true
 }
 
 func createHandler(w http.ResponseWriter, r *http.Request) {
