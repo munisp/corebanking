@@ -1029,31 +1029,31 @@ services:
       - "com.54link-dev.description=Engagement — gamification, loyalty, rewards, referrals, cashback"
     profiles: ["services"]
 
-  # Islamic & specialized — murabaha, sukuk, takaful, pension, insurance, diaspora
-  # Services: 11 | Ports: 9602-9612 | Primary: python
+  # Islamic & specialized — murabaha, sukuk, takaful, pension, insurance, diaspora, sharia governance
+  # Services: 12 | Ports: 9602-9613 | Primary: python
   specialized-islamic:
     build:
       context: .
       dockerfile: docker/Dockerfile.consolidated
       args:
-        SERVICES: "area-yield-index-insurance-py,diaspora-banking-py,enaira-cbdc-py,etherisc-service,exam-management-py,insurance-py,insurance-service,islamic-banking-py,islamic-banking-service,parametric-insurance-iot-rs,pension-py"
+        SERVICES: "area-yield-index-insurance-py,diaspora-banking-py,enaira-cbdc-py,etherisc-service,exam-management-py,insurance-py,insurance-service,islamic-banking-py,islamic-banking-service,parametric-insurance-iot-rs,pension-py,sharia-governance-go"
         PRIMARY_LANG: "python"
     environment:
       <<: *common-env
       SERVICE_GROUP: "specialized-islamic"
-      SERVICES: "area-yield-index-insurance-py,diaspora-banking-py,enaira-cbdc-py,etherisc-service,exam-management-py,insurance-py,insurance-service,islamic-banking-py,islamic-banking-service,parametric-insurance-iot-rs,pension-py"
+      SERVICES: "area-yield-index-insurance-py,diaspora-banking-py,enaira-cbdc-py,etherisc-service,exam-management-py,insurance-py,insurance-service,islamic-banking-py,islamic-banking-service,parametric-insurance-iot-rs,pension-py,sharia-governance-go"
       PORT_BASE: "9602"
-    ports: ["9602-9612:9602-9612"]
+    ports: ["9602-9613:9602-9613"]
     restart: unless-stopped
     deploy:
       resources:
         limits:
-          memory: 896M
+          memory: 1024M
     labels:
       - "com.54link-dev.group=specialized-islamic"
-      - "com.54link-dev.services=11"
-      - "com.54link-dev.ports=9602-9612"
-      - "com.54link-dev.description=Islamic & specialized — murabaha, sukuk, takaful, pension, insurance, diaspora"
+      - "com.54link-dev.services=12"
+      - "com.54link-dev.ports=9602-9613"
+      - "com.54link-dev.description=Islamic & specialized — murabaha, sukuk, takaful, pension, insurance, diaspora, sharia governance"
     profiles: ["services"]
 
   # Trade & FX — trade finance, forex, remittance, SWIFT, cross-border

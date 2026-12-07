@@ -722,6 +722,17 @@ func registerRoutes(router *gin.Engine) {
 		api.GET("/products/:id", getProductByID)
 		api.PATCH("/products/:id/status", updateProductStatusGeneric)
 		api.DELETE("/products/:id", cancelProductGeneric)
+
+		// Sharia Governance Bridge
+		sharia := api.Group("/sharia")
+		{
+			sharia.POST("/fatwas", submitFatwaOnProduct)
+			sharia.POST("/aaoifi/postings/:type", proxyAAOIFIPosting)
+			sharia.POST("/zakat/compute", proxyZakatCompute)
+			sharia.POST("/noncompliance/detect", proxyNonComplianceDetect)
+			sharia.GET("/*proxyPath", proxyShariaGet)
+			sharia.POST("/*proxyPath", proxyShariaPost)
+		}
 	}
 }
 
