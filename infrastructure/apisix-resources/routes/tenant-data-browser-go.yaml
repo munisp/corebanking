@@ -1,12 +1,37 @@
-# APISIX route — tenant-data-browser-go (/api/db/* admin data browser)
-# Registered under global security headers and rate limits (wave-27/34).
-apisix:
-  routes:
-    - name: tenant-data-browser
-      uri: /api/db/*
-      upstream:
-        service: tenant-data-browser-go
-        port: 8151
+# tenant-data-browser-go — /api/db/* admin data browser (W35-A)
+# Standard ApisixRoute CRD (matches repo convention, e.g. agricultural-service.yaml).
+apiVersion: apisix.apache.org/v2
+kind: ApisixRoute
+metadata:
+  name: 54link-dev-tenant-data-browser-go-route
+  namespace: 54link-dev
+spec:
+  ingressClassName: apisix
+  http:
+    - name: rule-1
+      priority: 10
+      match:
+        hosts:
+          - 54link-dev.upi.dev
+        paths:
+          - /api/db/*
+      backends:
+        - serviceName: tenant-data-browser-go
+          servicePort: 8151
       plugins:
-        - global-security-headers
-        - tenant-header-required
+        - name: 54link-jwt-payload-decoder
+          enable: true
+          config: {}
+        - name: 54link-access-plugin
+          enable: true
+          config:
+            authorizer_url: "http://identity-auth.54link-dev.svc.cluster.local:9365/token"
+            mint_account_url: "http://core-accounts.54link-dev.svc.cluster.local:9280/system/create-mint-account"
+            keycloak_public_key_url: "http://platform-tenant.54link-dev.svc.cluster.local:9528/tenant/keycloak-public-key"
+        - name: cors
+          enable: true
+          config:
+            allow_origins: "https://54link-dev.upi.dev,http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173"
+            allow_methods: "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+            allow_headers: "Content-Type,Authorization,x-keycloak-realm,X-API-Key,X-Request-Id,X-Request-ID,X-Correlation-Id,X-Trace-Id,X-CSRF-Token,Idempotency-Key,x-idempotency-key,x-tenant-id,X-Tenant-ID,x-tenant-name,X-Tenant-Name,x-keycloak-id,X-Keycloak-ID,x-ledger-id,X-Ledger-ID,x-user-id,X-User-ID,x-user-role,X-User-Role,x-branch-id,X-Branch-ID,x-staff-id,X-Staff-ID"
+            expose_headers: "Content-Length"

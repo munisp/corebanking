@@ -22,8 +22,10 @@ spec:
           enable: true
           config:
             regex_uri:
-              - "^/dispute(?:/system)?/(.*)"
-              - "/$1"
+              - "^/dispute/system/(.*)"
+              - "/api/v1/administration/disputes/$1"
+              - "^/dispute/(.*)"
+              - "/api/v1/disputes/$1"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}
