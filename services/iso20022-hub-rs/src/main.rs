@@ -779,9 +779,22 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
 }
 
 
-async fn get_v1_messages_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_v1_messages_by_param(req: actix_web::HttpRequest, data: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let id = path.into_inner();
+    let sql = format!("{} WHERE id = $1", MESSAGE_SELECT);
+    match sqlx::query_as::<_, Iso20022Message>(&sql)
+        .bind(&id)
+        .fetch_optional(&data.db)
+        .await
+    {
+        Ok(Some(m)) => HttpResponse::Ok().json(m),
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "message not found"})),
+        Err(e) => {
+            eprintln!("iso20022-hub-rs: get message failed: {}", e);
+            HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "message_store_unavailable"}))
+        }
+    }
 }
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {

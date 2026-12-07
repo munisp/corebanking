@@ -246,22 +246,6 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 }
 
 
-func handleDealInvoices(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	rest := strings.TrimPrefix(r.URL.Path, "/v1/factoring/deals/")
-	rest = strings.TrimSuffix(rest, "/")
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 || parts[1] != "invoices" {
-		w.WriteHeader(404); json.NewEncoder(w).Encode(map[string]string{"error": "expected /deals/{id}/invoices"})
-		return
-	}
-	dealID := parts[0]
-	w.WriteHeader(200); json.NewEncoder(w).Encode(map[string]interface{}{"deal_id": dealID, "invoices": []map[string]interface{}{}, "total": 0})
-}
-
 // ---------------------------------------------------------------------------
 // W23-FMA2: missing factoring routes (purchase, collect, ledger).
 // Real PG-backed, tenant-scoped, fail-closed.
@@ -372,6 +356,7 @@ func ledgerDealHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 	startJWKSRefresh()
 	initDB()
+	ensureW35iInvoiceSchema()
 
 	mux := http.NewServeMux()
 

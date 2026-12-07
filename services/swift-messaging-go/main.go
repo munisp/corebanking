@@ -447,6 +447,8 @@ func main() {
 	http.HandleFunc("/metrics", metricsHandler)
 	http.HandleFunc("/v1/swift/messages", permifyAuthzGuard("swift_message", "manage", handleMessages))
 	http.HandleFunc("/v1/swift/stats", permifyAuthzGuard("swift_message", "view", handleStats))
+	// W35i: single-message detail (gateway-stripped path)
+	http.HandleFunc("/v1/messages/", permifyAuthzGuard("swift_message", "view", handleW35iMessageByID))
 	registerMissingRoutes(http.DefaultServeMux)
 	fmt.Printf("SWIFT Messaging Service on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()

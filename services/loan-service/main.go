@@ -614,6 +614,7 @@ func initDatabase() error {
 	if err = createTables(); err != nil {
 		return fmt.Errorf("failed to create tables: %w", err)
 	}
+	ensureW35iProjectFinanceSchema()
 
 	return nil
 }
@@ -639,6 +640,7 @@ func registerRoutes(router *gin.Engine) {
 		api.GET("/:id/audit-trail", getLoanAuditTrail)
 		api.POST("/bulk-approve", bulkApproveLoans)
 	}
+	registerW35iLoanAliases(api, router)
 	registerCalculatorRoutes(api)
 
 	interbank := router.Group("/api/v1/interbank")

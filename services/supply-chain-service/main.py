@@ -402,6 +402,21 @@ async def startup():
             
             CREATE INDEX IF NOT EXISTS idx_pos_supplier ON purchase_orders(supplier_id);
             CREATE INDEX IF NOT EXISTS idx_pos_buyer ON purchase_orders(buyer_id);
+
+            CREATE TABLE IF NOT EXISTS supply_chain_programs (
+                id SERIAL PRIMARY KEY,
+                program_id VARCHAR(50) UNIQUE NOT NULL,
+                tenant_id VARCHAR(50) NOT NULL DEFAULT '',
+                name VARCHAR(255) NOT NULL,
+                anchor_buyer_id VARCHAR(50),
+                status VARCHAR(20) DEFAULT 'active',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sc_programs_tenant ON supply_chain_programs(tenant_id);
+
+            ALTER TABLE invoices ADD COLUMN IF NOT EXISTS program_id VARCHAR(50);
+            CREATE INDEX IF NOT EXISTS idx_invoices_program ON invoices(program_id);
         """)
     
     print("Supply chain finance service started successfully")
@@ -844,6 +859,47 @@ async def list_buyer_financing(
             "page": page,
             "size": size,
         }
+
+
+
+# ---------------- Wave 35i: program invoices ----------------
+@app.get("/api/v1/programs/{program_id}/invoices", dependencies=[Depends(require_permify("supply_chain_financing", "view"))])
+async def w35i_list_program_invoices(program_id: str, x_tenant_id: Optional[str] = Header(None)):
+    """List invoices attached to a supply-chain program (tenant-scoped,
+    fail-closed)."""
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header is required")
+    if db_pool is None:
+        raise HTTPException(status_code=503, detail="database unavailable")
+    try:
+        async with db_pool.acquire() as conn:
+            program = await conn.fetchrow(
+                "SELECT program_id, name, anchor_buyer_id, status, created_at FROM supply_chain_programs WHERE program_id = $1 AND tenant_id = $2",
+                program_id, x_tenant_id)
+            if program is None:
+                raise HTTPException(status_code=404, detail="program not found")
+            rows = await conn.fetch(
+                "SELECT invoice_id, supplier_id, buyer_id, invoice_number, invoice_amount, invoice_date, due_date, status, created_at FROM invoices WHERE program_id = $1 ORDER BY created_at DESC LIMIT 200",
+                program_id)
+    except HTTPException:
+        raise
+    except asyncpg.PostgresError as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+
+    def _ser(r):
+        d = dict(r)
+        for k, v in d.items():
+            if isinstance(v, (datetime,)):
+                d[k] = v.isoformat()
+            elif hasattr(v, "isoformat"):
+                d[k] = v.isoformat()
+            elif isinstance(v, Decimal):
+                d[k] = float(v)
+        return d
+
+    prog = _ser(program)
+    return {"program": prog, "invoices": [_ser(r) for r in rows], "total": len(rows)}
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8020")))

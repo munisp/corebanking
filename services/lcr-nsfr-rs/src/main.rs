@@ -307,6 +307,53 @@ fn handle_request(request: &str) -> (u16, String) {
             Err(e) => { eprintln!("[lcr-nsfr] NSFR unavailable: {}", e); source_unavailable(&e) }
         };
     }
+    // W35i: per-metric history — GET /v1/{lcr|nsfr}/history
+    if path.starts_with("/v1/") && path.ends_with("/history") && path.len() > "/v1//history".len() {
+        let metric = &path[4..path.len() - "/history".len()];
+        if !metric.contains('/') {
+            return match metric {
+                "lcr" => match with_db(|c| {
+                    let rows = c.query(
+                        "SELECT report_date::text, total_hqla::float8, net_outflows::float8 FROM lcr_reports ORDER BY report_date DESC LIMIT 90",
+                        &[],
+                    ).map_err(|e| e.to_string())?;
+                    Ok(rows.iter().map(|r| {
+                        let outflows: f64 = r.get(2);
+                        let hqla: f64 = r.get(1);
+                        serde_json::json!({
+                            "date": r.get::<usize, String>(0),
+                            "hqla": hqla,
+                            "net_outflows": outflows,
+                            "lcr": if outflows > 0.0 { (hqla / outflows * 1000.0).round() / 10.0 } else { 0.0 },
+                        })
+                    }).collect::<Vec<_>>())
+                }) {
+                    Ok(items) => (200, serde_json::json!({"items": items, "total": items.len()}).to_string()),
+                    Err(e) => { eprintln!("[lcr-nsfr] lcr history unavailable: {}", e); source_unavailable(&e) }
+                },
+                "nsfr" => match with_db(|c| {
+                    let rows = c.query(
+                        "SELECT report_date::text, total_asf::float8, total_rsf::float8 FROM nsfr_reports ORDER BY report_date DESC LIMIT 90",
+                        &[],
+                    ).map_err(|e| e.to_string())?;
+                    Ok(rows.iter().map(|r| {
+                        let rsf: f64 = r.get(2);
+                        let asf: f64 = r.get(1);
+                        serde_json::json!({
+                            "date": r.get::<usize, String>(0),
+                            "total_asf": asf,
+                            "total_rsf": rsf,
+                            "nsfr": if rsf > 0.0 { (asf / rsf * 1000.0).round() / 10.0 } else { 0.0 },
+                        })
+                    }).collect::<Vec<_>>())
+                }) {
+                    Ok(items) => (200, serde_json::json!({"items": items, "total": items.len()}).to_string()),
+                    Err(e) => { eprintln!("[lcr-nsfr] nsfr history unavailable: {}", e); source_unavailable(&e) }
+                },
+                _ => (404, r#"{"error":"not found"}"#.to_string()),
+            };
+        }
+    }
     if path == "/v1/history" {
         return match with_db(|c| {
             let lrows = c.query(

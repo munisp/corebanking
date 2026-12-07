@@ -862,41 +862,92 @@ if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8007")))
 
 
-# W23 FTA Missing Routes
+# Wave 35i: real implementations replacing the W23 placeholder stubs.
+# The CSS-class artifact route (/v1/rates/history/px-2.5 ...) was an extraction
+# artifact from a JSX className and is removed; a real /v1/rates/history is added.
 
-@app.post("/v1/deals/{param}/confirm")
-def post_v1_deals_param_confirm(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-id")):
-    conn = get_db()
+
+@app.post("/v1/deals/{transaction_id}/confirm")
+async def confirm_fx_deal(transaction_id: str, x_tenant_id: str = Depends(require_tenant), db: asyncpg.Pool = Depends(get_db)) -> dict[str, Any]:
+    """Confirm a pending FX deal/transaction (idempotent: confirming an already
+    confirmed deal returns the current state, not an error)."""
     try:
-        cur = conn.cursor()
-        return {"status": "created", "tenant_id": x_tenant_id, "body": body}
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    finally:
-        cur.close()
+        async with db.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE fx_transactions
+                SET status = 'confirmed', updated_at = CURRENT_TIMESTAMP
+                WHERE transaction_id = $1 AND tenant_id = $2 AND status IN ('pending', 'initiated')
+                RETURNING transaction_id, status, from_currency, to_currency, from_amount, to_amount, exchange_rate, updated_at
+                """,
+                transaction_id, x_tenant_id,
+            )
+            if row is None:
+                existing = await conn.fetchrow(
+                    "SELECT transaction_id, status, updated_at FROM fx_transactions WHERE transaction_id = $1 AND tenant_id = $2",
+                    transaction_id, x_tenant_id,
+                )
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="deal not found")
+                if existing["status"] == "confirmed":
+                    return {"transaction_id": existing["transaction_id"], "status": "confirmed", "idempotent_replay": True}
+                raise HTTPException(status_code=409, detail=f"deal cannot be confirmed from status '{existing['status']}'")
+            await conn.execute(
+                "INSERT INTO fx_workflow_events (transaction_id, tenant_id, event_type, actor, details) VALUES ($1,$2,'confirmed',$3,'{}'::jsonb)",
+                transaction_id, x_tenant_id, x_tenant_id,
+            )
+        return serialize_record(dict(row))
+    except HTTPException:
+        raise
+    except asyncpg.PostgresError as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
 
 
 @app.get("/v1/rates/current")
-def get_v1_rates_current(x_tenant_id: str = Header(..., alias="x-tenant-id")):
-    conn = get_db()
+async def get_current_rates(base: str = "NGN", x_tenant_id: str = Depends(require_tenant), db: asyncpg.Pool = Depends(get_db)) -> dict[str, Any]:
+    """Latest rate per currency pair for the tenant (real fx_rates data)."""
+    normalized_base = normalize_currency(base)
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
-        return {"status": "ok", "tenant_id": x_tenant_id}
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    finally:
-        cur.close()
+        async with db.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT ON (from_currency, to_currency)
+                       from_currency, to_currency, rate, source, strategy, created_at
+                FROM fx_rates
+                WHERE tenant_id = $1
+                ORDER BY from_currency, to_currency, created_at DESC
+                """,
+                x_tenant_id,
+            )
+    except asyncpg.PostgresError as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    rates = [serialize_record(dict(r)) for r in rows]
+    return {"tenant_id": x_tenant_id, "base_currency": normalized_base, "rates": rates, "count": len(rates)}
 
 
-@app.get("/v1/rates/history/px-2.5 py-0.5 rounded-full text-xs font-semibold/{param}")
-def get_v1_rates_history_px_2_5_py_0_5_rounded_full_text_xs_font_semibold_param(x_tenant_id: str = Header(..., alias="x-tenant-id")):
-    conn = get_db()
+@app.get("/v1/rates/history")
+async def get_v1_rate_history(from_currency: str = "USD", to_currency: str = "NGN", limit: int = 50,
+                              x_tenant_id: str = Depends(require_tenant), db: asyncpg.Pool = Depends(get_db)) -> dict[str, Any]:
+    if limit < 1 or limit > 500:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 500")
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'")
-        return {"status": "ok", "tenant_id": x_tenant_id}
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    finally:
-        cur.close()
+        async with db.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT rate, source, strategy, provider_rates, created_at
+                FROM fx_rates
+                WHERE tenant_id = $1 AND from_currency = $2 AND to_currency = $3
+                ORDER BY created_at DESC
+                LIMIT $4
+                """,
+                x_tenant_id, normalize_currency(from_currency), normalize_currency(to_currency), limit,
+            )
+    except asyncpg.PostgresError as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    return {
+        "tenant_id": x_tenant_id,
+        "from_currency": normalize_currency(from_currency),
+        "to_currency": normalize_currency(to_currency),
+        "rates": [serialize_record(dict(r)) for r in rows],
+        "count": len(rows),
+    }

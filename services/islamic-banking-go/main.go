@@ -346,11 +346,15 @@ func main() {
 	startWatchdog(10 * time.Second)
 
 	mux := http.NewServeMux()
+	w35iInitDB()
+	ensureW35iIBSchema()
 	mux.HandleFunc("/healthz", healthHandler)
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/readyz", readyzHandler)
 	mux.HandleFunc("/livez", livezHandler)
 	mux.HandleFunc("/metrics", metricsHandler)
+	// W35i: generic Shariah-product resource endpoints
+	mux.HandleFunc("/api/v1/", w35iResourceHandler)
 
 	handler := panicRecoveryMiddleware(securityMiddleware(mux))
 

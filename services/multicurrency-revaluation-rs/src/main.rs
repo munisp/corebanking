@@ -341,6 +341,42 @@ fn handle_request(request: &str) -> (u16, String) {
             Err(e) => { eprintln!("[fx-reval] positions unavailable: {}", e); source_unavailable(&e) }
         };
     }
+    if path == "/v1/exposures" {
+        return match with_db(|c| {
+            let rates = load_rates(c)?;
+            let rows = c.query(
+                "SELECT currency, SUM(balance::float8), SUM(account_count)::int4 FROM fx_positions GROUP BY currency ORDER BY currency",
+                &[],
+            ).map_err(|e| format!("fx_positions query failed: {}", e))?;
+            let mut items = Vec::new();
+            let mut total_abs_ngn = 0.0f64;
+            let mut computed: Vec<(String, f64, f64, i32)> = Vec::new();
+            for r in &rows {
+                let ccy: String = r.get(0);
+                let bal: f64 = r.get(1);
+                let count: i32 = r.get(2);
+                let local = if ccy == "NGN" { bal } else {
+                    match rate_ngn(&rates, &ccy) {
+                        Some(rate) => bal * rate,
+                        None => return Err(format!("no fx rate for {} — cannot compute exposure without fabricating", ccy)),
+                    }
+                };
+                total_abs_ngn += local.abs();
+                computed.push((ccy, bal, local, count));
+            }
+            for (ccy, bal, local, count) in computed {
+                let share = if total_abs_ngn > 0.0 { (local.abs() / total_abs_ngn * 1000.0).round() / 10.0 } else { 0.0 };
+                items.push(serde_json::json!({
+                    "currency": ccy, "netBalance": bal, "localEquivalent": local,
+                    "accountCount": count, "exposureSharePct": share,
+                }));
+            }
+            Ok(items)
+        }) {
+            Ok(items) => (200, serde_json::json!({"items": items, "total": items.len()}).to_string()),
+            Err(e) => { eprintln!("[fx-reval] exposures unavailable: {}", e); source_unavailable(&e) }
+        };
+    }
     if path == "/v1/revaluation-runs" {
         return match with_db(|c| {
             let rows = c.query(

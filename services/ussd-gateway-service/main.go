@@ -412,6 +412,7 @@ func main() {
 
 	mux.Handle("/v1/ussd/callback", webhookAuthMiddleware(http.HandlerFunc(ussdCallback)))
 	mux.HandleFunc("/v1/ussd/sessions", getSessions)
+	mux.HandleFunc("/v1/ussd/sessions/", getSessionByID)
 	mux.HandleFunc("/v1/ussd/stats", getStats)
 	registerMissingRoutes(mux)
 

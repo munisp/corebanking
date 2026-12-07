@@ -321,9 +321,41 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
 }
 
 
-async fn get_v1_exposure(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_v1_exposure(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    if let Err(resp) = permify::require_permify(&req, "money_market_deal", "view").await { return resp; }
+    let tenant_id = req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if tenant_id.is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "x-tenant-id header is required"}));
+    }
+    let rows = match sqlx::query(
+        "SELECT counterparty_bank, currency,          SUM(CASE WHEN direction = 'lend' THEN principal ELSE -principal END) AS net_exposure,          SUM(principal) FILTER (WHERE direction = 'lend') AS gross_lent,          SUM(principal) FILTER (WHERE direction = 'borrow') AS gross_borrowed,          COUNT(*) FILTER (WHERE status = 'active') AS active_deals          FROM interbank_deals WHERE tenant_id = $1          GROUP BY counterparty_bank, currency ORDER BY counterparty_bank"
+    )
+    .bind(tenant_id)
+    .fetch_all(&data.db)
+    .await {
+        Ok(r) => r,
+        Err(e) => return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+            "error": "db_error", "detail": e.to_string()
+        })),
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    let mut total_net: f64 = 0.0;
+    for row in &rows {
+        let net: f64 = row.try_get("net_exposure").unwrap_or(0.0);
+        total_net += net;
+        items.push(serde_json::json!({
+            "counterparty": row.try_get::<String, _>("counterparty_bank").unwrap_or_default(),
+            "currency": row.try_get::<String, _>("currency").unwrap_or_default(),
+            "net_exposure": net,
+            "gross_lent": row.try_get::<f64, _>("gross_lent").unwrap_or(0.0),
+            "gross_borrowed": row.try_get::<f64, _>("gross_borrowed").unwrap_or(0.0),
+            "active_deals": row.try_get::<i64, _>("active_deals").unwrap_or(0),
+        }));
+    }
+    HttpResponse::Ok().json(serde_json::json!({
+        "items": items, "total": items.len(), "total_net_exposure": total_net
+    }))
 }
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {

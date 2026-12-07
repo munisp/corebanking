@@ -510,6 +510,171 @@ def delete_record(record_id: str):
     conn.commit()
 
 
+
+
+# ---------------- Wave 35i: tenant lifecycle + usage metering ----------------
+_w35i_schema_ready = False
+_w35i_schema_lock = threading.Lock()
+
+
+def _w35i_ensure_schema():
+    global _w35i_schema_ready
+    if _w35i_schema_ready:
+        return
+    with _w35i_schema_lock:
+        if _w35i_schema_ready:
+            return
+        conn = get_db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS tenants (
+                        id UUID PRIMARY KEY,
+                        tenant_id UUID,
+                        name TEXT,
+                        domain TEXT UNIQUE,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        data JSONB,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tenants_domain ON tenants(domain)")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tenants_tenant ON tenants(tenant_id)")
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS metering_events (
+                        id UUID PRIMARY KEY,
+                        tenant_id UUID,
+                        event_type TEXT NOT NULL,
+                        quantity NUMERIC NOT NULL DEFAULT 1,
+                        event_id TEXT,
+                        data JSONB,
+                        recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )""")
+                cur.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS ux_metering_events_event_id
+                    ON metering_events(tenant_id, event_id) WHERE event_id IS NOT NULL""")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_metering_events_tenant ON metering_events(tenant_id)")
+            conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _w35i_schema_ready = True
+
+
+class MeteringEventRequest(BaseModel):
+    event_type: str
+    quantity: Optional[float] = 1
+    event_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    data: Optional[Dict[str, Any]] = None
+
+
+@app.delete("/tenant/{tenant_id}", dependencies=[Depends(require_permify("tenant", "delete"))])
+def w35i_delete_tenant(tenant_id: str):
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tenants SET status = 'deleted', updated_at = NOW() WHERE id = %s::uuid AND status <> 'deleted' RETURNING id",
+                (tenant_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="tenant not found")
+            payload = json.dumps({"id": tenant_id})
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("tenant.deleted", tenant_id, payload))
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return {"id": tenant_id, "status": "deleted"}
+
+
+@app.get("/tenant/by-domain", dependencies=[Depends(require_permify("tenant", "view"))])
+def w35i_get_tenant_by_domain(domain: str):
+    if not domain:
+        raise HTTPException(status_code=422, detail="domain query parameter is required")
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, name, domain, status, created_at FROM tenants WHERE domain = %s AND status <> 'deleted'",
+                (domain,))
+            row = cur.fetchone()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not row:
+        raise HTTPException(status_code=404, detail="tenant not found")
+    return {"id": str(row["id"]), "name": row["name"], "domain": row["domain"],
+            "status": row["status"], "created_at": row["created_at"].isoformat()}
+
+
+@app.put("/system/metering/event", status_code=201, dependencies=[Depends(require_permify("metering", "create"))])
+def w35i_record_metering_event(body: MeteringEventRequest, x_tenant_id: Optional[str] = Header(None)):
+    tenant_id = body.tenant_id or x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header is required")
+    if body.quantity is not None and body.quantity < 0:
+        raise HTTPException(status_code=422, detail="quantity must be non-negative")
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    record_id = str(uuid.uuid4())
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if body.event_id:
+                cur.execute(
+                    "SELECT id, recorded_at FROM metering_events WHERE tenant_id = %s::uuid AND event_id = %s",
+                    (tenant_id, body.event_id))
+                existing = cur.fetchone()
+                if existing:
+                    return {"id": str(existing["id"]), "event_id": body.event_id,
+                            "status": "recorded", "idempotent_replay": True}
+            cur.execute(
+                "INSERT INTO metering_events (id, tenant_id, event_type, quantity, event_id, data) VALUES (%s::uuid, %s::uuid, %s, %s, %s, %s::jsonb)",
+                (record_id, tenant_id, body.event_type, body.quantity or 1, body.event_id,
+                 json.dumps(body.data) if body.data else None))
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return {"id": record_id, "event_id": body.event_id, "status": "recorded"}
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)

@@ -321,6 +321,23 @@ async def shutdown():
         await db_pool.close()
 
 
+# Wave 35i: domain health endpoint for the cards frontend
+@app.get("/api/v1/cards/health")
+async def w35i_cards_health():
+    if db_pool is None:
+        raise HTTPException(status_code=503, detail="database unavailable")
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.fetchval("SELECT 1")
+            total = await conn.fetchval("SELECT COUNT(*) FROM cards")
+            active = await conn.fetchval("SELECT COUNT(*) FROM cards WHERE status = 'active'")
+    except asyncpg.PostgresError as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    return {"status": "healthy", "service": "card-service", "cards_total": total, "cards_active": active}
+
+
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "service": "card-service"}

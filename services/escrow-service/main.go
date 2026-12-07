@@ -740,6 +740,8 @@ func main() {
 		}
 	})
 	mux.HandleFunc("/v1/accounts/", handleGetAccount)
+	// W35i: frontend contract endpoints
+	mux.HandleFunc("/api/v1/escrow/", handleW35iEscrow)
 	mux.HandleFunc("/v1/accounts/fund", handleFundAccount)
 
 	mux.HandleFunc("/v1/holds", func(w http.ResponseWriter, r *http.Request) {

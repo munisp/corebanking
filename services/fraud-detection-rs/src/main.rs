@@ -166,6 +166,132 @@ async fn device_fingerprint(req: actix_web::HttpRequest, state: web::Data<AppSta
     }))
 }
 
+// --- Wave 35i: composite analyze endpoint + entity graph ---
+
+async fn analyze_v1(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+    if !rl_allow().await {
+        return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"}));
+    }
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_hdr = req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if tenant_hdr.is_empty() {
+        return HttpResponse::BadRequest().json(json!({"error": "x-tenant-id header is required"}));
+    }
+    let tenant_id = match Uuid::parse_str(tenant_hdr) {
+        Ok(t) => t,
+        Err(_) => return HttpResponse::BadRequest().json(json!({"error": "x-tenant-id must be a UUID"})),
+    };
+    let input = body.into_inner();
+
+    let txn_count_1h = input.get("txn_count_1h").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let txn_count_24h = input.get("txn_count_24h").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let avg_1h = input.get("avg_1h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let avg_24h = input.get("avg_24h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let amount = input.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let avg_amount = input.get("avg_amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let std_dev = input.get("std_dev").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let current_country = input.get("current_country").and_then(|v| v.as_str()).unwrap_or("");
+    let usual_country = input.get("usual_country").and_then(|v| v.as_str()).unwrap_or("");
+    let minutes_since_last = input.get("minutes_since_last").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    let v_score = velocity_score(txn_count_1h, txn_count_24h, avg_1h, avg_24h);
+    let a_score = amount_anomaly_score(amount, avg_amount, std_dev);
+    let g_score = geo_anomaly(current_country, usual_country, minutes_since_last);
+    // Weighted composite of the three real scorers.
+    let composite = (0.4 * v_score + 0.4 * a_score + 0.2 * g_score).clamp(0.0, 1.0);
+    let decision = if composite >= 0.7 { "block" } else if composite >= 0.4 { "review" } else { "allow" };
+
+    // Persist an alert for review/block decisions (real fraud_alerts row).
+    let mut alert_id: Option<String> = None;
+    if decision != "allow" {
+        if let Some(entity_str) = input.get("entity_id").and_then(|v| v.as_str()) {
+            if let Ok(entity_id) = Uuid::parse_str(entity_str) {
+                let evidence = json!({
+                    "velocity_score": v_score, "amount_anomaly_score": a_score,
+                    "geo_anomaly_score": g_score, "composite": composite,
+                });
+                let res = sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO fraud_alerts (alert_type, severity, entity_type, entity_id, score, threshold, status, description, evidence, tenant_id)                      VALUES ('composite_analysis', $1, 'account', $2, $3, 0.7, 'open', $4, $5, $6) RETURNING id"
+                )
+                .bind(if composite >= 0.7 { "high" } else { "medium" })
+                .bind(entity_id)
+                .bind(composite as f32)
+                .bind(format!("Composite fraud analysis: decision={}", decision))
+                .bind(evidence)
+                .bind(tenant_id)
+                .fetch_one(&state.db)
+                .await;
+                match res {
+                    Ok(id) => alert_id = Some(id.to_string()),
+                    Err(e) => {
+                        eprintln!("fraud-detection-rs: alert persist failed: {}", e);
+                        return HttpResponse::ServiceUnavailable().json(json!({"error": "alert_store_unavailable"}));
+                    }
+                }
+            }
+        }
+    }
+
+    HttpResponse::Ok().json(json!({
+        "score": composite,
+        "decision": decision,
+        "components": {
+            "velocity": v_score,
+            "amount_anomaly": a_score,
+            "geo_anomaly": g_score,
+        },
+        "alert_id": alert_id,
+    }))
+}
+
+async fn graph_v1(req: actix_web::HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let entity_id = path.into_inner();
+    let tenant_hdr = req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if tenant_hdr.is_empty() {
+        return HttpResponse::BadRequest().json(json!({"error": "x-tenant-id header is required"}));
+    }
+    // Entity graph: outbound + inbound links for the entity from fraud_graph_links.
+    match sqlx::query(
+        "SELECT entity_id, linked_entity_id, link_type, weight FROM fraud_graph_links          WHERE tenant_id = $1 AND (entity_id = $2 OR linked_entity_id = $2)          ORDER BY weight DESC LIMIT 200"
+    )
+    .bind(tenant_hdr)
+    .bind(&entity_id)
+    .fetch_all(&state.db)
+    .await {
+        Ok(rows) => {
+            let mut links = Vec::with_capacity(rows.len());
+            for r in &rows {
+                links.push(json!({
+                    "entity_id": r.try_get::<String, _>("entity_id").unwrap_or_default(),
+                    "linked_entity_id": r.try_get::<String, _>("linked_entity_id").unwrap_or_default(),
+                    "link_type": r.try_get::<String, _>("link_type").unwrap_or_default(),
+                    "weight": r.try_get::<f64, _>("weight").unwrap_or(0.0),
+                }));
+            }
+            // Alerts for the entity enrich the graph context (best-effort empty
+            // on type mismatch: entity ids may be non-UUID in legacy data).
+            let alerts: Vec<String> = if let Ok(eid) = Uuid::parse_str(&entity_id) {
+                sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM fraud_alerts WHERE entity_id = $1 ORDER BY created_at DESC LIMIT 50"
+                )
+                .bind(eid)
+                .fetch_all(&state.db)
+                .await
+                .map(|v| v.iter().map(|u| u.to_string()).collect())
+                .unwrap_or_default()
+            } else { Vec::new() };
+            HttpResponse::Ok().json(json!({
+                "entity_id": entity_id, "links": links, "total_links": links.len(), "alerts": alerts,
+            }))
+        }
+        Err(e) => {
+            eprintln!("fraud-detection-rs: graph query failed: {}", e);
+            HttpResponse::ServiceUnavailable().json(json!({"error": "graph_store_unavailable"}))
+        }
+    }
+}
+
 async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
@@ -913,6 +1039,8 @@ async fn main() -> std::io::Result<()> {
             .route("/readyz", web::get().to(readyz))
             .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
             .route("/metrics", web::get().to(prom_metrics))
+            .route("/v1/analyze", web::post().to(analyze_v1))
+            .route("/v1/graph/{id}", web::get().to(graph_v1))
             .route("/api/v1/fraud_alerts", web::get().to(list_records))
             .service(web::resource("/api/v1/fraud_alerts").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::post().to(create_record)))
             .service(web::resource("/api/v1/fraud_alerts/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
@@ -948,6 +1076,23 @@ async fn init_schema(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("Failed to create fraud_alerts table");
+
+    sqlx::query(r#"CREATE TABLE IF NOT EXISTS fraud_graph_links (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    linked_entity_id TEXT NOT NULL,
+    link_type TEXT NOT NULL,
+    weight DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#)
+    .execute(pool)
+    .await
+    .expect("Failed to create fraud_graph_links table");
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_fraud_graph_entity ON fraud_graph_links (tenant_id, entity_id)")
+    .execute(pool)
+    .await
+    .expect("Failed to create fraud_graph_links index");
 }
 
 #[cfg(test)]

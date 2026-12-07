@@ -196,6 +196,17 @@ def _get_pool():
                         );
                         CREATE INDEX IF NOT EXISTS idx_dsr_tenant ON dsr_requests (tenant_id, created_at DESC);
                         CREATE INDEX IF NOT EXISTS idx_dsr_subject ON dsr_requests (subject_id);
+                        CREATE TABLE IF NOT EXISTS ndpr_assessments (
+                            id                TEXT PRIMARY KEY,
+                            tenant_id         TEXT NOT NULL,
+                            scope             TEXT NOT NULL DEFAULT '',
+                            status            TEXT NOT NULL DEFAULT 'draft',
+                            score             NUMERIC,
+                            findings          JSONB NOT NULL DEFAULT '[]',
+                            created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+                            updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_ndpr_assessments_tenant ON ndpr_assessments (tenant_id, created_at DESC);
                     """)
                 conn.commit()
             finally:
@@ -286,6 +297,29 @@ class Handler(BaseHTTPRequestHandler):
                 stats["byStatus"][r["status"]] = stats["byStatus"].get(r["status"], 0) + r["n"]
                 stats["total"] += r["n"]
             self._json(200, stats)
+            return
+        if path.startswith("/api/v1/assessments/"):
+            assessment_id = path.rsplit("/", 1)[-1]
+            if not self._permify(assessment_id, "view"):
+                return
+            tenant = self.headers.get("x-tenant-id") or self.headers.get("X-Tenant-ID")
+            if not tenant:
+                self._json(400, {"error": "x-tenant-id header is required"})
+                return
+            row = _query("SELECT * FROM ndpr_assessments WHERE id=%s AND tenant_id=%s", (assessment_id, tenant), fetch="one")
+            if row is None:
+                self._json(503, {"error": "database unavailable"})
+                return
+            if not row:
+                self._json(404, {"error": "assessment not found"})
+                return
+            row = dict(row)
+            for k in ("created_at", "updated_at"):
+                if row.get(k):
+                    row[k] = row[k].isoformat()
+            if row.get("score") is not None:
+                row["score"] = float(row["score"])
+            self._json(200, row)
             return
         if path.startswith("/v1/ndpr/dsr/"):
             dsr_id = path.rsplit("/", 1)[-1]

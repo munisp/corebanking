@@ -133,6 +133,8 @@ func initConsentStore() {
 	)`); err != nil {
 		log.Printf("[open-banking-go] ob_consents schema init failed: %v", err)
 	}
+	_, _ = consentDB.Exec(`ALTER TABLE ob_consents ADD COLUMN IF NOT EXISTS tenant_id TEXT`)
+	_, _ = consentDB.Exec(`CREATE INDEX IF NOT EXISTS idx_ob_consents_tenant ON ob_consents(tenant_id)`)
 	_, _ = consentDB.Exec(`CREATE INDEX IF NOT EXISTS idx_ob_consents_customer ON ob_consents(customer_id)`)
 	_, _ = consentDB.Exec(`CREATE INDEX IF NOT EXISTS idx_ob_consents_tpp ON ob_consents(tpp_id, status)`)
 	// Lazily expire consents past their expiry on boot.
@@ -469,15 +471,20 @@ func handleDeleteConsent(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, 405, map[string]string{"error": "DELETE required"})
 		return
 	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if tenantID == "" {
+		respondJSON(w, 400, map[string]string{"error": "X-Tenant-ID header is required"})
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/consents/")
 	id := strings.TrimSuffix(rest, "/")
 	if id == "" {
 		respondJSON(w, 404, map[string]string{"error": "consent id required"})
 		return
 	}
-	res, err := consentDB.Exec(`DELETE FROM ob_consents WHERE id=$1`, id)
+	res, err := consentDB.Exec(`DELETE FROM ob_consents WHERE id=$1 AND tenant_id=$2`, id, tenantID)
 	if err != nil {
-		respondJSON(w, 500, map[string]string{"error": "delete failed"})
+		respondJSON(w, 503, map[string]string{"error": "store unavailable"})
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -513,7 +520,7 @@ func main() {
 	mux.HandleFunc("/open-banking/v3.1/funds-confirmation", permifyAuthzGuard("open_banking", "funds_confirmation", consentEnforcement("cbpii", "ConfirmFunds", notImplementedData)))
 
 	mux.HandleFunc("/v1/open-banking/tpps", permifyAuthzGuard("open_banking", "manage", func(w http.ResponseWriter, _ *http.Request) {
-		if consentDBOr503(w) {
+		if !consentDBOr503(w) {
 			return
 		}
 		tpps, err := listTPPs()
@@ -526,7 +533,7 @@ func main() {
 	}))
 
 	mux.HandleFunc("/v1/open-banking/api-catalog", permifyAuthzGuard("open_banking", "api_catalog", func(w http.ResponseWriter, _ *http.Request) {
-		if consentDBOr503(w) {
+		if !consentDBOr503(w) {
 			return
 		}
 		endpoints, err := listAPIEndpoints()

@@ -341,6 +341,9 @@ func main() {
 	router.HandleFunc("/investments", server.listInvestmentsHandler).Methods("GET")
 	router.HandleFunc("/investments", server.createInvestmentHandler).Methods("POST")
 
+	// W35i: frontend contract endpoints
+	server.registerW35iRoutes(router)
+
 	// API routes
 	api := router.PathPrefix("/api/v1").Subrouter()
 

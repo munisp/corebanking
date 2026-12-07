@@ -6,3 +6,4 @@ export * from "./parties";
 export * from "./card_payment";
 export * from "./notifications";
 export * from "./jobs";
+export * from "./bills";

@@ -1630,7 +1630,7 @@ func closeSessionHandler(w http.ResponseWriter, r *http.Request, sessionId strin
 
 func sessionTransactionsHandler(w http.ResponseWriter, r *http.Request, sessionId string) {
 	if db == nil {
-		jsonResp(w, 200, map[string]interface{}{"items": []interface{}{}, "total": 0, "source": dbSourceTag()})
+		jsonResp(w, 503, map[string]interface{}{"error": "database_unavailable"})
 		return
 	}
 	rows, err := db.Query(

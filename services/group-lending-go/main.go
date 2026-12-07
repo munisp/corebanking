@@ -36,6 +36,8 @@ func main() {
 
 	http.HandleFunc("/healthz", healthHandler)
 	http.HandleFunc("/v1/group-lending/groups", groupsHandler)
+	// W35i: frontend contract alias (gateway strips /group-lending prefix)
+	http.HandleFunc("/v1/groups", groupsHandler)
 	http.HandleFunc("/v1/group-lending/groups/", groupByIDHandler)
 	http.HandleFunc("/v1/group-lending/contributions", contributionsHandler)
 	http.HandleFunc("/", rootHandler)

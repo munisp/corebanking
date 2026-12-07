@@ -877,6 +877,81 @@ def sanitize_input(s):
     s = s.replace("\\", "")
     return s[:10000] if len(s) > 10000 else s
 
+
+
+# ---------------- Wave 35i: conversation analytics detail ----------------
+_w35i_schema_ready = False
+
+
+def _w35i_ensure_schema():
+    global _w35i_schema_ready
+    if _w35i_schema_ready:
+        return
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS chatbot_conversations (
+                    id UUID PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    customer_id TEXT,
+                    channel TEXT NOT NULL DEFAULT 'web',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    intent TEXT,
+                    messages JSONB NOT NULL DEFAULT '[]',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_chatbot_conv_tenant ON chatbot_conversations(tenant_id)")
+        conn.commit()
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _w35i_schema_ready = True
+
+
+@app.get("/api/v1/chatbot/analytics/conversations/{conversation_id}", dependencies=[Depends(require_permify("chat_session", "view"))])
+def w35i_get_conversation_analytics(conversation_id: str, x_tenant_id: Optional[str] = Header(None)):
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header is required")
+    try:
+        _w35i_ensure_schema()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, customer_id, channel, status, intent, messages, created_at, updated_at FROM chatbot_conversations WHERE id = %s::uuid AND tenant_id = %s",
+                (conversation_id, x_tenant_id))
+            row = cur.fetchone()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"store unavailable: {e}")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if not row:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    messages = row["messages"] or []
+    return {
+        "id": str(row["id"]),
+        "customer_id": row["customer_id"],
+        "channel": row["channel"],
+        "status": row["status"],
+        "intent": row["intent"],
+        "message_count": len(messages),
+        "messages": messages,
+        "created_at": row["created_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)
