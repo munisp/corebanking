@@ -269,6 +269,11 @@ func main() {
 	http.HandleFunc("/v1/warehouse-management/create", handleCreate)
 	http.HandleFunc("/v1/warehouse-management/stats", handleStats)
 	registerMissingRoutes(http.DefaultServeMux)
+	// W35h: warehouse receipts + registry
+	initW35DB()
+	http.HandleFunc("/v1/receipts", w35ReceiptsHandler)
+	http.HandleFunc("/v1/receipts/", w35ReceiptSubHandler)
+	http.HandleFunc("/v1/warehouses", w35WarehousesHandler)
 	log.Printf("Warehouse Management Service (Go) on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

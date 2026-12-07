@@ -899,6 +899,177 @@ def sanitize_input(s):
     s = s.replace("\\", "")
     return s[:10000] if len(s) > 10000 else s
 
+
+
+# ── W35h: premium payments + claims (client-web2 insurance_service.ts) ──────
+# GET /premium-payments, GET/POST /api/v1/insurance/premium-payments,
+# GET/POST /claims. TEXT tenant_id (other tables in this service use UUID;
+# these are new tables), fail-closed 503, 400 when tenant header missing.
+
+def _w35_ensure_insurance_schema():
+    try:
+        conn = get_db()
+    except Exception:
+        logging.getLogger(__name__).warning("[insurance-py] w35 schema init deferred — endpoints fail closed 503")
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS insurance_premium_payments (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                policy_id TEXT,
+                amount NUMERIC(15,2) NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'NGN',
+                method TEXT,
+                status TEXT NOT NULL DEFAULT 'completed',
+                paid_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ins_prem_pay_tenant ON insurance_premium_payments(tenant_id)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS insurance_claims (
+                id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                policy_id TEXT,
+                claim_type TEXT,
+                amount NUMERIC(15,2) NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'NGN',
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'submitted',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_ins_claims_tenant ON insurance_claims(tenant_id)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.getLogger(__name__).warning("[insurance-py] w35 schema init failed — endpoints fail closed 503")
+    finally:
+        release_db(conn)
+
+_w35_ensure_insurance_schema()
+
+
+def _w35_require_tenant(x_tenant_id: Optional[str]) -> str:
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
+    return x_tenant_id
+
+
+def _w35_list_premium_payments(tenant_id: str):
+    try:
+        conn = get_db()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """SELECT id, policy_id, amount, currency, method, status, paid_at, created_at
+                     FROM insurance_premium_payments WHERE tenant_id = %s
+                     ORDER BY created_at DESC LIMIT 500""",
+                (tenant_id,),
+            )
+            rows = cur.fetchall()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    finally:
+        release_db(conn)
+    return {"items": [dict(r) for r in rows], "total": len(rows)}
+
+
+def _w35_create_premium_payment(body: Dict[str, Any], tenant_id: str):
+    amount = body.get("amount")
+    if amount is None or float(amount) <= 0:
+        raise HTTPException(status_code=422, detail="amount must be positive")
+    pid = f"PMT-{uuid.uuid4().hex[:12]}"
+    try:
+        conn = get_db()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO insurance_premium_payments
+                       (id, tenant_id, policy_id, amount, currency, method, status)
+                   VALUES (%s, %s, %s, %s, %s, %s, 'completed')""",
+                (pid, tenant_id, body.get("policy_id"), float(amount),
+                 body.get("currency") or "NGN", body.get("method")),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    finally:
+        release_db(conn)
+    return {"id": pid, "status": "completed"}
+
+
+@app.get("/premium-payments", dependencies=[Depends(require_permify("insurance_product", "view"))])
+def w35_list_premium_payments_root(x_tenant_id: Optional[str] = Header(None)):
+    return _w35_list_premium_payments(_w35_require_tenant(x_tenant_id))
+
+
+@app.get("/api/v1/insurance/premium-payments", dependencies=[Depends(require_permify("insurance_product", "view"))])
+def w35_list_premium_payments(x_tenant_id: Optional[str] = Header(None)):
+    return _w35_list_premium_payments(_w35_require_tenant(x_tenant_id))
+
+
+@app.post("/api/v1/insurance/premium-payments", status_code=201, dependencies=[Depends(require_permify("insurance_product", "create"))])
+def w35_create_premium_payment(body: Dict[str, Any], x_tenant_id: Optional[str] = Header(None)):
+    return _w35_create_premium_payment(body, _w35_require_tenant(x_tenant_id))
+
+
+@app.get("/claims", dependencies=[Depends(require_permify("insurance_claim", "view"))])
+def w35_list_claims(x_tenant_id: Optional[str] = Header(None)):
+    tenant_id = _w35_require_tenant(x_tenant_id)
+    try:
+        conn = get_db()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """SELECT id, policy_id, claim_type, amount, currency, description, status, created_at, updated_at
+                     FROM insurance_claims WHERE tenant_id = %s
+                     ORDER BY created_at DESC LIMIT 500""",
+                (tenant_id,),
+            )
+            rows = cur.fetchall()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    finally:
+        release_db(conn)
+    return {"items": [dict(r) for r in rows], "total": len(rows)}
+
+
+@app.post("/claims", status_code=201, dependencies=[Depends(require_permify("insurance_claim", "create"))])
+def w35_create_claim(body: Dict[str, Any], x_tenant_id: Optional[str] = Header(None)):
+    tenant_id = _w35_require_tenant(x_tenant_id)
+    amount = body.get("amount")
+    if amount is None or float(amount) <= 0:
+        raise HTTPException(status_code=422, detail="amount must be positive")
+    cid = f"CLM-{uuid.uuid4().hex[:12]}"
+    try:
+        conn = get_db()
+    except Exception:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO insurance_claims
+                       (id, tenant_id, policy_id, claim_type, amount, currency, description, status)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'submitted')""",
+                (cid, tenant_id, body.get("policy_id"), body.get("claim_type"),
+                 float(amount), body.get("currency") or "NGN", body.get("description")),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    finally:
+        release_db(conn)
+    return {"id": cid, "status": "submitted"}
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=PORT)

@@ -396,6 +396,9 @@ func main() {
 
 	mux.HandleFunc("/v1/stats", permifyAuthzGuard("webhook_subscription", "view", func(w http.ResponseWriter, r *http.Request) {
 	registerMissingRoutes(mux)
+	mux.HandleFunc("/api/v1/subscriptions", permifyAuthzGuard("webhook_subscription", "manage", w35SubscriptionsHandler))
+	mux.HandleFunc("/api/v1/subscriptions/", permifyAuthzGuard("webhook_subscription", "manage", w35SubscriptionsHandler))
+	mux.HandleFunc("/api/v1/deliveries/", permifyAuthzGuard("webhook_subscription", "deliveries", w35DeliverySubHandler))
 		if db == nil {
 			storeUnavailable(w)
 			return

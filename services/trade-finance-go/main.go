@@ -1033,6 +1033,15 @@ func apiV1RouterHandler(w http.ResponseWriter, r *http.Request) {
 			getLCByID(w, r, segments[1])
 			return
 		}
+		if len(segments) == 2 && r.Method == "PUT" {
+			w35UpdateLC(w, r, segments[1])
+			return
+		}
+	case "guarantees":
+		if len(segments) >= 2 {
+			w35GuaranteeHandler(w, r, segments[1:])
+			return
+		}
 	}
 	respondJSON(w, 404, map[string]string{"error": "not found"})
 }
@@ -1251,6 +1260,7 @@ func main() {
 	mux.HandleFunc("/v1/trade/present-documents", permifyAuthzGuard("trade_finance", "manage", presentDocHandler))
 	mux.HandleFunc("/v1/trade/guarantee", permifyAuthzGuard("trade_finance", "guarantee", guaranteeHandler))
 	// W15-G3: backend-missing remediation
+	ensureW35TradeSchema()
 	mux.HandleFunc("/api/v1/", permifyAuthzGuard("trade_finance", "view", apiV1RouterHandler))
 	// W23-FMA2: missing trade-finance routes
 	mux.HandleFunc("/api/v1/trade-finance/", permifyAuthzGuard("trade_finance", "manage", func(w http.ResponseWriter, r *http.Request) {

@@ -255,6 +255,8 @@ func main() {
 	http.HandleFunc("/metrics", metricsHandler)
 	http.HandleFunc("/v1/leasing/contracts", permifyAuthzGuard("lease", "manage", listItems))
 	http.HandleFunc("/v1/leasing/stats", permifyAuthzGuard("lease", "view", getStats))
+	http.HandleFunc("/v1/leases", permifyAuthzGuard("lease", "manage", w35LeasesHandler))
+	http.HandleFunc("/v1/leases/", permifyAuthzGuard("lease", "manage", w35LeaseSubHandler))
 	fmt.Printf("Leasing Service running on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }

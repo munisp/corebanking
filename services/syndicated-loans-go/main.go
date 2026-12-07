@@ -256,6 +256,10 @@ func main() {
 	http.HandleFunc("/v1/syndicated-loans/facilities", permifyAuthzGuard("facility", "create", listItems))
 	http.HandleFunc("/v1/syndicated-loans/stats", permifyAuthzGuard("facility", "view", getStats))
 	registerMissingRoutes(http.DefaultServeMux)
+	// W35h: syndicated loan lifecycle
+	ensureW35SyndicatedSchema()
+	http.HandleFunc("/v1/syndicated-loans", permifyAuthzGuard("facility", "manage", w35SyndicatedLoansHandler))
+	http.HandleFunc("/v1/syndicated-loans/", permifyAuthzGuard("facility", "view", w35SyndicatedSubHandler))
 	fmt.Printf("Syndicated Loans Service running on port %s\n", port)
 	(&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe()
 }
