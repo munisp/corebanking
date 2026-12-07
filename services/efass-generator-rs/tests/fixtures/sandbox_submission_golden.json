@@ -1,0 +1,9 @@
+{
+  "success": true,
+  "mode": "sandbox",
+  "message": "sandbox submission accepted (no external gateway call)",
+  "gateway_response": {
+    "status": "accepted",
+    "simulated": true
+  }
+}

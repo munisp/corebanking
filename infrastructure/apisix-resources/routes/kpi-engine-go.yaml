@@ -4,6 +4,7 @@ metadata:
   name: kpi-engine-go
   namespace: 54link-dev
 spec:
+  ingressClassName: apisix
   http:
     - name: kpi-engine-go
       match:

@@ -1,0 +1,46 @@
+# =============================================================================
+# APISIX — Global Security Headers
+#
+# ApisixGlobalRule applies the response-rewrite plugin to EVERY ApisixRoute
+# in the namespace (the repo's ~600 routes live in ns `54link-dev` with
+# ingressClassName apisix — verified-static,
+# e.g. infrastructure/apisix-resources/routes/*.yaml).
+#
+# Headers applied to all responses:
+#   - Content-Security-Policy: strict default (default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self')
+#   - Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+#   - X-Frame-Options: DENY
+#   - X-Content-Type-Options: nosniff
+#   - Referrer-Policy: strict-origin-when-cross-origin
+#   - Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()
+#
+# This replaces per-service security header middleware (securityHeadersMiddleware
+# in security-gateway-go / security-hardening-go) with a single gateway-side
+# canonical configuration.  Services may still emit additional headers; this
+# rule establishes the baseline fleet-wide.
+#
+# Requires: apisix-ingress-controller watching ns 54link-dev with
+# ingressClassName apisix.
+# =============================================================================
+apiVersion: apisix.apache.org/v2
+kind: ApisixGlobalRule
+metadata:
+  name: corebanking-security-headers
+  namespace: 54link-dev
+  labels:
+    app.kubernetes.io/part-of: corebanking-security
+    wave: "25"
+spec:
+  ingressClassName: apisix
+  plugins:
+    - name: response-rewrite
+      enable: true
+      config:
+        headers:
+          set:
+            Content-Security-Policy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            Strict-Transport-Security: "max-age=31536000; includeSubDomains; preload"
+            X-Frame-Options: "DENY"
+            X-Content-Type-Options: "nosniff"
+            Referrer-Policy: "strict-origin-when-cross-origin"
+            Permissions-Policy: "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"

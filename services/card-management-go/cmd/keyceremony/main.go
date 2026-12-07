@@ -3,6 +3,7 @@
 // Usage:
 //
 //	go run ./cmd/keyceremony -action=perform -tenant=platform -purpose=PIN_BLOCK -algorithm=AES-256 -n=3 -m=2
+//	go run ./cmd/keyceremony -action=reconstruct -tenant=platform -ceremony-id=ceremony-xxx -shares-file=shares.json
 //	go run ./cmd/keyceremony -action=audit -ceremony-id=ceremony-xxx
 //	go run ./cmd/keyceremony -action=list-keys -tenant=platform
 //	go run ./cmd/keyceremony -action=rotate -key-id=swk-xxx -tenant=platform
@@ -31,16 +32,17 @@ import (
 
 func main() {
 	var (
-		action      = flag.String("action", "", "perform|audit|list-keys|rotate|destroy")
-		tenant      = flag.String("tenant", "", "tenant ID")
-		purpose     = flag.String("purpose", "PIN_BLOCK", "key purpose")
-		algorithm   = flag.String("algorithm", "AES-256", "key algorithm")
-		nCustodians = flag.Int("n", 3, "number of custodians")
-		mOfN        = flag.Int("m", 2, "minimum custodians for reconstruction")
-		ceremonyID  = flag.String("ceremony-id", "", "ceremony ID for audit")
-		keyID       = flag.String("key-id", "", "key ID for rotate/destroy")
-		requestedBy = flag.String("requested-by", os.Getenv("USER"), "requesting user")
+		action        = flag.String("action", "", "perform|reconstruct|audit|list-keys|rotate|destroy|health")
+		tenant        = flag.String("tenant", "", "tenant ID")
+		purpose       = flag.String("purpose", "PIN_BLOCK", "key purpose")
+		algorithm     = flag.String("algorithm", "AES-256", "key algorithm")
+		nCustodians   = flag.Int("n", 3, "number of custodians")
+		mOfN          = flag.Int("m", 2, "minimum custodians for reconstruction")
+		ceremonyID    = flag.String("ceremony-id", "", "ceremony ID for audit/reconstruct")
+		keyID         = flag.String("key-id", "", "key ID for rotate/destroy")
+		requestedBy   = flag.String("requested-by", os.Getenv("USER"), "requesting user")
 		justification = flag.String("justification", "routine-key-ceremony", "business justification")
+		sharesFile    = flag.String("shares-file", "", "JSON file with custodian shares for reconstruct")
 	)
 	flag.Parse()
 
@@ -104,9 +106,29 @@ func main() {
 		fmt.Printf("Ceremony ID: %s\n", result.CeremonyID)
 		fmt.Printf("Key ID:      %s\n", result.KeyID)
 		fmt.Printf("Components:  %d\n", len(result.Components))
+		fmt.Println("=== CUSTODIAN SHARES (PRINT ONCE — NEVER LOG OR STORE) ===")
 		for _, c := range result.Components {
-			fmt.Printf("  %s: %s (checksum: %s)\n", c.CustodianID, c.ShareHex[:16]+"...", c.Checksum[:16]+"...")
+			fmt.Printf("  %s: %s (checksum: %s)\n", c.CustodianID, c.ShareHex, c.Checksum)
 		}
+		fmt.Println("=== END CUSTODIAN SHARES ===")
+
+	case "reconstruct":
+		if *tenant == "" || *ceremonyID == "" || *sharesFile == "" {
+			log.Fatal("-tenant, -ceremony-id, and -shares-file required for reconstruct")
+		}
+		data, err := os.ReadFile(*sharesFile)
+		if err != nil {
+			log.Fatalf("Read shares file: %v", err)
+		}
+		var components []hsm.CustodianComponent
+		if err := json.Unmarshal(data, &components); err != nil {
+			log.Fatalf("Parse shares: %v", err)
+		}
+		keyID, err := ceremony.ReconstructKey(ctx, *ceremonyID, *tenant, components)
+		if err != nil {
+			log.Fatalf("Reconstruct failed: %v", err)
+		}
+		fmt.Printf("Reconstructed key handle: %s\n", keyID)
 
 	case "audit":
 		if *ceremonyID == "" {

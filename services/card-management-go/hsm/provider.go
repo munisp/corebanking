@@ -145,7 +145,6 @@ func (r *Registry) Create(name string, config map[string]string) (Provider, erro
 func DefaultRegistry() *Registry {
 	r := NewRegistry()
 	r.Register("software", NewSoftwareProviderFromConfig)
-	// PKCS#11 is registered when CGO is available (see pkcs11.go).
-	// r.Register("pkcs11", NewPKCS11ProviderFromConfig)
+	registerPKCS11(r)
 	return r
 }

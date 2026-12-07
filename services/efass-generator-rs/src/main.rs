@@ -14,6 +14,9 @@ use chrono::Utc;
 use std::time::Instant;
 use actix_web::HttpMessage;
 
+mod submission_client;
+use submission_client::{SubmissionClient, ensure_submissions_schema};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EFASSFormLine {
     mbr_form: String,
@@ -81,6 +84,7 @@ struct CBNReturn {
 
 struct AppState {
     db: Option<PgPool>,
+    submission_client: Option<SubmissionClient>,
 }
 
 fn source_unavailable(detail: &str) -> HttpResponse {
@@ -387,6 +391,86 @@ async fn validate_report_endpoint(
     }))
 }
 
+// ─── SUBMIT HANDLER ─────────────────────────────────────────────────────────
+// Wave-25 gateway wiring: submits the generated report to the CBN eFASS portal
+// (live mTLS) or sandbox mode. Validation-before-submit is enforced; every
+// attempt is audited to efass_submissions.
+
+async fn submit_efass(
+    req: actix_web::HttpRequest,
+    data: web::Data<AppState>,
+    query: web::Query<HashMap<String, String>>,
+) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded", "retry_after": 1})); }
+
+    let period = match query.get("period") {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => return HttpResponse::BadRequest().json(json!({"error": "period query parameter (YYYY-MM) is required"})),
+    };
+
+    let db = match &data.db {
+        Some(d) => d,
+        None => return source_unavailable("DATABASE_URL not configured; refusing to fabricate submission"),
+    };
+
+    let client = match &data.submission_client {
+        Some(c) => c,
+        None => return HttpResponse::ServiceUnavailable().json(json!({"error": "submission_client_unavailable"})),
+    };
+
+    // 1. Generate the report (same as generate_efass)
+    let bank_code = env::var("BANK_CODE").unwrap_or_else(|_| "54link-dev".into());
+    let bank_name = env::var("BANK_NAME").unwrap_or_else(|_| "54link-dev Nigeria Ltd".into());
+
+    let forms = match generate_form_lines(db, &period).await {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[efass-generator-rs] report generation failed for submission: {}", e);
+            return source_unavailable(&e);
+        }
+    };
+    let totals = compute_totals(&forms);
+    let validation = validate_report(&totals);
+
+    let report = EFASSReport {
+        report_id: format!("EFASS-{}-{}", bank_code, period),
+        bank_code: bank_code.to_string(),
+        bank_name: bank_name.to_string(),
+        period: period.clone(),
+        generated_at: Utc::now().to_rfc3339(),
+        status: if validation.is_valid { "ready_to_submit".to_string() } else { "validation_failed".to_string() },
+        forms,
+        totals: totals.clone(),
+        validation: validation.clone(),
+    };
+
+    let report_json = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+
+    // 2. Submit via gateway client (validation-before-submit enforced inside)
+    match client.submit(&report_json, validation.is_valid, db).await {
+        Ok(result) => {
+            HttpResponse::Ok().json(json!({
+                "submitted": true,
+                "reference": result.reference,
+                "mode": result.mode,
+                "message": result.message,
+                "report_id": report.report_id,
+                "period": period,
+                "gateway_response": result.gateway_response,
+            }))
+        }
+        Err(e) => {
+            HttpResponse::UnprocessableEntity().json(json!({
+                "submitted": false,
+                "error": e,
+                "report_id": report.report_id,
+                "period": period,
+            }))
+        }
+    }
+}
+
 
 // --- Production Hardening: readyz / livez / metrics ---
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -663,7 +747,13 @@ async fn main() -> std::io::Result<()> {
                 .connect(&url)
                 .await
             {
-                Ok(p) => Some(p),
+                Ok(p) => {
+                    // Ensure efass_submissions audit table exists (wave-25)
+                    if let Err(e) = ensure_submissions_schema(&p).await {
+                        log::error!("[efass-generator-rs] efass_submissions schema init failed: {}", e);
+                    }
+                    Some(p)
+                }
                 Err(e) => {
                     log::error!("[efass-generator-rs] DB connect failed: {} — endpoints will 503", e);
                     None
@@ -676,8 +766,19 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    let submission_client = match SubmissionClient::new() {
+        Ok(c) => {
+            log::info!("[efass-generator-rs] submission client initialised (mode: {:?})", c.mode);
+            Some(c)
+        }
+        Err(e) => {
+            log::error!("[efass-generator-rs] submission client init failed: {} — /v1/efass/submit will 503", e);
+            None
+        }
+    };
+
     let port: u16 = env::var("PORT").unwrap_or_else(|_| "8962".to_string()).parse().unwrap_or(8962);
-    let data = web::Data::new(AppState { db });
+    let data = web::Data::new(AppState { db, submission_client });
     log::info!("[efass-generator-rs] ready on :{}", port);
 
     HttpServer::new(move || {
@@ -700,6 +801,7 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/efass/generate", web::get().to(generate_efass))
             .route("/v1/efass/returns", web::get().to(list_cbn_returns))
             .route("/v1/efass/validate", web::get().to(validate_report_endpoint))
+            .route("/v1/efass/submit", web::post().to(submit_efass))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)

@@ -1,3 +1,5 @@
+//go:build !cgo
+
 package hsm
 
 // pkcs11.go documents the PKCS#11 provider interface for production HSMs.

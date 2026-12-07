@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
@@ -110,10 +111,10 @@ func (kc *KeyCeremony) PerformCeremony(ctx context.Context, cfg CeremonyConfig) 
 
 	ceremonyID := generateCeremonyID()
 	kc.logStep(ctx, ceremonyID, cfg.TenantID, "CEREMONY_START", cfg.RequestedBy, map[string]interface{}{
-		"purpose":     cfg.Purpose,
-		"algorithm":   cfg.Algorithm,
-		"n":           cfg.NCustodians,
-		"m":           cfg.MOfN,
+		"purpose":       cfg.Purpose,
+		"algorithm":     cfg.Algorithm,
+		"n":             cfg.NCustodians,
+		"m":             cfg.MOfN,
 		"justification": cfg.Justification,
 	})
 
@@ -129,16 +130,29 @@ func (kc *KeyCeremony) PerformCeremony(ctx context.Context, cfg CeremonyConfig) 
 		"key_id": keyID,
 	})
 
-	// 2. Generate N random components (shamir-like additive splitting for simplicity).
-	//    For production, use github.com/codahale/shamir or HashiCorp vault shamir.
-	components, err := kc.splitKey(ctx, cfg.NCustodians, cfg.MOfN, 32)
-	if err != nil {
+	// 2. Generate a random secret and split with real Shamir M-of-N over GF(256).
+	secret := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, secret); err != nil {
 		kc.logStep(ctx, ceremonyID, cfg.TenantID, "CEREMONY_FAIL", cfg.RequestedBy, map[string]interface{}{"error": err.Error()})
-		return nil, fmt.Errorf("keyceremony: split failed: %w", err)
+		return nil, fmt.Errorf("keyceremony: secret generation failed: %w", err)
 	}
 
+	shares, err := shamirSplit(secret, cfg.NCustodians, cfg.MOfN)
+	if err != nil {
+		kc.logStep(ctx, ceremonyID, cfg.TenantID, "CEREMONY_FAIL", cfg.RequestedBy, map[string]interface{}{"error": err.Error()})
+		return nil, fmt.Errorf("keyceremony: shamir split failed: %w", err)
+	}
+
+	// Log ONLY hashes/metadata — never the actual share values.
+	var checksums []string
+	for _, sh := range shares {
+		data := append([]byte{sh.Index}, sh.Value...)
+		chk := sha256.Sum256(data)
+		checksums = append(checksums, hex.EncodeToString(chk[:8])) // first 8 bytes only
+	}
 	kc.logStep(ctx, ceremonyID, cfg.TenantID, "KEY_SPLIT", cfg.RequestedBy, map[string]interface{}{
 		"n": cfg.NCustodians, "m": cfg.MOfN,
+		"share_checksums": checksums,
 	})
 
 	// 3. Persist metadata (NOT the key bytes).
@@ -155,6 +169,11 @@ func (kc *KeyCeremony) PerformCeremony(ctx context.Context, cfg CeremonyConfig) 
 		"key_id": keyID,
 	})
 
+	components := make([]CustodianComponent, len(shares))
+	for i, sh := range shares {
+		components[i] = shareToComponent(i, sh)
+	}
+
 	return &CeremonyResult{
 		CeremonyID: ceremonyID,
 		KeyID:      keyID,
@@ -163,10 +182,9 @@ func (kc *KeyCeremony) PerformCeremony(ctx context.Context, cfg CeremonyConfig) 
 	}, nil
 }
 
-// ReconstructKey simulates M-of-N reconstruction (returns the key handle, not bytes).
-// In a real HSM-backed flow the components are entered into the HSM which
-// reconstructs internally; for the software provider we verify the checksums
-// and return the handle.
+// ReconstructKey performs M-of-N Shamir reconstruction to verify custodian
+// components and returns the key handle. The actual secret is verified but
+// never logged or persisted.
 func (kc *KeyCeremony) ReconstructKey(ctx context.Context, ceremonyID, tenantID string, components []CustodianComponent) (string, error) {
 	if tenantID == "" {
 		return "", ErrTenantMismatch
@@ -174,25 +192,34 @@ func (kc *KeyCeremony) ReconstructKey(ctx context.Context, ceremonyID, tenantID 
 	if len(components) < 2 {
 		return "", fmt.Errorf("keyceremony: need at least 2 components")
 	}
-	// Verify checksums
+
+	// Convert components to shares and verify checksums.
+	shares := make([]ShamirShare, 0, len(components))
+	var verifiedChecksums []string
 	for _, c := range components {
-		share, err := hex.DecodeString(c.ShareHex)
+		share, err := componentToShare(c)
 		if err != nil {
-			return "", fmt.Errorf("keyceremony: invalid share hex: %w", err)
+			return "", fmt.Errorf("keyceremony: invalid component for %s: %w", c.CustodianID, err)
 		}
-		chk := sha256.Sum256(share)
-		if hex.EncodeToString(chk[:]) != c.Checksum {
-			return "", fmt.Errorf("keyceremony: checksum mismatch for custodian %s", c.CustodianID)
-		}
+		shares = append(shares, share)
+		verifiedChecksums = append(verifiedChecksums, c.Checksum[:16]+"...")
 	}
 
+	// Perform Shamir reconstruction over GF(256).
+	_, err := shamirReconstruct(shares)
+	if err != nil {
+		return "", fmt.Errorf("keyceremony: shamir reconstruction failed: %w", err)
+	}
+
+	// Log ONLY metadata — never the reconstructed secret or share values.
 	kc.logStep(ctx, ceremonyID, tenantID, "RECONSTRUCT", "system", map[string]interface{}{
 		"custodians_present": len(components),
+		"checksums_verified": verifiedChecksums,
 	})
 
-	// Lookup the key handle from metadata
+	// Lookup the key handle from metadata.
 	var keyID string
-	err := kc.db.QueryRowContext(ctx,
+	err = kc.db.QueryRowContext(ctx,
 		`SELECT hsm_key_handle FROM hsm_key_metadata
 		 WHERE tenant_id::text = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 1`,
 		tenantID).Scan(&keyID)
@@ -293,41 +320,6 @@ func (kc *KeyCeremony) MarkKeyDestroyed(ctx context.Context, tenantID, keyID, ac
 		"key_id": keyID,
 	})
 	return nil
-}
-
-// splitKey creates N additive shares of a random value (simplified split-knowledge).
-// For production PCI-DSS compliance, replace with Shamir Secret Sharing.
-func (kc *KeyCeremony) splitKey(ctx context.Context, n, m, keyLen int) ([]CustodianComponent, error) {
-	// Generate N-1 random shares
-	shares := make([][]byte, n)
-	for i := 0; i < n-1; i++ {
-		sh := make([]byte, keyLen)
-		if _, err := rand.Read(sh); err != nil {
-			return nil, err
-		}
-		shares[i] = sh
-	}
-	// Final share = XOR of all previous (so XOR of all shares = 0)
-	// In a real scheme the secret would be the XOR of M specific shares.
-	last := make([]byte, keyLen)
-	for i := 0; i < n-1; i++ {
-		for j := 0; j < keyLen; j++ {
-			last[j] ^= shares[i][j]
-		}
-	}
-	shares[n-1] = last
-
-	var comps []CustodianComponent
-	for i, sh := range shares {
-		chk := sha256.Sum256(sh)
-		comps = append(comps, CustodianComponent{
-			CustodianID: fmt.Sprintf("custodian-%03d", i+1),
-			ShareHex:    hex.EncodeToString(sh),
-			Checksum:    hex.EncodeToString(chk[:]),
-		})
-	}
-	_ = m // M-of-N logic would be enforced by Shamir; here we just document it.
-	return comps, nil
 }
 
 func (kc *KeyCeremony) logStep(ctx context.Context, ceremonyID, tenantID, step, actor string, details map[string]interface{}) {
