@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /virtual-account/*
+          - /van/*
       backends:
         - serviceName: core-accounts
           servicePort: 9286
@@ -22,6 +23,8 @@ spec:
           enable: true
           config:
             regex_uri:
+              - "^/van/(.*)"
+              - "/$1"
               - "^/virtual-account/(.*)"
               - "/$1"
         - name: 54link-jwt-payload-decoder

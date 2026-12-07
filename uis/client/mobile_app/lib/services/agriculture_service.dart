@@ -262,7 +262,7 @@ class AgricultureService {
 
   // ================= HEALTH =================
   Future<dynamic> health() async {
-    final res = await _api.get("/health");
+    final res = await _api.get("/agricultural/health"); // W35-B: was bare "/health" which falls through to the SPA catch-all; gateway /agricultural/* -> agricultural-service /health
     _log("/health", res.data);
     return res.data;
   }

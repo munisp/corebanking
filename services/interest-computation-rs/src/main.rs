@@ -786,6 +786,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::resource("/api/v1/service_configs/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
             .route("/api/v1/service_configs/{id}", web::put().to(update_record))
             .route("/api/v1/service_configs/{id}", web::delete().to(delete_record))
+            .route("/api/interest/rates", web::get().to(w35b_interest_rates))
     })
     .bind(("0.0.0.0", port))?
     .shutdown_timeout(30)
@@ -811,6 +812,23 @@ async fn init_schema(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("Failed to create service_configs table");
+
+    // W35-B: interest rate table backing GET /api/interest/rates (tenant-admin financeApi.ts)
+    sqlx::query(r#"CREATE TABLE IF NOT EXISTS interest_rates (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id TEXT NOT NULL,
+    product_code VARCHAR(64) NOT NULL,
+    rate_percent DOUBLE PRECISION NOT NULL,
+    effective_from TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#)
+    .execute(pool)
+    .await
+    .expect("Failed to create interest_rates table");
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_interest_rates_tenant ON interest_rates (tenant_id, product_code)")
+    .execute(pool)
+    .await
+    .expect("Failed to create interest_rates index");
 }
 
 #[cfg(test)]
@@ -1005,3 +1023,37 @@ async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: act
 
 // Wave-12 B5-P0-D1: Permify authorization guard module.
 mod permify;
+
+
+// ---------------------------------------------------------------------------
+// W35-B: tenant-admin financeApi.ts GET /interest/api/interest/rates (gateway
+// strips /interest). Tenant-scoped via x-tenant-id (400 when missing), real
+// Postgres read from interest_rates, fail-closed 503 on DB error.
+// ---------------------------------------------------------------------------
+async fn w35b_interest_rates(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match req.headers().get("x-tenant-id").and_then(|v| v.to_str().ok()) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => return HttpResponse::BadRequest().json(json!({"error": "x-tenant-id header required"})),
+    };
+    match sqlx::query(
+        "SELECT id, product_code, rate_percent, effective_from FROM interest_rates WHERE tenant_id = $1 ORDER BY product_code, effective_from DESC LIMIT 500",
+    )
+    .bind(&tenant_id)
+    .fetch_all(&state.db)
+    .await {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows.iter().map(|r| json!({
+                "id": r.get::<uuid::Uuid, _>("id").to_string(),
+                "product_code": r.get::<String, _>("product_code"),
+                "rate_percent": r.get::<f64, _>("rate_percent"),
+                "effective_from": r.get::<chrono::DateTime<chrono::Utc>, _>("effective_from").to_rfc3339(),
+            })).collect();
+            HttpResponse::Ok().json(json!({"rates": items, "total": items.len()}))
+        }
+        Err(e) => {
+            log::error!("interest_rates query failed: {e}");
+            HttpResponse::ServiceUnavailable().json(json!({"error": "database_unavailable"}))
+        }
+    }
+}

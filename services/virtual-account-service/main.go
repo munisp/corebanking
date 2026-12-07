@@ -1364,6 +1364,89 @@ func main() {
 		})
 	}
 
+	// ---------------------------------------------------------------------
+	// W35-B: client-web2 van_service.ts uses /van/* gateway prefix
+	// (infrastructure/apisix-resources/routes/virtual-account-service.yaml
+	// adds /van/* -> strip). Aliases delegate to the same VirtualAccountService
+	// methods — no logic duplicated, same PG store and tenant (bank) scoping.
+	// ---------------------------------------------------------------------
+	acct := router.Group("/accounts")
+	{
+		acct.GET("", func(c *gin.Context) {
+			bankID := c.GetHeader("X-Bank-ID")
+			if bankID == "" {
+				bankID = c.Query("tenantId")
+			}
+			if bankID == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "bank_id is required (X-Bank-ID header or tenantId query)"})
+				return
+			}
+			customerID := c.GetHeader("X-Keycloak-Id")
+			if customerID == "" {
+				customerID = c.Query("customer_id")
+			}
+			if customerID == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "customer_id is required"})
+				return
+			}
+			accounts := service.ListVANsByCustomer(bankID, customerID)
+			if accounts == nil {
+				accounts = []*VirtualAccount{}
+			}
+			c.JSON(http.StatusOK, accounts)
+		})
+		acct.GET("/:id", func(c *gin.Context) {
+			account, err := service.GetVANByID(c.Param("id"))
+			if err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "virtual account not found"})
+				return
+			}
+			c.JSON(http.StatusOK, account)
+		})
+		acct.POST("/:id/activate", func(c *gin.Context) {
+			account, err := service.GetVANByID(c.Param("id"))
+			if err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "virtual account not found"})
+				return
+			}
+			if err := service.UpdateVANStatus(account.VAN, "active"); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"id": account.ID, "van": account.VAN, "status": "active"})
+		})
+		acct.POST("/:id/deactivate", func(c *gin.Context) {
+			account, err := service.GetVANByID(c.Param("id"))
+			if err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "virtual account not found"})
+				return
+			}
+			if err := service.UpdateVANStatus(account.VAN, "suspended"); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"id": account.ID, "van": account.VAN, "status": "suspended"})
+		})
+	}
+	router.GET("/payments", func(c *gin.Context) {
+		vanID := c.Query("vanId")
+		if vanID == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "vanId query param is required"})
+			return
+		}
+		account, err := service.GetVANByID(vanID)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "virtual account not found"})
+			return
+		}
+		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+		payments := service.GetPaymentHistory(account.VAN, limit)
+		if payments == nil {
+			payments = []*VANPayment{}
+		}
+		c.JSON(http.StatusOK, payments)
+	})
+
 	port := getEnv("PORT", "8080")
 	log.Printf("Virtual Account Service starting on port %s", port)
 	// GCM-105: router.Run() = bare http.ListenAndServe (no timeouts, Slowloris

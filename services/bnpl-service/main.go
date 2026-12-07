@@ -408,6 +408,29 @@ func rescheduleApplication(c *gin.Context) {
 	c.JSON(200, gin.H{"id": id, "status": "rescheduled"})
 }
 
+
+// W35-B: mobile-app api_list_screen.dart DELETE /bnpl/v1/applications/:id.
+// Real delete, tenant-scoped, fail-closed (503 on DB error, 404 when absent).
+func deleteApplication(c *gin.Context) {
+	id := c.Param("id")
+	if db == nil {
+		c.JSON(503, gin.H{"error": "database_unavailable"})
+		return
+	}
+	tenantID := c.GetString("tenantID")
+	res, err := db.Exec("DELETE FROM bnpl_applications WHERE id = $1 AND tenant_id = $2", id, tenantID)
+	if err != nil {
+		c.JSON(503, gin.H{"error": "database_unavailable"})
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		c.JSON(404, gin.H{"error": "application not found"})
+		return
+	}
+	c.JSON(200, gin.H{"id": id, "deleted": true})
+}
+
 func registerRoutes(router *gin.Engine) {
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "healthy", "service": "bnpl-service"})
@@ -426,6 +449,7 @@ func registerRoutes(router *gin.Engine) {
 		v1.POST("/:id/cancel", cancelApplication)
 		v1.GET("/:id/status", getApplicationStatus)
 		v1.POST("/:id/reschedule", rescheduleApplication)
+		v1.DELETE("/:id", deleteApplication)
 	}
 }
 

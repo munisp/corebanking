@@ -1026,3 +1026,90 @@ def get_upload(x_tenant_id: str = Header(..., alias="x-tenant-id")):
         raise HTTPException(status_code=503, detail=str(e))
     finally:
         cur.close()
+
+
+# ---------------------------------------------------------------------------
+# W35-B: mobile-app document_upload_screen.dart POST /document-management/v1/documents
+# (multipart: document_type + file). Binary persisted in Postgres
+# (document_files, bytea) per the PostgreSQL-store rule; tenant required (400);
+# DB errors fail closed 503.
+# ---------------------------------------------------------------------------
+from fastapi import UploadFile as _UploadFile, File as _File, Form as _Form
+
+_W35B_MAX_DOC_BYTES = 10 * 1024 * 1024
+
+
+@app.post("/v1/documents", dependencies=[Depends(require_permify("document", "create"))])
+async def w35b_upload_document(
+    document_type: str = _Form(...),
+    file: _UploadFile = _File(...),
+    x_tenant_id: Optional[str] = Header(None),
+):
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="empty file")
+    if len(data) > _W35B_MAX_DOC_BYTES:
+        raise HTTPException(status_code=413, detail="file exceeds 10 MiB limit")
+    document_id = str(uuid.uuid4())
+    try:
+        conn = get_db()
+    except Exception as exc:
+        logger.error(f"documents store unavailable: {exc}")
+        raise HTTPException(status_code=503, detail="document store unavailable")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS document_files (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    tenant_id VARCHAR(64) NOT NULL,
+                    document_type VARCHAR(64) NOT NULL,
+                    filename VARCHAR(255),
+                    content_type VARCHAR(128),
+                    content BYTEA NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute(
+                "INSERT INTO document_files (id, tenant_id, document_type, filename, content_type, content) VALUES (%s::uuid, %s, %s, %s, %s, %s)",
+                (document_id, tenant_id, document_type[:64], (file.filename or "")[:255], file.content_type or "", psycopg2.Binary(data))
+            )
+            payload = json.dumps({"id": document_id, "tenant_id": tenant_id, "document_type": document_type, "filename": file.filename})
+            cur.execute(
+                "INSERT INTO outbox (event_type, aggregate_id, payload) VALUES (%s, %s, %s::jsonb)",
+                ("document.uploaded", document_id, payload)
+            )
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        conn.rollback()
+        logger.error(f"document upload failed: {exc}")
+        raise HTTPException(status_code=503, detail="document store unavailable")
+    return {"id": document_id, "document_type": document_type, "filename": file.filename, "status": "uploaded"}
+
+
+@app.get("/v1/documents/{document_id}", dependencies=[Depends(require_permify("document", "view"))])
+def w35b_get_document(document_id: str, x_tenant_id: Optional[str] = Header(None)):
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
+    try:
+        conn = get_db()
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, document_type, filename, content_type, created_at FROM document_files WHERE id = %s::uuid AND tenant_id = %s",
+                (document_id, tenant_id)
+            )
+            row = cur.fetchone()
+    except Exception as exc:
+        logger.error(f"document read failed: {exc}")
+        raise HTTPException(status_code=503, detail="document store unavailable")
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found")
+    row["id"] = str(row["id"])
+    if row.get("created_at"):
+        row["created_at"] = row["created_at"].isoformat()
+    return row

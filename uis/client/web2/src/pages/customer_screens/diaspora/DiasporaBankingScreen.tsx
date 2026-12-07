@@ -34,7 +34,7 @@ const DiasporaBankingScreen: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const res = await apiService.get('/api/diaspora/v1/accounts');
+        const res = await apiService.get('/diaspora/v1/accounts') // W35-B: was /api/diaspora/... which no gateway route serves; /diaspora/* -> diaspora-banking-py strips to /v1/accounts;
         const data = res.data as DiasporaAccount[] | Record<string, unknown>;
         setAccounts(Array.isArray(data) ? data : ((data as Record<string, unknown>).data as DiasporaAccount[]) ?? seed);
       } catch {

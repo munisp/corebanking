@@ -1280,3 +1280,105 @@ async def endorse_policy(
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", 8016)), workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# ---------------------------------------------------------------------------
+# W35-B: mobile-app insurance_service.dart premium-payments routes.
+# GET/POST /insurance/api/v1/insurance/premium-payments (gateway strips
+# /insurance). GET delegates to the same customer-scoped query as
+# /premium-payments; POST records a payment with Idempotency-Key replay
+# (money path), policy ownership check (404), amount validation (422).
+# ---------------------------------------------------------------------------
+import uuid as _uuid
+from datetime import datetime as _dt, timezone as _tz
+
+
+@app.get("/api/v1/insurance/premium-payments", dependencies=[Depends(require_permify("insurance_policy", "view"))])
+async def w35b_list_premium_payments(
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    try:
+        async with db.acquire() as conn:
+            payments = await conn.fetch("""
+                SELECT p.id, p.payment_id, p.policy_id, p.amount, p.payment_date, p.payment_method, p.status, p.transaction_reference, p.next_payment_date
+                FROM premium_payments p
+                JOIN insurance_policies pol ON p.policy_id = pol.policy_id
+                WHERE pol.customer_id = $1 AND pol.tenant_id = $2
+                ORDER BY p.payment_date DESC
+            """, keycloak_id, tenant_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="insurance store unavailable")
+    out = []
+    for p in payments:
+        row = dict(p)
+        for k, v in row.items():
+            if isinstance(v, _dt):
+                row[k] = v.isoformat()
+        out.append(row)
+    return {"payments": out, "total": len(out)}
+
+
+@app.post("/api/v1/insurance/premium-payments", status_code=201, dependencies=[Depends(require_permify("insurance_policy", "update"))])
+async def w35b_make_premium_payment(
+    payload: dict,
+    db=Depends(lambda: db_pool),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+    idempotency_key: str = Header(None, alias="Idempotency-Key"),
+):
+    policy_id = (payload or {}).get("policy_id")
+    amount = (payload or {}).get("amount")
+    payment_method = (payload or {}).get("payment_method") or "unspecified"
+    if not policy_id:
+        raise HTTPException(status_code=422, detail="policy_id is required")
+    try:
+        amount = float(amount)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="amount must be a number")
+    if amount <= 0:
+        raise HTTPException(status_code=422, detail="amount must be > 0")
+    payment_id = f"PMT{_uuid.uuid4().hex[:16].upper()}"
+    try:
+        async with db.acquire() as conn:
+            # Idempotent replay: same Idempotency-Key returns the original payment.
+            if idempotency_key:
+                existing = await conn.fetchrow(
+                    "SELECT * FROM premium_payments WHERE tenant_id = $1 AND transaction_reference = $2",
+                    tenant_id, idempotency_key,
+                )
+                if existing:
+                    row = dict(existing)
+                    for k, v in row.items():
+                        if isinstance(v, _dt):
+                            row[k] = v.isoformat()
+                    return row
+            policy = await conn.fetchrow(
+                "SELECT policy_id FROM insurance_policies WHERE policy_id = $1 AND customer_id = $2 AND tenant_id = $3",
+                policy_id, keycloak_id, tenant_id,
+            )
+            if not policy:
+                raise HTTPException(status_code=404, detail="policy not found")
+            now = _dt.now(_tz.utc).replace(tzinfo=None)
+            await conn.execute(
+                """
+                INSERT INTO premium_payments (
+                    payment_id, policy_id, amount, payment_date, payment_method, tenant_id, status, transaction_reference
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                """,
+                payment_id, policy_id, amount, now, payment_method, tenant_id, "completed",
+                idempotency_key or payment_id,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="insurance store unavailable")
+    return {
+        "payment_id": payment_id,
+        "policy_id": policy_id,
+        "amount": amount,
+        "payment_date": now.isoformat(),
+        "payment_method": payment_method,
+        "status": "completed",
+        "transaction_reference": idempotency_key or payment_id,
+    }

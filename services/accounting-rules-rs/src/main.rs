@@ -827,6 +827,10 @@ async fn main() -> std::io::Result<()> {
             .route("/api/v1/accounts/{id}", web::get().to(get_record))
             .route("/api/v1/accounts/{id}", web::put().to(update_record))
             .route("/api/v1/accounts/{id}", web::delete().to(delete_record))
+            .route("/v1/accounting-rules/list", web::get().to(list_records))
+            .route("/v1/accounting-rules/stats", web::get().to(w35b_accounting_rules_stats))
+            .route("/v1/accounting-rules/{id}", web::get().to(w35b_accounting_rule_by_id))
+            .route("/v1/accounting-rules", web::post().to(create_record))
             .route("/v1/rules/evaluate", web::post().to(evaluate_rules))
             .route("/v1/rules/validate", web::post().to(validate_rule_handler))
             .route("/v1/rules/by-event/{event_type}", web::get().to(rules_by_event))
@@ -1081,3 +1085,66 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: 
 
 // Wave-12 B5-P0-D1: Permify authorization guard module.
 mod permify;
+
+
+// ---------------------------------------------------------------------------
+// W35-B: tenant-admin financeApi.ts calls /accounting-rules/v1/accounting-rules/*
+// (gateway strips the /accounting-rules prefix). Aliases onto the same
+// Postgres `accounts` store; stats/get-by-id are tenant-scoped and fail
+// closed 503 on DB error.
+// ---------------------------------------------------------------------------
+async fn w35b_accounting_rules_stats(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match claims_tenant(&req) {
+        Some(t) if !t.is_empty() => t,
+        _ => return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "tenant claim required"})),
+    };
+    let pool = match data.db.as_ref() {
+        Some(p) => p,
+        None => return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "database_unavailable"})),
+    };
+    let total = sqlx::query("SELECT COUNT(*) AS c FROM accounts WHERE tenant_id::text = $1")
+        .bind(&tenant_id)
+        .fetch_one(pool)
+        .await;
+    match total {
+        Ok(row) => {
+            let c: i64 = row.get("c");
+            HttpResponse::Ok().json(serde_json::json!({"total": c, "tenant_id": tenant_id}))
+        }
+        Err(e) => {
+            log::error!("accounting-rules stats query failed: {e}");
+            HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "database_unavailable"}))
+        }
+    }
+}
+
+async fn w35b_accounting_rule_by_id(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant_id = match claims_tenant(&req) {
+        Some(t) if !t.is_empty() => t,
+        _ => return actix_web::HttpResponse::Forbidden().json(serde_json::json!({"error": "tenant claim required"})),
+    };
+    let id = path.into_inner();
+    let pool = match data.db.as_ref() {
+        Some(p) => p,
+        None => return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "database_unavailable"})),
+    };
+    let result = sqlx::query("SELECT id, status, created_at FROM accounts WHERE id = $1::uuid AND tenant_id::text = $2")
+        .bind(&id)
+        .bind(&tenant_id)
+        .fetch_optional(pool)
+        .await;
+    match result {
+        Ok(Some(row)) => HttpResponse::Ok().json(serde_json::json!({
+            "id": row.get::<Uuid, _>("id").to_string(),
+            "status": row.get::<String, _>("status"),
+            "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339()
+        })),
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "rule not found"})),
+        Err(e) => {
+            log::error!("accounting-rules get failed: {e}");
+            HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "database_unavailable"}))
+        }
+    }
+}

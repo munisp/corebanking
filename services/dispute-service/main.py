@@ -818,3 +818,19 @@ async def escalate_dispute(
 
 if __name__ == "__main__":
     uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8019")), workers=int(os.environ.get("UVICORN_WORKERS", "4")))
+
+# ---------------------------------------------------------------------------
+# W35-B: gateway-stripped alias routes for mobile-app / client-web2
+# dispute_service.{dart,ts}. The APISIX dispute route strips the leading
+# /dispute prefix, so e.g. frontend GET /dispute/dispute/{id} arrives as
+# /dispute/{id}, GET /dispute/{id} arrives as /{id}. These aliases delegate
+# to the canonical /api/v1/disputes handlers (same PG store, tenant scoping,
+# fail-closed behaviour — no logic duplicated).
+# ---------------------------------------------------------------------------
+app.add_api_route("/{dispute_id}", get_dispute, methods=["GET"])
+app.add_api_route("/{dispute_id}/attachments", add_dispute_attachment, methods=["POST"])
+app.add_api_route("/dispute/{dispute_id}", update_dispute, methods=["PUT"])
+app.add_api_route("/dispute/{dispute_id}", delete_dispute, methods=["DELETE"])
+app.add_api_route("/dispute/{dispute_id}/comments", add_dispute_comment, methods=["POST"])
+app.add_api_route("/dispute/{dispute_id}/comments", get_dispute_comments, methods=["GET"])
+app.add_api_route("/dispute/{dispute_id}/cancel", cancel_dispute, methods=["POST"])

@@ -310,7 +310,7 @@ def fail_kyc(
 
 @user_router.get("", dependencies=[Depends(require_permify("user_profile", "view"))])
 def get_user(
-    keycloak_id_query: Optional[str] = None, 
+    keycloak_id_query: Optional[str] = Query(None, alias="keycloak_id"), 
     db: Session = Depends(get_session),
     tenant_id: str = Header(..., alias="x-tenant-id"),
     keycloak_id: str = Header(..., alias="x-keycloak-id"),
@@ -687,3 +687,134 @@ def get_user_permissions(
             "kyc_verified": user.kyc_verification_status == KycVerificationStatus.VERIFIED,
         },
     }
+
+# ---------------------------------------------------------------------------
+# W35-B: client-web2 user_service.ts routes
+#   POST /user/user/profile-image?keycloak_id=...  (multipart field "image")
+#   DELETE /user/user?keycloak_id=...
+#   GET  /user/user/profile-image/{keycloak_id}    (serve stored binary)
+# The APISIX user route strips the leading /user prefix, so these arrive at
+# user_router (mounted at /user) as /profile-image, DELETE "" and
+# /profile-image/{keycloak_id}. Binary stored in Postgres (user_profile_pictures)
+# per the platform's PostgreSQL-store rule; DB errors fail closed with 503.
+# ---------------------------------------------------------------------------
+from fastapi import UploadFile, File
+from fastapi.responses import Response as _RawResponse
+from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
+from models.preferences import UserProfilePicture
+
+_W35B_ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+_W35B_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+@user_router.post("/profile-image", dependencies=[Depends(require_permify("user_profile", "update"))])
+async def upload_profile_image(
+    keycloak_id_query: Optional[str] = Query(None, alias="keycloak_id"),
+    image: UploadFile = File(None),
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    """Upload/replace a user's profile image (client-web2 user_service.ts)."""
+    target_keycloak_id = keycloak_id_query or keycloak_id
+    if image is None:
+        raise HTTPException(status_code=400, detail="image file is required")
+    content_type = (image.content_type or "").lower()
+    if content_type not in _W35B_ALLOWED_IMAGE_TYPES:
+        raise HTTPException(status_code=400, detail="unsupported image type; allowed: jpeg, png, webp")
+    data = await image.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="empty image")
+    if len(data) > _W35B_MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="image exceeds 5 MiB limit")
+    try:
+        row = (
+            db.query(UserProfilePicture)
+            .filter(
+                UserProfilePicture.tenant_id == tenant_id,
+                UserProfilePicture.keycloak_id == target_keycloak_id,
+            )
+            .first()
+        )
+        if row is None:
+            row = UserProfilePicture(
+                tenant_id=tenant_id,
+                keycloak_id=target_keycloak_id,
+                content_type=content_type,
+                picture=data,
+            )
+            db.add(row)
+        else:
+            row.content_type = content_type
+            row.picture = data
+        db.commit()
+        db.refresh(row)
+    except _SQLAlchemyError as exc:
+        db.rollback()
+        logger.error(f"profile-image store failure: {exc}")
+        raise HTTPException(status_code=503, detail="user store unavailable")
+    return {
+        "message": "Profile image uploaded successfully",
+        "data": {"image_url": f"/user/user/profile-image/{target_keycloak_id}"},
+    }
+
+
+@user_router.get("/profile-image/{target_keycloak_id}", dependencies=[Depends(require_permify("user_profile", "view"))])
+def get_profile_image(
+    target_keycloak_id: str,
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    """Serve a stored profile image binary."""
+    try:
+        row = (
+            db.query(UserProfilePicture)
+            .filter(
+                UserProfilePicture.tenant_id == tenant_id,
+                UserProfilePicture.keycloak_id == target_keycloak_id,
+            )
+            .first()
+        )
+    except _SQLAlchemyError as exc:
+        logger.error(f"profile-image read failure: {exc}")
+        raise HTTPException(status_code=503, detail="user store unavailable")
+    if row is None:
+        raise HTTPException(status_code=404, detail="Profile image not found")
+    return _RawResponse(content=bytes(row.picture), media_type=row.content_type)
+
+
+@user_router.delete("", dependencies=[Depends(require_permify("user_profile", "delete"))])
+def delete_user(
+    keycloak_id_query: Optional[str] = Query(None, alias="keycloak_id"),
+    db: Session = Depends(get_session),
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+):
+    """Soft-delete a user account (client-web2 deleteAccount)."""
+    target_keycloak_id = keycloak_id_query or keycloak_id
+    try:
+        user = (
+            db.query(User)
+            .filter(User.keycloak_id == target_keycloak_id, User.tenant_id == tenant_id)
+            .first()
+        )
+        if user is None or user.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="User not found")
+        user.soft_delete(commit=False)
+        user.status = UserStatus.SUSPENDED
+        db.commit()
+    except HTTPException:
+        raise
+    except _SQLAlchemyError as exc:
+        db.rollback()
+        logger.error(f"delete_user store failure: {exc}")
+        raise HTTPException(status_code=503, detail="user store unavailable")
+    KafkaClientInstance.publish_user_event(
+        event_type=UserEventTypes.USER_UPDATED,
+        user_id=user.id,
+        tenant_id=tenant_id,
+        status=user.status.value if user.status else None,
+        metadata={"deleted": True},
+    )
+    return {"message": "success", "data": {"deleted": True, "keycloak_id": target_keycloak_id}}

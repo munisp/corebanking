@@ -911,3 +911,66 @@ def get_api_v1_exchange_rates(x_tenant_id: str = Header(..., alias="x-tenant-id"
         raise HTTPException(status_code=503, detail=str(e))
     finally:
         cur.close()
+
+
+# ---------------------------------------------------------------------------
+# W35-B: client-web2 DiasporaBankingScreen.tsx GET /api/diaspora/v1/accounts.
+# Gateway route diaspora-banking-py.yaml strips /diaspora, so the service
+# serves this at /v1/accounts; frontend fixed to call /diaspora/v1/accounts. Tenant-scoped, PG-backed,
+# fail-closed 503 on DB error.
+# ---------------------------------------------------------------------------
+def _w35b_ensure_diaspora(cur):
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS diaspora_accounts (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id VARCHAR(64) NOT NULL,
+            account_ref VARCHAR(32) NOT NULL,
+            holder_name VARCHAR(255) NOT NULL,
+            country VARCHAR(64) NOT NULL,
+            account_type VARCHAR(32) NOT NULL,
+            balance_kobo BIGINT NOT NULL DEFAULT 0,
+            currency VARCHAR(3) NOT NULL,
+            status VARCHAR(16) NOT NULL DEFAULT 'active',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (tenant_id, account_ref)
+        )
+    """)
+
+
+@app.get("/v1/accounts", dependencies=[Depends(require_permify("account", "view"))])
+def w35b_diaspora_accounts(x_tenant_id: Optional[str] = Header(None, alias="x-tenant-id")):
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
+    try:
+        conn = get_db()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        _w35b_ensure_diaspora(cur)
+        cur.execute(
+            "SELECT account_ref, holder_name, country, account_type, balance_kobo, currency, status FROM diaspora_accounts WHERE tenant_id = %s ORDER BY created_at DESC LIMIT 200",
+            (x_tenant_id,),
+        )
+        rows = cur.fetchall()
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail="database_unavailable")
+    finally:
+        cur.close()
+    data = [
+        {
+            "id": r["account_ref"],
+            "name": r["holder_name"],
+            "country": r["country"],
+            "type": r["account_type"],
+            "balance": f"{r['balance_kobo'] / 100:,.2f}",
+            "currency": r["currency"],
+            "status": r["status"].capitalize(),
+        }
+        for r in rows
+    ]
+    return {"data": data, "total": len(data)}
