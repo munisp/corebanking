@@ -288,6 +288,8 @@ app.middleware("http")(get_request_auth_headers)
 app.include_router(health_router, prefix="", tags=["health"])
 app.include_router(transaction_router, prefix="/txn", tags=["transactions"])
 app.include_router(investigation_router, prefix="/v1/investigations", tags=["investigations"])
+# W35: singular alias — tenant-admin paymentsApi.ts calls /v1/investigation
+app.include_router(investigation_router, prefix="/v1/investigation", tags=["investigations"])
 
 subscribe(dapr_app)
 

@@ -267,6 +267,18 @@ from models import outbox as _outbox_models  # noqa: F401,E402
 
 Base.metadata.create_all(bind=engine)
 
+# W35: cheques table lives outside SQLAlchemy metadata (raw SQL) — ensure it.
+# Non-fatal at boot: endpoints fail closed (503) if the table is missing.
+try:
+    _w35_gen = get_session()
+    _w35_db = next(_w35_gen)
+    try:
+        _w35_ensure_cheques(_w35_db)
+    finally:
+        _w35_gen.close()
+except Exception as _w35_exc:
+    _logging.warning(f"W35 cheques schema ensure failed (endpoints will 503): {_w35_exc}")
+
 # W13-RISK-15/16: start the durable outbox relay (audit events + external
 # payment notifications persisted on downstream failure are retried forever).
 from services.outbox_relay import start_relay_thread  # noqa: E402
@@ -283,43 +295,160 @@ app.include_router(system_router, prefix="/system", tags=["system"])
 app.include_router(internal_funds_router, prefix="/internal", tags=["internal"])
 
 
-@app.post("/cheques/request")
-async def request_cheque(
+# ==================== W35: cheques + QR aliases (fixed db access) ====================
+# The wave-era cheque handlers below previously referenced an undefined
+# `db_pool` with asyncpg-style calls AND used Depends/Header/HTTPException/
+# datetime without importing them — the module could not even import.
+# Rewritten on the service's real SQLAlchemy session (database.get_session),
+# tenant-scoped, fail-closed 503. QR aliases map the mobile app's
+# /qr-payment and /qr-code paths onto the existing QRService.
+
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from database import get_session
+from schemas import GenerateQRSchema, ValidateQRSchema, Context
+from services import QRService, QRSigningKeyUnavailable
+
+_w35_logger = _logging.getLogger("payment-processing-service.w35")
+
+
+def _w35_ensure_cheques(db: Session):
+    db.execute(text("""CREATE TABLE IF NOT EXISTS cheques (
+        cheque_id VARCHAR(64) PRIMARY KEY,
+        tenant_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(128),
+        account_id VARCHAR(128),
+        cheque_number VARCHAR(64),
+        number_of_leaves INT,
+        delivery_method VARCHAR(64),
+        delivery_address TEXT,
+        branch_name VARCHAR(255),
+        status VARCHAR(32) NOT NULL DEFAULT 'requested',
+        stop_reason TEXT,
+        stop_date TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"""))
+    db.execute(text("CREATE INDEX IF NOT EXISTS idx_cheques_tenant ON cheques(tenant_id)"))
+    db.commit()
+
+
+@app.post("/cheques/request", status_code=201)
+def request_cheque(
     payload: dict,
-    db=Depends(lambda: db_pool),
+    db: Session = Depends(get_session),
     tenant_id: str = Header(..., alias="x-tenant-id"),
     keycloak_id: str = Header(..., alias="x-keycloak-id"),
 ):
-    async with db.acquire() as conn:
-        cheque_id = f"CHQ{int(datetime.now().timestamp())}"
-        await conn.execute("""
-            INSERT INTO cheques (cheque_id, tenant_id, user_id, account_id, cheque_number, number_of_leaves, delivery_method, delivery_address, branch_name, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'requested')
-        """, cheque_id, tenant_id, keycloak_id, payload.get("account_id"), f"CHK-{cheque_id}", payload.get("number_of_leaves"), payload.get("delivery_method"), payload.get("delivery_address"), payload.get("branch_name"))
-        return {"success": True, "data": {"id": cheque_id, "status": "requested"}}
+    cheque_id = f"CHQ{uuid.uuid4().hex[:16].upper()}"
+    try:
+        db.execute(
+            text("""INSERT INTO cheques (cheque_id, tenant_id, user_id, account_id, cheque_number,
+                    number_of_leaves, delivery_method, delivery_address, branch_name, status)
+                    VALUES (:id, :tenant, :user, :account, :number, :leaves, :method, :address, :branch, 'requested')"""),
+            {
+                "id": cheque_id, "tenant": tenant_id, "user": keycloak_id,
+                "account": payload.get("account_id"), "number": f"CHK-{cheque_id}",
+                "leaves": payload.get("number_of_leaves"), "method": payload.get("delivery_method"),
+                "address": payload.get("delivery_address"), "branch": payload.get("branch_name"),
+            },
+        )
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        _w35_logger.error(f"cheque request failed: {exc}")
+        raise HTTPException(status_code=503, detail="cheque store unavailable")
+    return {"success": True, "data": {"id": cheque_id, "status": "requested"}}
+
 
 @app.post("/cheques/{cheque_id}/stop")
-async def stop_cheque(
+def stop_cheque(
     cheque_id: str,
     payload: dict,
-    db=Depends(lambda: db_pool),
+    db: Session = Depends(get_session),
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        await conn.execute("""
-            UPDATE cheques SET status = 'stopped', stop_reason = $1, stop_date = CURRENT_TIMESTAMP
-            WHERE cheque_id = $2 AND tenant_id = $3
-        """, payload.get("reason", ""), cheque_id, tenant_id)
-        return {"success": True, "message": "Cheque stopped successfully"}
+    try:
+        res = db.execute(
+            text("""UPDATE cheques SET status = 'stopped', stop_reason = :reason, stop_date = NOW()
+                    WHERE cheque_id = :id AND tenant_id = :tenant AND status <> 'stopped'"""),
+            {"reason": str(payload.get("reason", ""))[:500], "id": cheque_id, "tenant": tenant_id},
+        )
+        if res.rowcount == 0:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Cheque not found")
+        db.commit()
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        _w35_logger.error(f"cheque stop failed: {exc}")
+        raise HTTPException(status_code=503, detail="cheque store unavailable")
+    return {"success": True, "message": "Cheque stopped successfully"}
+
 
 @app.get("/cheques/{cheque_id}")
-async def get_cheque(
+def get_cheque(
     cheque_id: str,
-    db=Depends(lambda: db_pool),
+    db: Session = Depends(get_session),
     tenant_id: str = Header(..., alias="x-tenant-id"),
 ):
-    async with db.acquire() as conn:
-        cheque = await conn.fetchrow("SELECT * FROM cheques WHERE cheque_id = $1 AND tenant_id = $2", cheque_id, tenant_id)
-        if not cheque:
-            raise HTTPException(status_code=404, detail="Cheque not found")
-        return {"success": True, "data": dict(cheque)}
+    try:
+        row = db.execute(
+            text("""SELECT cheque_id, account_id, cheque_number, number_of_leaves, delivery_method,
+                    delivery_address, branch_name, status, stop_reason, stop_date, created_at
+                    FROM cheques WHERE cheque_id = :id AND tenant_id = :tenant"""),
+            {"id": cheque_id, "tenant": tenant_id},
+        ).mappings().first()
+    except SQLAlchemyError as exc:
+        _w35_logger.error(f"cheque fetch failed: {exc}")
+        raise HTTPException(status_code=503, detail="cheque store unavailable")
+    if not row:
+        raise HTTPException(status_code=404, detail="Cheque not found")
+    return {"success": True, "data": dict(row)}
+
+
+@app.get("/qr-code")
+def get_qr_code(
+    recipient: str,
+    amount: str,
+    currency: str = "NGN",
+    note: str = "",
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+    ledger_id: str = Header(..., alias="x-ledger-id"),
+    mint_account_id: str = Header(..., alias="x-mint-account-id"),
+):
+    """Mobile-app GET alias for POST /qr/generate (payment_service.dart)."""
+    payload = GenerateQRSchema(recipient=recipient, amount=amount, currency=currency, note=note)
+    context = Context(tenant_id=tenant_id, keycloak_id=keycloak_id,
+                      ledger_id=ledger_id, mint_account_id=mint_account_id)
+    try:
+        return {"message": "success", "qr_code_data": QRService().generate_qr_code(payload, context)}
+    except QRSigningKeyUnavailable as e:
+        _w35_logger.error(f"QR signing key unavailable: {e}")
+        raise HTTPException(status_code=503, detail="QR signing is not available on this service.")
+
+
+@app.post("/qr-payment")
+def post_qr_payment(
+    payload: ValidateQRSchema,
+    tenant_id: str = Header(..., alias="x-tenant-id"),
+    keycloak_id: str = Header(..., alias="x-keycloak-id"),
+    ledger_id: str = Header(..., alias="x-ledger-id"),
+    mint_account_id: str = Header(..., alias="x-mint-account-id"),
+):
+    """Mobile-app alias for POST /qr/validate (payment_service.dart)."""
+    context = Context(tenant_id=tenant_id, keycloak_id=keycloak_id,
+                      ledger_id=ledger_id, mint_account_id=mint_account_id)
+    try:
+        valid = QRService().validate_qr_code(payload, context)
+    except QRSigningKeyUnavailable as e:
+        _w35_logger.error(f"QR signing key unavailable: {e}")
+        raise HTTPException(status_code=503, detail="QR signing is not available on this service.")
+    return {"message": "success", "valid": bool(valid)}

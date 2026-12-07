@@ -24,6 +24,8 @@ spec:
             regex_uri:
               - "^/payment-processing/v1/transfers(.*)"
               - "/transfers$1"
+              - "^/payment-processing/(.*)"
+              - "/$1"
               # W12-A4B: service also serves /payment/* and /qr/* (main.py:270-271)
               # but only /v1/transfers* was rewritten, so every other UI call
               # 404'd. First matching pair wins in APISIX regex_uri.
