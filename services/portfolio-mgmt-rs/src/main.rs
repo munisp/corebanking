@@ -185,7 +185,12 @@ async fn list_portfolios(req: actix_web::HttpRequest, data: web::Data<AppState>)
     if let Err(resp) = check_jwt(&req).await {
         return resp;
     }
-    let p = match sqlx::query_as::<_, Portfolio>(PORTFOLIO_SELECT)
+    let tenant = get_tenant(&req);
+    let p = match sqlx::query_as::<_, Portfolio>(
+        "SELECT id, portfolio_name, client_name, client_id, portfolio_type, currency, total_aum,
+            asset_allocation, benchmark, ytd_return, risk_score, inception_date, status
+         FROM portfolios WHERE client_id = $1 ORDER BY id")
+        .bind(&tenant)
         .fetch_all(&data.db)
         .await
     {
@@ -207,7 +212,12 @@ async fn get_performance(req: actix_web::HttpRequest, data: web::Data<AppState>)
     if let Err(resp) = check_jwt(&req).await {
         return resp;
     }
-    let p = match sqlx::query_as::<_, Portfolio>(PORTFOLIO_SELECT)
+    let tenant = get_tenant(&req);
+    let p = match sqlx::query_as::<_, Portfolio>(
+        "SELECT id, portfolio_name, client_name, client_id, portfolio_type, currency, total_aum,
+            asset_allocation, benchmark, ytd_return, risk_score, inception_date, status
+         FROM portfolios WHERE client_id = $1 ORDER BY id")
+        .bind(&tenant)
         .fetch_all(&data.db)
         .await
     {
@@ -491,24 +501,89 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
 }
 
 
-async fn get_api_v1_portfolios_by_param_holdings(req: actix_web::HttpRequest) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+fn get_tenant(req: &actix_web::HttpRequest) -> String {
+    let ext = req.extensions();
+    let claims = ext.get::<VerifiedClaims>();
+    claims.and_then(|c| c.0.get("tenant_id").or_else(|| c.0.get("tenant")).and_then(|v| v.as_str()).map(String::from))
+        .or_else(|| req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).map(String::from))
+        .unwrap_or_else(|| "platform".to_string())
 }
 
-async fn post_api_v1_portfolios_by_param_rebalance(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn get_api_v1_portfolios_by_param_holdings(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+    let tenant = get_tenant(&req);
+    let param = req.match_info().get("param").unwrap_or(&tenant);
+    let p = match sqlx::query_as::<_, Portfolio>(
+        "SELECT id, portfolio_name, client_name, client_id, portfolio_type, currency, total_aum,
+            asset_allocation, benchmark, ytd_return, risk_score, inception_date, status
+         FROM portfolios WHERE client_id = $1 ORDER BY id"
+    )
+    .bind(param)
+    .fetch_all(&data.db).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("portfolio-mgmt-rs: holdings query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({ "error": "portfolio_store_unavailable" }));
+        }
+    };
+    HttpResponse::Ok().json(serde_json::json!({ "items": p, "total": p.len() }))
 }
 
-async fn get_api_v1_portfolios_by_param_performance(req: actix_web::HttpRequest) -> HttpResponse {
+async fn post_api_v1_portfolios_by_param_rebalance(req: actix_web::HttpRequest, data: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let tenant = get_tenant(&req);
+    let param = req.match_info().get("param").unwrap_or(&tenant);
+    let new_alloc = serde_json::to_value(&body).unwrap_or_default();
+    if let Err(e) = sqlx::query("UPDATE portfolios SET asset_allocation = $1, updated_at = NOW() WHERE client_id = $2")
+        .bind(&new_alloc).bind(param).execute(&data.db).await {
+        eprintln!("portfolio-mgmt-rs: rebalance update failed: {}", e);
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({ "error": "portfolio_store_unavailable" }));
+    }
+    HttpResponse::Created().json(serde_json::json!({ "id": param, "status": "rebalanced", "tenant": tenant }))
 }
 
-async fn get_api_v1_portfolios_by_param_transactions(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_api_v1_portfolios_by_param_performance(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let tenant = get_tenant(&req);
+    let param = req.match_info().get("param").unwrap_or(&tenant);
+    let p = match sqlx::query_as::<_, Portfolio>(
+        "SELECT id, portfolio_name, client_name, client_id, portfolio_type, currency, total_aum,
+            asset_allocation, benchmark, ytd_return, risk_score, inception_date, status
+         FROM portfolios WHERE client_id = $1 ORDER BY id"
+    )
+    .bind(param)
+    .fetch_all(&data.db).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("portfolio-mgmt-rs: performance query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({ "error": "portfolio_store_unavailable" }));
+        }
+    };
+    let total_aum: f64 = p.iter().map(|x| x.total_aum).sum();
+    let avg_return = if p.is_empty() { 0.0 } else { p.iter().map(|x| x.ytd_return).sum::<f64>() / p.len() as f64 };
+    HttpResponse::Ok().json(serde_json::json!({
+        "items": p, "total": p.len(), "total_aum": total_aum, "avg_ytd_return": avg_return
+    }))
+}
+
+async fn get_api_v1_portfolios_by_param_transactions(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant = get_tenant(&req);
+    let param = req.match_info().get("param").unwrap_or(&tenant);
+    let p = match sqlx::query_as::<_, Portfolio>(
+        "SELECT id, portfolio_name, client_name, client_id, portfolio_type, currency, total_aum,
+            asset_allocation, benchmark, ytd_return, risk_score, inception_date, status
+         FROM portfolios WHERE client_id = $1 ORDER BY id"
+    )
+    .bind(param)
+    .fetch_all(&data.db).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("portfolio-mgmt-rs: transactions query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({ "error": "portfolio_store_unavailable" }));
+        }
+    };
+    HttpResponse::Ok().json(serde_json::json!({ "items": p, "total": p.len() }))
 }
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {

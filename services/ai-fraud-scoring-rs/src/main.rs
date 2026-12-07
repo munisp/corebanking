@@ -156,75 +156,53 @@ async fn enaira_cbdc(req: actix_web::HttpRequest, state: web::Data<AppState>) ->
 // Sub-100ms scoring on every transaction
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async fn fraud_detection_ml(req: actix_web::HttpRequest) -> HttpResponse {
+async fn fraud_detection_ml(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    if let Err(resp) = permify::require_permify(&req, "fraud_case", "score").await { return resp; } // W12-B5P1DD
+    if let Err(resp) = permify::require_permify(&req, "fraud_case", "score").await { return resp; }
     if !rl_allow().await { return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded", "retry_after": 1})); }
-    let result = json!({
-        "enhancementId": 4,
-        "name": "Real-Time Fraud Detection (ML Engine)",
-        "performance": {
-            "latency": "<50ms p99 (Rust inference engine)",
-            "throughput": "100,000 transactions/second per node",
-            "availability": "99.99% (3-node cluster with failover)",
-            "modelUpdate": "Hourly retraining on new fraud patterns",
-        },
-        "models": [
-            {
-                "name": "TransactionAnomaly", "type": "Isolation Forest + Autoencoder",
-                "features": ["amount_vs_avg", "time_of_day", "merchant_category", "device_fingerprint", "geo_velocity", "frequency_spike"],
-                "threshold": 0.85, "falsePositiveRate": "< 0.3%",
-            },
-            {
-                "name": "AccountTakeover", "type": "LSTM Neural Network",
-                "features": ["login_device_change", "password_reset_pattern", "unusual_beneficiary", "session_duration", "typing_pattern"],
-                "threshold": 0.90, "falsePositiveRate": "< 0.1%",
-            },
-            {
-                "name": "SyntheticIdentity", "type": "Graph Neural Network",
-                "features": ["bvn_reuse_pattern", "phone_linkage", "address_clustering", "application_velocity", "guarantor_network"],
-                "threshold": 0.88, "falsePositiveRate": "< 0.5%",
-            },
-            {
-                "name": "CardFraud", "type": "XGBoost + Rules Engine",
-                "features": ["card_not_present", "cross_border", "merchant_risk_score", "velocity_check", "emv_fallback"],
-                "threshold": 0.82, "falsePositiveRate": "< 0.4%",
-            },
-        ],
-        "riskActions": {
-            "score_0_30": {"action": "ALLOW", "desc": "Transaction proceeds normally"},
-            "score_30_60": {"action": "FLAG", "desc": "Transaction proceeds, alert to fraud team for review"},
-            "score_60_80": {"action": "STEP_UP", "desc": "Require OTP/biometric before completing"},
-            "score_80_95": {"action": "HOLD", "desc": "Transaction held, manual review required within 1 hour"},
-            "score_95_100": {"action": "BLOCK", "desc": "Transaction declined, account flagged, SAR auto-generated"},
-        },
-        "realTimePipeline": {
-            "step1": "Transaction enters API gateway → Kafka: banking.transaction.initiated",
-            "step2": "Fraud engine consumes event, extracts 50+ features in <10ms",
-            "step3": "4 models score in parallel (Rust async) → ensemble weighted average",
-            "step4": "Risk action applied: ALLOW/FLAG/STEP_UP/HOLD/BLOCK",
-            "step5": "Decision logged to OpenSearch + Lakehouse for model retraining",
-            "step6": "If BLOCK: Kafka → notification service → customer SMS + fraud team alert",
-        },
-        "endpoints": [
-            {"method": "POST", "path": "/api/fraud/score", "desc": "Score a transaction (real-time, <50ms)"},
-            {"method": "GET", "path": "/api/fraud/alerts", "desc": "Pending fraud alerts for review"},
-            {"method": "POST", "path": "/api/fraud/alerts/{id}/resolve", "desc": "Mark alert as true/false positive"},
-            {"method": "GET", "path": "/api/fraud/model/performance", "desc": "Model accuracy, precision, recall"},
-            {"method": "GET", "path": "/api/fraud/rules", "desc": "Active rule engine configuration"},
-            {"method": "POST", "path": "/api/fraud/rules", "desc": "Add/update fraud detection rule"},
-            {"method": "GET", "path": "/api/fraud/stats/daily", "desc": "Daily fraud stats (blocked, flagged, losses)"},
-        ],
-        "nigeriSpecific": {
-            "posCloning": "Detect duplicate terminal IDs processing in multiple locations",
-            "simSwapFraud": "Cross-reference with telco SIM swap notifications",
-            "socialEngineering": "Detect rapid beneficiary add + max transfer pattern",
-            "agentBankingFraud": "Unusual agent transaction patterns (splitting, velocity)",
-            "bvnCompromise": "Multiple accounts with same BVN flagged in different banks",
-        },
-        "middleware": middleware_actions("ai.fraud.scoring"),
-    });
-    HttpResponse::Ok().json(result)
+    let tenant = get_tenant_id(&req);
+    let txn_id = body.get("transaction_id").and_then(|v| v.as_str()).unwrap_or("");
+    let account_id = body.get("account_id").and_then(|v| v.as_str()).unwrap_or("");
+    let amount = body.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if txn_id == "" || account_id == "" {
+        return HttpResponse::BadRequest().json(json!({"error": "transaction_id and account_id required"}));
+    }
+    // Deterministic scoring from PG data: query historical alerts for this account
+    let hist_high: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fraud_alerts WHERE entity_id::text = $1 AND status = 'open' AND severity = 'high'"
+    )
+    .bind(account_id).fetch_one(&state.db).await {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("ai-fraud-scoring-rs: alert query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "fraud_store_unavailable"}));
+        }
+    };
+    let mut score = 0.05;
+    if amount > 100000.0 { score += 0.20; }
+    if amount > 500000.0 { score += 0.25; }
+    if amount > 1000000.0 { score += 0.30; }
+    if hist_high > 0 { score += 0.15; }
+    score = f64::min(score, 0.99);
+    let (level, action) = if score >= 0.8 { ("HIGH", "block") } else if score >= 0.5 { ("MEDIUM", "challenge") } else { ("LOW", "allow") };
+    // Persist scored transaction
+    if let Err(e) = sqlx::query(
+        "INSERT INTO fraud_transactions (tenant_id, transaction_id, account_id, amount, risk_score, risk_level, action, status) VALUES ($1, $2, $3, $4, $5, $6, $7, 'scored')"
+    )
+    .bind(&tenant).bind(txn_id).bind(account_id).bind(amount).bind(score).bind(level).bind(action)
+    .execute(&state.db).await {
+        eprintln!("ai-fraud-scoring-rs: persist failed: {}", e);
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "fraud_store_unavailable"}));
+    }
+    HttpResponse::Ok().json(json!({
+        "transaction_id": txn_id,
+        "account_id": account_id,
+        "risk_score": score,
+        "risk_level": level,
+        "action": action,
+        "source": "database",
+        "tenant": tenant,
+    }))
 }
 
 fn middleware_actions(topic: &str) -> serde_json::Value {
@@ -849,7 +827,7 @@ async fn main() -> std::io::Result<()> {
             .route("/v1/degradation", web::get().to(degradation_status))
             .route("/healthz", web::get().to(healthz))
             .route("/v1/enaira/cbdc", web::get().to(enaira_cbdc))
-            .route("/v1/fraud/detection", web::get().to(fraud_detection_ml))
+            .route("/v1/fraud/detection", web::post().to(fraud_detection_ml))
             .route("/v1/alerts", web::get().to(alerts_endpoint))
             .route("/readyz", web::get().to(readyz))
             .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
@@ -889,6 +867,25 @@ async fn init_schema(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("Failed to create fraud_alerts table");
+    sqlx::query(r#"CREATE TABLE IF NOT EXISTS fraud_transactions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id TEXT NOT NULL DEFAULT 'platform',
+        transaction_id VARCHAR(50) NOT NULL,
+        account_id VARCHAR(50) NOT NULL,
+        amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+        risk_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+        risk_level VARCHAR(20) NOT NULL DEFAULT 'LOW',
+        action VARCHAR(20) NOT NULL DEFAULT 'allow',
+        status VARCHAR(20) NOT NULL DEFAULT 'scored',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )"#)
+    .execute(pool)
+    .await
+    .expect("Failed to create fraud_transactions table");
+    sqlx::query(r#"CREATE INDEX IF NOT EXISTS idx_fraud_txn_tenant ON fraud_transactions(tenant_id)"#)
+    .execute(pool)
+    .await
+    .ok();
 }
 
 #[cfg(test)]

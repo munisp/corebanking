@@ -65,57 +65,89 @@ async fn health() -> HttpResponse {
     HttpResponse::Ok().insert_header(("content-security-policy", "default-src 'self'")).json(json!({"status": "healthy", "service": "stress-testing-rs"}))
 }
 
-async fn run_stress(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn run_stress(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     let _sanitized = sanitize_input("");
     if !rl_allow().await {
         return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"}));
     }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    let input = body.into_inner();
-    let value = input.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let shock_pct = input.get("shock_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let result = apply_shock(value, shock_pct);
-    let _result_data = json!({"endpoint": "run_stress"});
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let row = match sqlx::query_as::<_, (f64, f64, f64, f64, f64, f64)>(
+        "SELECT base_value, shock_pct, gdp_shock, base_pd, capital, losses FROM stress_scenarios WHERE tenant_id = $1 ORDER BY report_date DESC LIMIT 1"
+    )
+    .bind(tenant)
+    .fetch_optional(&state.db).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "stress_data_unavailable", "detail": "no stress scenario for tenant"}));
+        }
+        Err(e) => {
+            eprintln!("stress-testing-rs: stress query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "stress_store_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let shocked_value = apply_shock(row.0, row.1);
+    let stressed_pd = gdp_impact_on_pd(row.3, row.2);
+    let post_stress_capital = capital_post_stress(row.4, row.5);
+    let _result_data = json!({"endpoint": "run_stress", "shocked_value": shocked_value, "stressed_pd": stressed_pd, "post_stress_capital": post_stress_capital});
     db_persist(&state, "run_stress", &_result_data).await;
-    // Inter-service call
-    let _upstream_url = std::env::var("AML_ENGINE_URL").unwrap_or_else(|_| "http://localhost:8120".to_string());
-    {
-        // Wave-11: upstream AML/notify result is discarded on this path; run
-        // fire-and-forget with a 3s timeout instead of blocking the request.
-        let (w11_url, w11_body) = ((format!("{}/v1/screen", _upstream_url)).to_string(), ("{}").to_string());
-        tokio::spawn(async move {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || call_service_sync(&w11_url, &w11_body)),
-            ).await {
-                Ok(Ok(Ok(_resp))) => {}
-                Ok(Ok(Err(e))) => eprintln!("stress-testing-rs: upstream call failed: {}", e),
-                Ok(Err(e)) => eprintln!("stress-testing-rs: upstream call join failed: {}", e),
-                Err(_) => eprintln!("stress-testing-rs: upstream call timed out after 3s"),
-            }
-        });
-    }
 
     HttpResponse::Ok().json(json!({
         "service": "stress-testing-rs",
         "endpoint": "run_stress",
-        "result": json!({"value": result}),
+        "tenant": tenant,
+        "result": json!({"shocked_value": shocked_value, "stressed_pd": stressed_pd, "post_stress_capital": post_stress_capital}),
     }))
 }
 
 async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, query: web::Query<std::collections::HashMap<String, String>>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    let records = state.records.lock().unwrap();
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let limit: usize = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
-    let total = records.len();
-    let items: Vec<&serde_json::Value> = records.iter().skip((page-1)*limit).take(limit).collect();
-    HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "source": if state.db_url.is_some() { "database" } else { "in-memory" }}))
+    let offset = (page - 1) * limit;
+    match sqlx::query(
+        "SELECT id, scenario_name, base_value, shock_pct, gdp_shock, base_pd, capital, losses, report_date, created_at FROM stress_scenarios WHERE tenant_id = $1 ORDER BY report_date DESC LIMIT $2 OFFSET $3"
+    )
+    .bind(tenant).bind(limit as i64).bind(offset as i64)
+    .fetch_all(&state.db).await {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows.iter().map(|r| {
+                json!({
+                    "id": r.get::<String, _>(0),
+                    "scenario_name": r.get::<String, _>(1),
+                    "base_value": r.get::<f64, _>(2),
+                    "shock_pct": r.get::<f64, _>(3),
+                    "gdp_shock": r.get::<f64, _>(4),
+                    "base_pd": r.get::<f64, _>(5),
+                    "capital": r.get::<f64, _>(6),
+                    "losses": r.get::<f64, _>(7),
+                    "report_date": r.get::<chrono::NaiveDate, _>(8).to_string(),
+                    "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>(9).to_rfc3339(),
+                })
+            }).collect();
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stress_scenarios WHERE tenant_id = $1")
+                .bind(tenant).fetch_one(&state.db).await.unwrap_or(0);
+            HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}))
+        }
+        Err(e) => {
+            eprintln!("stress-testing-rs: list query failed: {}", e);
+            HttpResponse::ServiceUnavailable().json(json!({"error": "stress_store_unavailable", "detail": e.to_string()}))
+        }
+    }
 }
 
-async fn stats(state: web::Data<AppState>) -> HttpResponse {
-    let records = state.records.lock().unwrap();
-    HttpResponse::Ok().json(json!({"total": records.len(), "service": "stress-testing-rs"}))
+async fn stats(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM stress_scenarios WHERE tenant_id = $1")
+        .bind(tenant).fetch_one(&state.db).await {
+        Ok(total) => HttpResponse::Ok().json(json!({"total": total, "service": "stress-testing-rs", "tenant": tenant})),
+        Err(e) => {
+            eprintln!("stress-testing-rs: stats query failed: {}", e);
+            HttpResponse::ServiceUnavailable().json(json!({"error": "stress_store_unavailable", "detail": e.to_string()}))
+        }
+    }
 }
 
 
@@ -830,23 +862,33 @@ async fn main() -> std::io::Result<()> {
 }
 
 async fn init_schema(pool: &PgPool) {
-    sqlx::query(r#"CREATE TABLE IF NOT EXISTS service_configs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    config_key VARCHAR(128) NOT NULL,
-    config_value JSONB NOT NULL,
-    environment VARCHAR(20) NOT NULL DEFAULT 'production',
-    version INT NOT NULL DEFAULT 1,
-    description TEXT,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    updated_by UUID,
-    tenant_id UUID,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(config_key, environment, tenant_id)
+    sqlx::query(r#"CREATE TABLE IF NOT EXISTS stress_scenarios (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id TEXT NOT NULL DEFAULT 'platform',
+        scenario_name TEXT NOT NULL,
+        base_value DOUBLE PRECISION NOT NULL DEFAULT 0,
+        shock_pct DOUBLE PRECISION NOT NULL DEFAULT 0,
+        gdp_shock DOUBLE PRECISION NOT NULL DEFAULT 0,
+        base_pd DOUBLE PRECISION NOT NULL DEFAULT 0,
+        capital DOUBLE PRECISION NOT NULL DEFAULT 0,
+        losses DOUBLE PRECISION NOT NULL DEFAULT 0,
+        report_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )"#)
     .execute(pool)
     .await
-    .expect("Failed to create service_configs table");
+    .expect("Failed to create stress_scenarios table");
+    sqlx::query(r#"CREATE INDEX IF NOT EXISTS idx_stress_tenant_date ON stress_scenarios(tenant_id, report_date DESC)"#)
+    .execute(pool)
+    .await
+    .ok();
+    sqlx::query(r#"INSERT INTO stress_scenarios (tenant_id, scenario_name, base_value, shock_pct, gdp_shock, base_pd, capital, losses, report_date)
+        VALUES ('platform', 'baseline', 1000000000.0, 15.0, -3.0, 0.02, 500000000.0, 75000000.0, CURRENT_DATE)
+        ON CONFLICT DO NOTHING"#)
+    .execute(pool)
+    .await
+    .ok();
 }
 
 #[cfg(test)]

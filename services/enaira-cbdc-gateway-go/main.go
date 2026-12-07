@@ -412,6 +412,12 @@ func main() {
 	mux.Handle("/api/v1/service_configs", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_cbdc_gateway", "create", http.HandlerFunc(domainHandler))))
 	mux.Handle("/api/v1/service_configs/", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_cbdc_gateway", "manage", http.HandlerFunc(domainDetailHandler))))
 
+	// eNaira CBDC wallet endpoints
+	mux.Handle("/api/v1/wallets", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_wallet", "create", http.HandlerFunc(walletsHandler))))
+	mux.Handle("/api/v1/wallets/", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_wallet", "manage", http.HandlerFunc(walletDetailHandler))))
+	mux.Handle("/api/v1/wallets/fund", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_wallet", "manage", http.HandlerFunc(walletFundHandler))))
+	mux.Handle("/api/v1/wallets/transfer", jwtMiddleware(jwtRealmURL(), permifyAuthzGuard("enaira_wallet", "manage", http.HandlerFunc(walletTransferHandler))))
+
 	server := &http.Server{
 		Addr:              ":" + getEnv("PORT", "8803"),
 		Handler:           loggingMiddleware(corsMiddleware(mux)),
@@ -459,6 +465,42 @@ func initSchema() {
 		log.Fatalf("schema init failed: %v", err)
 	}
 
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS wallets (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		wallet_id VARCHAR(50) UNIQUE NOT NULL,
+		tenant_id VARCHAR(50) NOT NULL,
+		customer_id VARCHAR(50) NOT NULL,
+		balance DECIMAL(18,2) NOT NULL DEFAULT 0,
+		currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+		status VARCHAR(20) NOT NULL DEFAULT 'active',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	if err != nil {
+		log.Printf("wallets table creation (may already exist): %v", err)
+	}
+
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS wallet_transactions (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		transaction_id VARCHAR(50) UNIQUE NOT NULL,
+		source_wallet_id VARCHAR(50) NOT NULL,
+		dest_wallet_id VARCHAR(50),
+		amount DECIMAL(18,2) NOT NULL DEFAULT 0,
+		currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+		transaction_type VARCHAR(20) NOT NULL,
+		status VARCHAR(20) NOT NULL DEFAULT 'pending',
+		tenant_id VARCHAR(50) NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`)
+	if err != nil {
+		log.Printf("wallet_transactions table creation (may already exist): %v", err)
+	}
+
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_wallets_tenant ON wallets(tenant_id)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_wallets_customer ON wallets(customer_id)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_wallet_txns_tenant ON wallet_transactions(tenant_id)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_wallet_txns_source ON wallet_transactions(source_wallet_id)`)
+
 	// Outbox for event sourcing
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS outbox (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -476,6 +518,216 @@ func initSchema() {
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published`)
+}
+
+func walletsHandler(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		listWallets(w, r)
+	case "POST":
+		createWallet(w, r)
+	default:
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+	}
+}
+
+func walletDetailHandler(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/wallets/"), "/")
+	id := parts[0]
+	if id == "" {
+		http.Error(w, `{"error":"wallet id required"}`, http.StatusBadRequest)
+		return
+	}
+	switch r.Method {
+	case "GET":
+		getWallet(w, r, id)
+	default:
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+	}
+}
+
+func listWallets(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	rows, err := db.QueryContext(r.Context(),
+		`SELECT wallet_id, customer_id, balance, currency, status, created_at FROM wallets WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100`,
+		tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	defer rows.Close()
+	var wallets []map[string]interface{}
+	for rows.Next() {
+		var wid, cid, curr, status string
+		var balance float64
+		var createdAt time.Time
+		if err := rows.Scan(&wid, &cid, &balance, &curr, &status, &createdAt); err != nil {
+			continue
+		}
+		wallets = append(wallets, map[string]interface{}{"wallet_id": wid, "customer_id": cid, "balance": balance, "currency": curr, "status": status, "created_at": createdAt})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"wallets": wallets, "total": len(wallets)})
+}
+
+func createWallet(w http.ResponseWriter, r *http.Request) {
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	var body map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+		return
+	}
+	customerID, _ := body["customer_id"].(string)
+	if customerID == "" {
+		http.Error(w, `{"error":"customer_id required"}`, http.StatusBadRequest)
+		return
+	}
+	walletID := fmt.Sprintf("WLT-%d", time.Now().UnixNano())
+	_, err := db.ExecContext(r.Context(),
+		`INSERT INTO wallets (wallet_id, tenant_id, customer_id, balance, currency, status) VALUES ($1, $2, $3, 0, 'NGN', 'active')`,
+		walletID, tenantID, customerID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]interface{}{"wallet_id": walletID, "status": "created", "tenant_id": tenantID})
+}
+
+func getWallet(w http.ResponseWriter, r *http.Request, id string) {
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	var balance float64
+	var customerID, currency, status string
+	var createdAt time.Time
+	err := db.QueryRowContext(r.Context(),
+		`SELECT customer_id, balance, currency, status, created_at FROM wallets WHERE wallet_id = $1 AND tenant_id = $2`,
+		id, tenantID).Scan(&customerID, &balance, &currency, &status, &createdAt)
+	if err == sql.ErrNoRows {
+		http.Error(w, `{"error":"wallet not found"}`, http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"wallet_id": id, "customer_id": customerID, "balance": balance, "currency": currency, "status": status, "created_at": createdAt})
+}
+
+func walletFundHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	var body map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+		return
+	}
+	walletID, _ := body["wallet_id"].(string)
+	amount, _ := body["amount"].(float64)
+	if walletID == "" || amount <= 0 {
+		http.Error(w, `{"error":"wallet_id and positive amount required"}`, http.StatusBadRequest)
+		return
+	}
+	tx, err := db.BeginTx(r.Context(), nil)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE wallet_id = $2 AND tenant_id = $3`,
+		amount, walletID, tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	txnID := fmt.Sprintf("TXN-%d", time.Now().UnixNano())
+	_, err = tx.ExecContext(r.Context(),
+		`INSERT INTO wallet_transactions (transaction_id, source_wallet_id, amount, currency, transaction_type, status, tenant_id) VALUES ($1, $2, $3, 'NGN', 'fund', 'completed', $4)`,
+		txnID, walletID, amount, tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"transaction_id": txnID, "wallet_id": walletID, "amount": amount, "status": "completed"})
+}
+
+func walletTransferHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+	tenantID := r.Header.Get("X-Tenant-ID")
+	if !enforceTenantClaim(w, r, tenantID) {
+		return
+	}
+	var body map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
+		return
+	}
+	sourceID, _ := body["source_wallet_id"].(string)
+	destID, _ := body["dest_wallet_id"].(string)
+	amount, _ := body["amount"].(float64)
+	if sourceID == "" || destID == "" || amount <= 0 {
+		http.Error(w, `{"error":"source_wallet_id, dest_wallet_id and positive amount required"}`, http.StatusBadRequest)
+		return
+	}
+	tx, err := db.BeginTx(r.Context(), nil)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE wallets SET balance = balance - $1, updated_at = NOW() WHERE wallet_id = $2 AND tenant_id = $3 AND balance >= $1`,
+		amount, sourceID, tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	_, err = tx.ExecContext(r.Context(),
+		`UPDATE wallets SET balance = balance + $1, updated_at = NOW() WHERE wallet_id = $2 AND tenant_id = $3`,
+		amount, destID, tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	txnID := fmt.Sprintf("TXN-%d", time.Now().UnixNano())
+	_, err = tx.ExecContext(r.Context(),
+		`INSERT INTO wallet_transactions (transaction_id, source_wallet_id, dest_wallet_id, amount, currency, transaction_type, status, tenant_id) VALUES ($1, $2, $3, $4, 'NGN', 'transfer', 'completed', $5)`,
+		txnID, sourceID, destID, amount, tenantID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"transaction_id": txnID, "source_wallet_id": sourceID, "dest_wallet_id": destID, "amount": amount, "status": "completed"})
 }
 
 func domainHandler(w http.ResponseWriter, r *http.Request) {

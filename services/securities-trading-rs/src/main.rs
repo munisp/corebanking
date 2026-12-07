@@ -291,10 +291,12 @@ async fn get_orders(req: actix_web::HttpRequest, data: web::Data<AppState>) -> H
     if let Err(resp) = permify::require_permify(&req, "security_order", "view").await {
         return resp;
     } // W12-B5P1DD
+    let tenant = get_tenant(&req);
     let orders = match sqlx::query_as::<_, Order>(
         "SELECT id, security, order_type, side, quantity, price, filled_qty, avg_fill_price,
-            status, client, exchange, timestamp FROM trading_orders ORDER BY id",
+            status, client, exchange, timestamp FROM trading_orders WHERE client = $1 ORDER BY id",
     )
+    .bind(&tenant)
     .fetch_all(&data.db)
     .await
     {
@@ -315,6 +317,7 @@ async fn get_securities(req: actix_web::HttpRequest, data: web::Data<AppState>) 
     if let Err(resp) = permify::require_permify(&req, "security_order", "view").await {
         return resp;
     } // W12-B5P1DD
+    let _tenant = get_tenant(&req);
     let securities = match sqlx::query_as::<_, Security>(
         "SELECT id, symbol, name, exchange, sector, last_price, change_pct, volume, market_cap
             FROM securities ORDER BY id",
@@ -339,10 +342,12 @@ async fn get_stats(req: actix_web::HttpRequest, data: web::Data<AppState>) -> Ht
     if let Err(resp) = permify::require_permify(&req, "security_order", "view").await {
         return resp;
     } // W12-B5P1DD
+    let tenant = get_tenant(&req);
     let orders = match sqlx::query_as::<_, Order>(
         "SELECT id, security, order_type, side, quantity, price, filled_qty, avg_fill_price,
-            status, client, exchange, timestamp FROM trading_orders ORDER BY id",
+            status, client, exchange, timestamp FROM trading_orders WHERE client = $1 ORDER BY id",
     )
+    .bind(&tenant)
     .fetch_all(&data.db)
     .await
     {
@@ -632,24 +637,90 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
 }
 
 
-async fn get_v1_positions(req: actix_web::HttpRequest) -> HttpResponse {
-    if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+fn get_tenant(req: &actix_web::HttpRequest) -> String {
+    claims_tenant(req).unwrap_or_else(|| {
+        req.headers().get("X-Tenant-ID")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("platform")
+            .to_string()
+    })
 }
 
-async fn post_v1_orders_buy(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn get_v1_positions(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+    let tenant = get_tenant(&req);
+    let rows = match sqlx::query_as::<_, Order>(
+        "SELECT id, security, order_type, side, quantity, price, filled_qty, avg_fill_price,
+            status, client, exchange, timestamp FROM trading_orders
+         WHERE client = $1 ORDER BY created_at DESC LIMIT 100"
+    )
+    .bind(&tenant)
+    .fetch_all(&data.db).await {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("securities-trading-rs: positions query failed: {}", e);
+            return HttpResponse::ServiceUnavailable()
+                .json(serde_json::json!({"error": "order_store_unavailable"}));
+        }
+    };
+    HttpResponse::Ok().json(serde_json::json!({ "items": rows, "total": rows.len() }))
 }
 
-async fn post_v1_orders_sell(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn post_v1_orders_buy(req: actix_web::HttpRequest, data: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+    let tenant = get_tenant(&req);
+    let id = format!("ORD-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let security = body.get("security").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+    let quantity = body.get("quantity").and_then(|v| v.as_i64()).unwrap_or(0);
+    let price = body.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Err(e) = sqlx::query(
+        "INSERT INTO trading_orders (id, security, order_type, side, quantity, price, filled_qty, avg_fill_price, status, client, exchange, timestamp)
+         VALUES ($1,$2,'limit','buy',$3,$4,0,0,'open',$5,'NGX',NOW()::text)"
+    )
+    .bind(&id).bind(security).bind(quantity).bind(price).bind(&tenant)
+    .execute(&data.db).await {
+        eprintln!("securities-trading-rs: buy order insert failed: {}", e);
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "order_store_unavailable"}));
+    }
+    HttpResponse::Created().json(serde_json::json!({ "id": id, "status": "created", "tenant": tenant }))
 }
 
-async fn get_v1_market_data_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+async fn post_v1_orders_sell(req: actix_web::HttpRequest, data: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let tenant = get_tenant(&req);
+    let id = format!("ORD-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let security = body.get("security").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+    let quantity = body.get("quantity").and_then(|v| v.as_i64()).unwrap_or(0);
+    let price = body.get("price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Err(e) = sqlx::query(
+        "INSERT INTO trading_orders (id, security, order_type, side, quantity, price, filled_qty, avg_fill_price, status, client, exchange, timestamp)
+         VALUES ($1,$2,'limit','sell',$3,$4,0,0,'open',$5,'NGX',NOW()::text)"
+    )
+    .bind(&id).bind(security).bind(quantity).bind(price).bind(&tenant)
+    .execute(&data.db).await {
+        eprintln!("securities-trading-rs: sell order insert failed: {}", e);
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": "order_store_unavailable"}));
+    }
+    HttpResponse::Created().json(serde_json::json!({ "id": id, "status": "created", "tenant": tenant }))
+}
+
+async fn get_v1_market_data_by_param(req: actix_web::HttpRequest, data: web::Data<AppState>) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    let param = req.match_info().get("param").unwrap_or("");
+    let rows = match sqlx::query_as::<_, Security>(
+        "SELECT id, symbol, name, exchange, sector, last_price, change_pct, volume, market_cap
+            FROM securities WHERE symbol = $1 OR exchange = $1 ORDER BY symbol"
+    )
+    .bind(param)
+    .fetch_all(&data.db).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("securities-trading-rs: market_data query failed: {}", e);
+            return HttpResponse::ServiceUnavailable()
+                .json(serde_json::json!({"error": "securities_store_unavailable"}));
+        }
+    };
+    HttpResponse::Ok().json(serde_json::json!({ "items": rows, "total": rows.len() }))
 }
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {

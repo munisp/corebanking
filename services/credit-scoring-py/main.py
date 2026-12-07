@@ -214,6 +214,24 @@ def init_schema():
             status VARCHAR(32) DEFAULT 'active',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS loan_applications (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            customer_id VARCHAR(50) NOT NULL,
+            income DOUBLE PRECISION NOT NULL DEFAULT 0,
+            debt DOUBLE PRECISION NOT NULL DEFAULT 0,
+            employment_years DOUBLE PRECISION NOT NULL DEFAULT 0,
+            loan_history_count INT NOT NULL DEFAULT 0,
+            defaults INT NOT NULL DEFAULT 0,
+            age INT NOT NULL DEFAULT 0,
+            score DOUBLE PRECISION,
+            band VARCHAR(20),
+            status VARCHAR(32) DEFAULT 'pending',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_loan_apps_tenant ON loan_applications(tenant_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_loan_apps_customer ON loan_applications(customer_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_tenant ON service_configs(tenant_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
@@ -491,6 +509,71 @@ def affordability_advisory(payload: Dict[str, Any] = Body(...)):
     result = affordability_check(v["monthly_income"], v["monthly_expenses"], v["proposed_emi"])
     result["advisory"] = True
     return result
+
+
+@app.post("/api/v1/score/from-application/{application_id}", dependencies=[Depends(require_permify("credit_application", "create"))])
+def score_from_application(application_id: str, x_tenant_id: Optional[str] = Header(None)):
+    """Compute credit score from real PG loan_application data."""
+    try:
+        conn = get_db()
+    except Exception as e:
+        logger.error(f"score_from_application: database unavailable: {e}")
+        raise HTTPException(status_code=503, detail="scoring_unavailable")
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(
+            "SELECT income, debt, employment_years, loan_history_count, defaults, age FROM loan_applications WHERE id = %s::uuid AND tenant_id = %s::uuid",
+            (application_id, x_tenant_id)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="application not found")
+        result = compute_credit_score(
+            float(row["income"]), float(row["debt"]), float(row["employment_years"]),
+            int(row["loan_history_count"]), int(row["defaults"]), int(row["age"]),
+        )
+        result["application_id"] = application_id
+        result["source"] = "database"
+        cur.execute(
+            "UPDATE loan_applications SET score = %s, band = %s, status = 'scored', updated_at = NOW() WHERE id = %s::uuid",
+            (result["score"], result["band"], application_id)
+        )
+        conn.commit()
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"score_from_application failed: {e}")
+        raise HTTPException(status_code=503, detail="scoring_failed")
+    finally:
+        cur.close()
+
+
+@app.post("/api/v1/loan-applications", status_code=201, dependencies=[Depends(require_permify("credit_application", "create"))])
+def create_loan_application(body: Dict[str, Any] = Body(...), x_tenant_id: Optional[str] = Header(None)):
+    customer_id = body.get("customer_id", "")
+    income = float(body.get("income", 0))
+    debt = float(body.get("debt", 0))
+    employment_years = float(body.get("employment_years", 0))
+    loan_history_count = int(body.get("loan_history_count", 0))
+    defaults = int(body.get("defaults", 0))
+    age = int(body.get("age", 0))
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """INSERT INTO loan_applications (tenant_id, customer_id, income, debt, employment_years, loan_history_count, defaults, age)
+               VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (x_tenant_id, customer_id, income, debt, employment_years, loan_history_count, defaults, age)
+        )
+        app_id = str(cur.fetchone()[0])
+        conn.commit()
+        return {"id": app_id, "status": "created"}
+    except Exception as e:
+        logger.error(f"create_loan_application failed: {e}")
+        raise HTTPException(status_code=503, detail="application_creation_failed")
+    finally:
+        cur.close()
 
 
 # --- HTTP Handler ---

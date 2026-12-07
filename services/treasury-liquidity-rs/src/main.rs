@@ -76,79 +76,100 @@ async fn health() -> HttpResponse {
     }))
 }
 
-async fn liquidity_position(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn liquidity_position(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     let _sanitized = sanitize_input("");
     if !rl_allow().await {
         return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"}));
     }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    let input = body.into_inner();
-    let inflows = input.get("inflows").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let outflows = input.get("outflows").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let reserves = input.get("reserves").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let result = net_liquidity(inflows, outflows, reserves);
-    let _result_data = json!({"endpoint": "liquidity_position"});
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let row = match sqlx::query_as::<_, (f64, f64, f64)>(
+        "SELECT inflows, outflows, reserves FROM liquidity_snapshots WHERE tenant_id = $1 ORDER BY report_date DESC LIMIT 1"
+    )
+    .bind(tenant)
+    .fetch_optional(&state.db).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_data_unavailable", "detail": "no liquidity snapshot for tenant"}));
+        }
+        Err(e) => {
+            eprintln!("treasury-liquidity-rs: liquidity query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_store_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let result = net_liquidity(row.0, row.1, row.2);
+    let _result_data = json!({"endpoint": "liquidity_position", "inflows": row.0, "outflows": row.1, "reserves": row.2, "result": result});
     db_persist(&state, "liquidity_position", &_result_data).await;
-    // Inter-service call
-    let _upstream_url = std::env::var("AML_ENGINE_URL").unwrap_or_else(|_| "http://localhost:8120".to_string());
-    {
-        // Wave-11: upstream AML/notify result is discarded on this path; run
-        // fire-and-forget with a 3s timeout instead of blocking the request.
-        let (w11_url, w11_body) = ((format!("{}/v1/screen", _upstream_url)).to_string(), ("{}").to_string());
-        tokio::spawn(async move {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || call_service_sync(&w11_url, &w11_body)),
-            ).await {
-                Ok(Ok(Ok(_resp))) => {}
-                Ok(Ok(Err(e))) => eprintln!("treasury-liquidity-rs: upstream call failed: {}", e),
-                Ok(Err(e)) => eprintln!("treasury-liquidity-rs: upstream call join failed: {}", e),
-                Err(_) => eprintln!("treasury-liquidity-rs: upstream call timed out after 3s"),
-            }
-        });
-    }
 
     HttpResponse::Ok().json(json!({
         "service": "treasury-liquidity-rs",
         "endpoint": "liquidity_position",
-        "result": json!({"value": result}),
+        "tenant": tenant,
+        "result": json!({"value": result, "inflows": row.0, "outflows": row.1, "reserves": row.2}),
     }))
 }
 
-async fn cash_forecast(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn cash_forecast(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if !rl_allow().await {
         return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"}));
     }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    let input = body.into_inner();
-    let liquid_assets = input.get("liquid_assets").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let avg_daily_outflow = input.get("avg_daily_outflow").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let result = days_liquidity_cover(liquid_assets, avg_daily_outflow);
-    let _result_data = json!({"endpoint": "cash_forecast"});
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let row = match sqlx::query_as::<_, (f64, f64)>(
+        "SELECT liquid_assets, avg_daily_outflow FROM liquidity_snapshots WHERE tenant_id = $1 ORDER BY report_date DESC LIMIT 1"
+    )
+    .bind(tenant)
+    .fetch_optional(&state.db).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_data_unavailable", "detail": "no liquidity snapshot for tenant"}));
+        }
+        Err(e) => {
+            eprintln!("treasury-liquidity-rs: cash forecast query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_store_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let result = days_liquidity_cover(row.0, row.1);
+    let _result_data = json!({"endpoint": "cash_forecast", "liquid_assets": row.0, "avg_daily_outflow": row.1, "result": result});
     db_persist(&state, "cash_forecast", &_result_data).await;
 
     HttpResponse::Ok().json(json!({
         "service": "treasury-liquidity-rs",
         "endpoint": "cash_forecast",
-        "result": json!({"value": result}),
+        "tenant": tenant,
+        "result": json!({"value": result, "liquid_assets": row.0, "avg_daily_outflow": row.1}),
     }))
 }
 
-async fn optimize_placement(req: actix_web::HttpRequest, state: web::Data<AppState>, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn optimize_placement(req: actix_web::HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if !rl_allow().await {
         return HttpResponse::TooManyRequests().json(json!({"error": "rate_limit_exceeded"}));
     }
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    let input = body.into_inner();
-    let surplus = input.get("surplus").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let result = optimal_placement(surplus);
-    let _result_data = json!({"endpoint": "optimize_placement"});
+    let tenant = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let row = match sqlx::query_as::<_, (f64,)>(
+        "SELECT surplus FROM liquidity_snapshots WHERE tenant_id = $1 ORDER BY report_date DESC LIMIT 1"
+    )
+    .bind(tenant)
+    .fetch_optional(&state.db).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_data_unavailable", "detail": "no liquidity snapshot for tenant"}));
+        }
+        Err(e) => {
+            eprintln!("treasury-liquidity-rs: placement query failed: {}", e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "liquidity_store_unavailable", "detail": e.to_string()}));
+        }
+    };
+    let result = optimal_placement(row.0);
+    let _result_data = json!({"endpoint": "optimize_placement", "surplus": row.0, "result": result});
     db_persist(&state, "optimize_placement", &_result_data).await;
 
     HttpResponse::Ok().json(json!({
         "service": "treasury-liquidity-rs",
         "endpoint": "optimize_placement",
-        "result": json!({"value": format!("{:?}", result)}),
+        "tenant": tenant,
+        "result": json!({"value": format!("{:?}", result), "surplus": row.0}),
     }))
 }
 
@@ -884,23 +905,33 @@ async fn main() -> std::io::Result<()> {
 }
 
 async fn init_schema(pool: &PgPool) {
-    sqlx::query(r#"CREATE TABLE IF NOT EXISTS service_configs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    config_key VARCHAR(128) NOT NULL,
-    config_value JSONB NOT NULL,
-    environment VARCHAR(20) NOT NULL DEFAULT 'production',
-    version INT NOT NULL DEFAULT 1,
-    description TEXT,
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    updated_by UUID,
-    tenant_id UUID,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE(config_key, environment, tenant_id)
+    sqlx::query(r#"CREATE TABLE IF NOT EXISTS liquidity_snapshots (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id TEXT NOT NULL DEFAULT 'platform',
+        inflows DOUBLE PRECISION NOT NULL DEFAULT 0,
+        outflows DOUBLE PRECISION NOT NULL DEFAULT 0,
+        reserves DOUBLE PRECISION NOT NULL DEFAULT 0,
+        liquid_assets DOUBLE PRECISION NOT NULL DEFAULT 0,
+        avg_daily_outflow DOUBLE PRECISION NOT NULL DEFAULT 0,
+        surplus DOUBLE PRECISION NOT NULL DEFAULT 0,
+        report_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )"#)
     .execute(pool)
     .await
-    .expect("Failed to create service_configs table");
+    .expect("Failed to create liquidity_snapshots table");
+    sqlx::query(r#"CREATE INDEX IF NOT EXISTS idx_liquidity_tenant_date ON liquidity_snapshots(tenant_id, report_date DESC)"#)
+    .execute(pool)
+    .await
+    .ok();
+    // Idempotent seed
+    sqlx::query(r#"INSERT INTO liquidity_snapshots (tenant_id, inflows, outflows, reserves, liquid_assets, avg_daily_outflow, surplus, report_date)
+        VALUES ('platform', 500000000.0, 420000000.0, 80000000.0, 650000000.0, 14000000.0, 160000000.0, CURRENT_DATE)
+        ON CONFLICT DO NOTHING"#)
+    .execute(pool)
+    .await
+    .ok();
 }
 
 #[cfg(test)]

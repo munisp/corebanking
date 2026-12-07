@@ -22,7 +22,7 @@ func getV1EnsembleWeights(w http.ResponseWriter, r *http.Request) {
 	if l := r.URL.Query().Get("limit"); l != "" {
 		if v, err := strconv.Atoi(l); err == nil && v > 0 { limit = v }
 	}
-	rows, err := db.Query(`SELECT id, name, status, created_at FROM v1_ensemble_weights WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`, tenantID, limit, (page-1)*limit)
+	rows, err := db.Query(`SELECT id, transaction_id, status, created_at FROM fraud_cases WHERE status = 'scored' ORDER BY created_at DESC LIMIT $1 OFFSET $2`, limit, (page-1)*limit)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(map[string]string{"error": "database error"})
@@ -31,13 +31,13 @@ func getV1EnsembleWeights(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	var items []map[string]interface{}
 	for rows.Next() {
-		var id, name, status string
+		var id, txnID, status string
 		var createdAt time.Time
-		if err := rows.Scan(&id, &name, &status, &createdAt); err != nil { continue }
-		items = append(items, map[string]interface{}{ "id": id, "name": name, "status": status, "createdAt": createdAt })
+		if err := rows.Scan(&id, &txnID, &status, &createdAt); err != nil { continue }
+		items = append(items, map[string]interface{}{ "id": id, "transaction_id": txnID, "status": status, "createdAt": createdAt })
 	}
 	var total int
-	db.QueryRow(`SELECT COUNT(*) FROM v1_ensemble_weights WHERE tenant_id = $1`, tenantID).Scan(&total)
+	db.QueryRow(`SELECT COUNT(*) FROM fraud_cases WHERE status = 'scored'`).Scan(&total)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{ "items": items, "total": total, "page": page, "limit": limit })
 }

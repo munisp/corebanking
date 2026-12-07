@@ -370,24 +370,102 @@ async fn permify_check(req: &actix_web::HttpRequest, entity_type: &str, entity_i
 }
 
 
-async fn get_v1_listings(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_v1_listings(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let rows = match sqlx::query_as::<_, (String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+        "SELECT id, commodity_name, status, metadata, created_at FROM commodity_exchange_records WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 100"
+    )
+    .bind(tenant_id)
+    .fetch_all(&data.db).await {
+        Ok(r) => r,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    let records: Vec<serde_json::Value> = rows.into_iter().map(|(id, name, status, metadata, created_at)| {
+        let mut rec = json!({"id": id, "commodity_name": name, "status": status, "createdAt": created_at.to_rfc3339()});
+        if let Some(m) = metadata {
+            if let Ok(md) = serde_json::from_str::<serde_json::Value>(&m) { rec["metadata"] = md; }
+        }
+        rec
+    }).collect();
+    HttpResponse::Ok().json(json!({"items": records, "total": records.len(), "domain": "Commodity Exchange"}))
 }
 
-async fn get_v1_listings_by_param(req: actix_web::HttpRequest) -> HttpResponse {
+async fn get_v1_listings_by_param(data: web::Data<AppState>, req: actix_web::HttpRequest) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Ok().json(serde_json::json!({ "items": [], "total": 0 }))
+    let param = req.match_info().get("param").unwrap_or("");
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let rows = match sqlx::query_as::<_, (String, String, String, Option<String>, chrono::DateTime<chrono::Utc>)>(
+        "SELECT id, commodity_name, status, metadata, created_at FROM commodity_exchange_records WHERE tenant_id = $1 AND commodity_name = $2 ORDER BY created_at DESC LIMIT 100"
+    )
+    .bind(tenant_id).bind(param)
+    .fetch_all(&data.db).await {
+        Ok(r) => r,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    let records: Vec<serde_json::Value> = rows.into_iter().map(|(id, name, status, metadata, created_at)| {
+        let mut rec = json!({"id": id, "commodity_name": name, "status": status, "createdAt": created_at.to_rfc3339()});
+        if let Some(m) = metadata {
+            if let Ok(md) = serde_json::from_str::<serde_json::Value>(&m) { rec["metadata"] = md; }
+        }
+        rec
+    }).collect();
+    HttpResponse::Ok().json(json!({"items": records, "total": records.len(), "domain": "Commodity Exchange"}))
 }
 
-async fn post_v1_listings(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn post_v1_listings(data: web::Data<AppState>, req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let id = uuid::Uuid::new_v4().to_string();
+    let commodity_name = body.get("commodity_name").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let status = body.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+    let metadata = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    if let Err(e) = sqlx::query("INSERT INTO commodity_exchange_records (id, commodity_name, status, metadata, tenant_id) VALUES ($1, $2, $3, $4, $5)")
+        .bind(&id).bind(commodity_name).bind(status).bind(&metadata).bind(tenant_id)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    let payload = json!({"id": &id, "commodity_name": commodity_name, "status": status, "tenant_id": tenant_id});
+    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+        .bind("commodity_exchange_records.created").bind(&id).bind(&payload)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    if let Err(e) = tx.commit().await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    HttpResponse::Created().json(json!({"created": true, "id": id, "status": status}))
 }
 
-async fn post_v1_listings_by_param_bids(req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
+async fn post_v1_listings_by_param_bids(data: web::Data<AppState>, req: actix_web::HttpRequest, body: web::Json<serde_json::Value>) -> HttpResponse {
     if let Err(resp) = check_jwt(&req).await { return resp; }
-    HttpResponse::Created().json(serde_json::json!({ "id": "w23-generated", "status": "created" }))
+    let tenant_id = req.headers().get("X-Tenant-ID").and_then(|v| v.to_str().ok()).unwrap_or("platform");
+    let param = req.match_info().get("param").unwrap_or("");
+    let id = uuid::Uuid::new_v4().to_string();
+    let metadata = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()})); }
+    };
+    if let Err(e) = sqlx::query("INSERT INTO commodity_exchange_records (id, commodity_name, status, metadata, tenant_id) VALUES ($1, $2, $3, $4, $5)")
+        .bind(&id).bind(param).bind("bid").bind(&metadata).bind(tenant_id)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    let payload = json!({"id": &id, "commodity_name": param, "status": "bid", "tenant_id": tenant_id});
+    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+        .bind("commodity_exchange_records.bid").bind(&id).bind(&payload)
+        .execute(&mut *tx).await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    if let Err(e) = tx.commit().await {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "db_error", "detail": e.to_string()}));
+    }
+    HttpResponse::Created().json(json!({"created": true, "id": id, "status": "bid"}))
 }
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -454,9 +532,9 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
-    let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
+    let result = sqlx::query("UPDATE commodity_exchange_records SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
         .bind(&status)
         .bind(&id)
         .execute(&mut *tx)
@@ -466,18 +544,18 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
         Ok(_) => {
             let payload = serde_json::json!({"id": &id, "status": &status});
             if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-                .bind("service_configs.updated")
+                .bind("commodity_exchange_records.updated")
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -485,26 +563,26 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
     let id = path.into_inner();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
-    if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
+    if let Err(e) = sqlx::query("UPDATE commodity_exchange_records SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
         .bind(&id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id});
     if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-        .bind("service_configs.deleted")
+        .bind("commodity_exchange_records.deleted")
         .bind(&id)
         .bind(&payload)
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
 }
