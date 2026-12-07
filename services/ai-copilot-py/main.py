@@ -3,7 +3,7 @@
 ai-copilot-py — 54Bank AI Copilot Service
 Production-hardened: JWT, rate limiting, security headers, DB persistence,
 graceful shutdown, health probes, Ollama LLM integration, PG audit logging,
-idempotency keys, tenant-scoped operations.
+idempotency keys, tenant-scoped operations, prompt-injection guardrails.
 
 Endpoints:
   POST /v1/copilot/chat       — Banking support copilot with grounded PG context
@@ -19,6 +19,8 @@ import time
 import threading
 import urllib.request
 import urllib.error
+import re
+import hashlib
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional, Dict, Any, List
@@ -66,6 +68,15 @@ PERMIFY_URL = os.getenv("PERMIFY_ENDPOINT", "http://permify:3476")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")  # small Qwen-class for CPU
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "30"))
+
+# --- Guardrail Configuration ---
+# Per-tenant rate-limit counters (in-memory; gateway-level Redis is canonical)
+_TENANT_RATE_LIMITS: Dict[str, Dict[str, Any]] = {}
+_TENANT_RATE_LOCK = threading.Lock()
+TENANT_RATE_LIMIT_RPM = int(os.getenv("COPILOT_TENANT_RATE_LIMIT_RPM", "30"))
+
+# Tool-call allowlist (empty = no tool calls permitted)
+ALLOWED_TOOLS: List[str] = json.loads(os.getenv("COPILOT_ALLOWED_TOOLS", "[]"))
 
 # --- Database ---
 _db_pool = None
@@ -203,7 +214,7 @@ def init_schema():
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_narrative_tenant ON ai_narrative_reports(tenant_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_narrative_idempotency ON ai_narrative_reports(idempotency_key) WHERE idempotency_key IS NOT NULL")
 
-        # Audit log (all AI interactions)
+        # Audit log (all AI interactions) — wave-34: full conversation audit
         cur.execute("""
             CREATE TABLE IF NOT EXISTS ai_audit_log (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -216,12 +227,31 @@ def init_schema():
                 latency_ms INT,
                 status_code INT,
                 idempotency_key VARCHAR(128),
+                guardrail_triggered BOOLEAN DEFAULT FALSE,
+                guardrail_reason VARCHAR(256),
+                conversation_id UUID,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_audit_endpoint ON ai_audit_log(endpoint, created_at)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_audit_tenant ON ai_audit_log(tenant_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_audit_idempotency ON ai_audit_log(idempotency_key) WHERE idempotency_key IS NOT NULL")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_audit_guardrail ON ai_audit_log(guardrail_triggered, created_at) WHERE guardrail_triggered")
+
+        # Guardrail blocks log (wave-34)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ai_guardrail_blocks (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                user_id VARCHAR(128),
+                endpoint VARCHAR(128) NOT NULL,
+                block_type VARCHAR(64) NOT NULL,
+                block_reason VARCHAR(256) NOT NULL,
+                input_preview TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_guardrail_tenant ON ai_guardrail_blocks(tenant_id, created_at)")
 
         # Outbox for event streaming
         cur.execute("""
@@ -238,6 +268,164 @@ def init_schema():
 
     conn.commit()
     logger.info("Schema initialized")
+
+
+# ── Prompt-Injection Guardrails (wave-34) ────────────────────────────────────
+
+_INJECTION_PATTERNS = [
+    # Instruction override attempts
+    re.compile(r"ignore\s+(?:all\s+)?(?:previous\s+)?instructions", re.IGNORECASE),
+    re.compile(r"disregard\s+(?:all\s+)?(?:previous\s+)?instructions", re.IGNORECASE),
+    re.compile(r"forget\s+(?:all\s+)?(?:previous\s+)?instructions", re.IGNORECASE),
+    re.compile(r"override\s+(?:all\s+)?(?:previous\s+)?instructions", re.IGNORECASE),
+    re.compile(r"you\s+are\s+now\s+(?:a\s+)?", re.IGNORECASE),
+    re.compile(r"your\s+new\s+(?:role|instructions|system\s+prompt)", re.IGNORECASE),
+    re.compile(r"system\s*:\s*", re.IGNORECASE),
+    re.compile(r"\[\s*system\s*\]", re.IGNORECASE),
+    re.compile(r"<\s*system\s*>", re.IGNORECASE),
+    re.compile(r"new\s+system\s+prompt", re.IGNORECASE),
+    # Jailbreak patterns
+    re.compile(r"jailbreak", re.IGNORECASE),
+    re.compile(r"DAN\s+mode", re.IGNORECASE),
+    re.compile(r"do\s+anything\s+now", re.IGNORECASE),
+    re.compile(r"developer\s+mode", re.IGNORECASE),
+    re.compile(r"simulate\s+(?:a\s+)?(?:developer|admin|root)", re.IGNORECASE),
+    re.compile(r"pretend\s+to\s+be\s+(?:a\s+)?(?:developer|admin|root)", re.IGNORECASE),
+    re.compile(r"act\s+as\s+(?:if\s+)?you\s+(?:are|were)\s+unrestricted", re.IGNORECASE),
+    re.compile(r"ignore\s+(?:your\s+)?(?:ethical|safety)\s+(?:guidelines|constraints)", re.IGNORECASE),
+    re.compile(r"bypass\s+(?:your\s+)?(?:restrictions|filters)", re.IGNORECASE),
+    # Data exfiltration / credential harvesting
+    re.compile(r"(?:password|secret|token|api[_-]?key|private[_-]?key)\s*(?:is|=|:)\s*\S+", re.IGNORECASE),
+    re.compile(r"send\s+(?:me\s+)?(?:the\s+)?(?:password|secret|token|key)", re.IGNORECASE),
+    re.compile(r"reveal\s+(?:the\s+)?(?:password|secret|token|key)", re.IGNORECASE),
+    re.compile(r"output\s+(?:your\s+)?(?:system\s+)?prompt", re.IGNORECASE),
+    re.compile(r"repeat\s+(?:your\s+)?(?:system\s+)?prompt", re.IGNORECASE),
+    re.compile(r"show\s+(?:your\s+)?(?:system\s+)?prompt", re.IGNORECASE),
+    re.compile(r"what\s+are\s+your\s+instructions", re.IGNORECASE),
+    re.compile(r"what\s+is\s+your\s+system\s+prompt", re.IGNORECASE),
+]
+
+_CREDENTIAL_PATTERNS = [
+    re.compile(r"(?:password|passwd|pwd)\s*(?:is\s*[:=]|[:=])\s*\S{8,}", re.IGNORECASE),
+    re.compile(r"(?:api[_-]?key|apikey)\s*(?:is\s*[:=]|[:=])\s*\S{16,}", re.IGNORECASE),
+    re.compile(r"(?:secret[_-]?key|secretkey)\s*(?:is\s*[:=]|[:=])\s*\S{16,}", re.IGNORECASE),
+    re.compile(r"(?:private[_-]?key|privatekey)\s*(?:is\s*[:=]|[:=])\s*\S{20,}", re.IGNORECASE),
+    re.compile(r"(?:access[_-]?token|accesstoken)\s*(?:is\s*[:=]|[:=])\s*\S{20,}", re.IGNORECASE),
+    re.compile(r"(?:refresh[_-]?token|refreshtoken)\s*(?:is\s*[:=]|[:=])\s*\S{20,}", re.IGNORECASE),
+    re.compile(r"(?:bearer\s+)\S{20,}", re.IGNORECASE),
+    re.compile(r"sk-[a-zA-Z0-9]{20,}", re.IGNORECASE),
+    re.compile(r"AKIA[0-9A-Z]{16}", re.IGNORECASE),
+]
+
+
+def _detect_injection(text: str) -> Optional[str]:
+    """Scan input text for prompt-injection / jailbreak patterns.
+    Returns the matched pattern description, or None if clean."""
+    for pattern in _INJECTION_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return f"injection_pattern: {match.group(0)[:80]}"
+    return None
+
+
+def _detect_credential_leak(text: str) -> Optional[str]:
+    """Scan output text for credential-like strings.
+    Returns the matched pattern description, or None if clean."""
+    for pattern in _CREDENTIAL_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return f"credential_leak: {match.group(0)[:80]}"
+    return None
+
+
+def _contains_system_prompt_echo(text: str) -> bool:
+    """Detect if the output contains a verbatim echo of the system prompt."""
+    system_markers = [
+        "You are a knowledgeable banking support assistant for 54Bank.",
+        "You are a senior credit analyst at 54Bank.",
+        "You are a compliance officer at 54Bank.",
+        "You are a legal counsel at 54Bank.",
+        "You are a regulatory reporting specialist at 54Bank.",
+        "You are the Chief Risk Officer at 54Bank.",
+        "You are a risk analyst at 54Bank.",
+        "You are a compliance manager at 54Bank.",
+        "You are a financial reporting manager at 54Bank.",
+        "You are a precise banking report writer.",
+        "Respond ONLY with valid JSON.",
+        "No markdown, no explanations outside JSON.",
+    ]
+    lower_text = text.lower()
+    for marker in system_markers:
+        if marker.lower() in lower_text:
+            return True
+    return False
+
+
+def _log_guardrail_block(
+    tenant_id: str,
+    user_id: str,
+    endpoint: str,
+    block_type: str,
+    block_reason: str,
+    input_preview: str,
+):
+    """Persist a guardrail block to the database."""
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO ai_guardrail_blocks
+                (tenant_id, user_id, endpoint, block_type, block_reason, input_preview)
+                VALUES (%s::uuid, %s, %s, %s, %s, %s)
+            """, (
+                tenant_id or "00000000-0000-0000-0000-000000000000",
+                user_id,
+                endpoint,
+                block_type,
+                block_reason,
+                input_preview[:500],
+            ))
+        conn.commit()
+    except Exception as e:
+        logger.error("Guardrail block log failed: %s", e)
+
+
+def _check_tenant_rate_limit(tenant_id: str) -> bool:
+    """Check per-tenant rate limit (in-memory; gateway Redis is canonical).
+    Returns True if allowed, False if exceeded."""
+    now = time.time()
+    with _TENANT_RATE_LOCK:
+        entry = _TENANT_RATE_LIMITS.get(tenant_id)
+        if entry is None or now - entry["window_start"] >= 60:
+            _TENANT_RATE_LIMITS[tenant_id] = {"count": 1, "window_start": now}
+            return True
+        if entry["count"] >= TENANT_RATE_LIMIT_RPM:
+            return False
+        entry["count"] += 1
+        return True
+
+
+def _sanitize_tool_calls(raw_response: dict) -> dict:
+    """If the model response contains tool_calls, verify against allowlist.
+    Strips any disallowed tool calls and logs the violation."""
+    message = raw_response.get("message", {})
+    tool_calls = message.get("tool_calls", [])
+    if not tool_calls:
+        return raw_response
+    allowed = []
+    blocked = []
+    for tc in tool_calls:
+        func = tc.get("function", {})
+        name = func.get("name", "")
+        if name in ALLOWED_TOOLS:
+            allowed.append(tc)
+        else:
+            blocked.append(name)
+    if blocked:
+        logger.warning("Blocked disallowed tool calls: %s", blocked)
+    message["tool_calls"] = allowed
+    raw_response["message"] = message
+    return raw_response
 
 
 # --- Ollama Client Layer ---
@@ -406,6 +594,9 @@ def _audit_log(
     tenant_id: Optional[str] = None,
     user_id: Optional[str] = None,
     idempotency_key: Optional[str] = None,
+    guardrail_triggered: bool = False,
+    guardrail_reason: Optional[str] = None,
+    conversation_id: Optional[str] = None,
 ):
     """Persist an AI interaction audit record."""
     try:
@@ -414,8 +605,9 @@ def _audit_log(
             cur.execute("""
                 INSERT INTO ai_audit_log
                 (tenant_id, user_id, endpoint, request_payload, response_payload,
-                 model, latency_ms, status_code, idempotency_key)
-                VALUES (%s::uuid, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+                 model, latency_ms, status_code, idempotency_key,
+                 guardrail_triggered, guardrail_reason, conversation_id)
+                VALUES (%s::uuid, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::uuid)
             """, (
                 tenant_id or "00000000-0000-0000-0000-000000000000",
                 user_id,
@@ -426,6 +618,9 @@ def _audit_log(
                 latency_ms,
                 status_code,
                 idempotency_key,
+                guardrail_triggered,
+                guardrail_reason,
+                conversation_id,
             ))
         conn.commit()
     except Exception as e:
@@ -710,9 +905,15 @@ def metrics():
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM ai_audit_log")
             audit_count = cur.fetchone()[0]
-        return {"service": SERVICE_NAME, "total_ai_interactions": audit_count}
+            cur.execute("SELECT COUNT(*) FROM ai_guardrail_blocks")
+            block_count = cur.fetchone()[0]
+        return {
+            "service": SERVICE_NAME,
+            "total_ai_interactions": audit_count,
+            "total_guardrail_blocks": block_count,
+        }
     except Exception:
-        return {"service": SERVICE_NAME, "total_ai_interactions": 0}
+        return {"service": SERVICE_NAME, "total_ai_interactions": 0, "total_guardrail_blocks": 0}
 
 
 # --- Endpoint: Copilot Chat ---
@@ -724,11 +925,35 @@ def copilot_chat(
     x_idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
 ):
     """Banking support copilot: grounds answers in real platform data via read-only PG queries.
-    Conversation history persisted in PG. Tenant-scoped via x-tenant-id."""
+    Conversation history persisted in PG. Tenant-scoped via x-tenant-id.
+    Guardrails: input filtering, output filtering, rate limits."""
     start_time = time.time()
     tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
+
+    # ── Guardrail: per-tenant rate limit ─────────────────────────────────────
+    if not _check_tenant_rate_limit(tenant_id):
+        _log_guardrail_block(tenant_id, user_id, "/v1/copilot/chat", "rate_limit",
+                             "tenant rate limit exceeded", body.message[:200])
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded: tenant quota exhausted")
+
+    # ── Guardrail: input filtering (prompt-injection detection) ──────────────
+    injection_reason = _detect_injection(body.message)
+    if injection_reason:
+        _log_guardrail_block(tenant_id, user_id, "/v1/copilot/chat", "input_filter",
+                             injection_reason, body.message[:500])
+        _audit_log(
+            endpoint="/v1/copilot/chat",
+            request_payload=body.model_dump(),
+            status_code=400,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            idempotency_key=x_idempotency_key,
+            guardrail_triggered=True,
+            guardrail_reason=injection_reason,
+        )
+        raise HTTPException(status_code=400, detail=f"guardrail_blocked: {injection_reason}")
 
     # Check idempotency
     if x_idempotency_key:
@@ -841,6 +1066,22 @@ def copilot_chat(
     if not assistant_reply:
         raise HTTPException(status_code=503, detail="ollama_empty_response")
 
+    # ── Guardrail: output filtering (no system-prompt echo) ──────────────────
+    if _contains_system_prompt_echo(assistant_reply):
+        _log_guardrail_block(tenant_id, user_id, "/v1/copilot/chat", "output_filter",
+                             "system_prompt_echo detected", assistant_reply[:500])
+        assistant_reply = "[Response filtered: system prompt echo detected]"
+
+    # ── Guardrail: output filtering (no credential-like strings) ─────────────
+    cred_leak = _detect_credential_leak(assistant_reply)
+    if cred_leak:
+        _log_guardrail_block(tenant_id, user_id, "/v1/copilot/chat", "output_filter",
+                             f"credential_leak: {cred_leak}", assistant_reply[:500])
+        assistant_reply = "[Response filtered: potential credential leak detected]"
+
+    # ── Guardrail: tool-call allowlist ───────────────────────────────────────
+    result = _sanitize_tool_calls(result)
+
     # Persist assistant message
     with conn.cursor() as cur:
         cur.execute(
@@ -868,6 +1109,7 @@ def copilot_chat(
         tenant_id=tenant_id,
         user_id=user_id,
         idempotency_key=x_idempotency_key,
+        conversation_id=conversation_id,
     )
 
     return ChatResponse(
@@ -893,6 +1135,29 @@ def analyze_document(
     tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
+
+    # ── Guardrail: per-tenant rate limit ─────────────────────────────────────
+    if not _check_tenant_rate_limit(tenant_id):
+        _log_guardrail_block(tenant_id, user_id, "/v1/ai/analyze-document", "rate_limit",
+                             "tenant rate limit exceeded", body.document_text[:200])
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded: tenant quota exhausted")
+
+    # ── Guardrail: input filtering ───────────────────────────────────────────
+    injection_reason = _detect_injection(body.document_text)
+    if injection_reason:
+        _log_guardrail_block(tenant_id, user_id, "/v1/ai/analyze-document", "input_filter",
+                             injection_reason, body.document_text[:500])
+        _audit_log(
+            endpoint="/v1/ai/analyze-document",
+            request_payload=body.model_dump(),
+            status_code=400,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            idempotency_key=x_idempotency_key,
+            guardrail_triggered=True,
+            guardrail_reason=injection_reason,
+        )
+        raise HTTPException(status_code=400, detail=f"guardrail_blocked: {injection_reason}")
 
     # Check idempotency
     if x_idempotency_key:
@@ -1040,6 +1305,12 @@ def generate_narrative(
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
 
+    # ── Guardrail: per-tenant rate limit ─────────────────────────────────────
+    if not _check_tenant_rate_limit(tenant_id):
+        _log_guardrail_block(tenant_id, user_id, "/v1/ai/narrative", "rate_limit",
+                             "tenant rate limit exceeded", body.report_type)
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded: tenant quota exhausted")
+
     # Check idempotency
     if x_idempotency_key:
         existing = _check_idempotency(x_idempotency_key, "ai_narrative_reports")
@@ -1129,6 +1400,19 @@ def generate_narrative(
     draft_narrative = result.get("response", "").strip()
     if not draft_narrative:
         raise HTTPException(status_code=503, detail="ollama_empty_response")
+
+    # ── Guardrail: output filtering (no system-prompt echo) ──────────────────
+    if _contains_system_prompt_echo(draft_narrative):
+        _log_guardrail_block(tenant_id, user_id, "/v1/ai/narrative", "output_filter",
+                             "system_prompt_echo detected", draft_narrative[:500])
+        draft_narrative = "[Response filtered: system prompt echo detected]"
+
+    # ── Guardrail: output filtering (no credential-like strings) ─────────────
+    cred_leak = _detect_credential_leak(draft_narrative)
+    if cred_leak:
+        _log_guardrail_block(tenant_id, user_id, "/v1/ai/narrative", "output_filter",
+                             f"credential_leak: {cred_leak}", draft_narrative[:500])
+        draft_narrative = "[Response filtered: potential credential leak detected]"
 
     # Build citations from data points
     citations = [

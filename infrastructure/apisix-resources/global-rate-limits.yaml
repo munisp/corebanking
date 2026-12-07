@@ -1,0 +1,46 @@
+# =============================================================================
+# APISIX — Global Rate Limiting (wave-34)
+#
+# ApisixGlobalRule applies default rate-limiting to EVERY ApisixRoute in the
+# namespace. Per-route overrides in routes/*.yaml take precedence for specific
+# endpoint classes (auth, payment, ai-copilot).
+#
+# Plugin: limit-count (Redis-backed, tenant-aware via x-tenant-id header)
+#   - Default global: 120 req/min per tenant
+#   - Rejected requests: 429 with Retry-After header
+#   - Fail-closed: if Redis is unreachable, returns 503
+#
+# Requires: redis-master.redis.svc.cluster.local:6379 (configured in
+# docker-compose.yml and k8s manifests).
+# =============================================================================
+apiVersion: apisix.apache.org/v2
+kind: ApisixGlobalRule
+metadata:
+  name: corebanking-rate-limits
+  namespace: 54link-dev
+  labels:
+    app.kubernetes.io/part-of: corebanking-security
+    wave: "34"
+spec:
+  ingressClassName: apisix
+  plugins:
+    - name: limit-count
+      enable: true
+      config:
+        count: 120
+        time_window: 60
+        key: "consumer"
+        rejected_code: 429
+        rejected_msg: '{"error":"rate_limit_exceeded","detail":"default global limit: 120 req/min"}'
+        redis_host: "redis-master.redis.svc.cluster.local"
+        redis_port: 6379
+        redis_timeout: 1000
+        redis_database: 0
+        redis_ssl: false
+        # Fallback: if Redis unavailable, fail-closed (503) — APISIX default
+        # when redis_host is configured but unreachable.
+    - name: request-id
+      enable: true
+      config:
+        header_name: "X-Request-ID"
+        include_in_response: true

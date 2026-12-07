@@ -1,4 +1,5 @@
-# auth-service
+# auth-service — STRICTEST rate limits (wave-34)
+# Authentication endpoints are the most sensitive attack surface.
 apiVersion: apisix.apache.org/v2
 kind: ApisixRoute
 metadata:
@@ -24,6 +25,20 @@ spec:
             regex_uri:
               - "^/auth(?:/system)?/(.*)"
               - "/$1"
+        # STRICT rate limiting for auth endpoints: 10 req/min per IP
+        - name: limit-count
+          enable: true
+          config:
+            count: 10
+            time_window: 60
+            key: "remote_addr"
+            rejected_code: 429
+            rejected_msg: '{"error":"rate_limit_exceeded","detail":"auth endpoint limit: 10 req/min per IP"}'
+            redis_host: "redis-master.redis.svc.cluster.local"
+            redis_port: 6379
+            redis_timeout: 1000
+            redis_database: 0
+            redis_ssl: false
         - name: 54link-access-plugin
           enable: true
           config:

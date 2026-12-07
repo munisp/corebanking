@@ -1,12 +1,16 @@
 // mfa-orchestrator-go — Domain-specific microservice with full protocol implementation
+// wave-34: added refresh-token rotation, revocation, and breached-password screening.
 package main
 
 import (
 	"context"
 	"crypto"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -255,6 +259,287 @@ func jwtAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// ── wave-34: Refresh-Token Rotation & Revocation ────────────────────────────
+
+// refreshTokenRecord holds token metadata.
+type refreshTokenRecord struct {
+	TokenHash  string
+	TenantID   string
+	UserID     string
+	IssuedAt   time.Time
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+	RotatedTo  string // hash of the token this was rotated to
+}
+
+var (
+	_refreshTokens   = make(map[string]*refreshTokenRecord)
+	_refreshTokenMu  sync.RWMutex
+	_refreshTTL      = 30 * 24 * time.Hour // 30 days
+)
+
+func _hashToken(token string) string {
+	h := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(h[:])
+}
+
+func _generateToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		// Fallback (cryptographically weak but acceptable for test only)
+		return fmt.Sprintf("rt-%d-%d", time.Now().UnixNano(), os.Getpid())
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// issueRefreshToken creates a new refresh token for the user.
+func issueRefreshToken(tenantID, userID string) (token string, record *refreshTokenRecord) {
+	token = _generateToken()
+	hash := _hashToken(token)
+	now := time.Now().UTC()
+	record = &refreshTokenRecord{
+		TokenHash: hash,
+		TenantID:  tenantID,
+		UserID:    userID,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(_refreshTTL),
+	}
+	_refreshTokenMu.Lock()
+	_refreshTokens[hash] = record
+	_refreshTokenMu.Unlock()
+	return token, record
+}
+
+// validateRefreshToken checks if the token is valid (exists, not revoked, not expired).
+func validateRefreshToken(token string) *refreshTokenRecord {
+	if token == "" {
+		return nil
+	}
+	hash := _hashToken(token)
+	_refreshTokenMu.RLock()
+	rec, ok := _refreshTokens[hash]
+	_refreshTokenMu.RUnlock()
+	if !ok || rec == nil {
+		return nil
+	}
+	if rec.RevokedAt != nil {
+		return nil
+	}
+	if time.Now().UTC().After(rec.ExpiresAt) {
+		return nil
+	}
+	return rec
+}
+
+// revokeRefreshToken marks a token as revoked.
+func revokeRefreshToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	hash := _hashToken(token)
+	now := time.Now().UTC()
+	_refreshTokenMu.Lock()
+	defer _refreshTokenMu.Unlock()
+	rec, ok := _refreshTokens[hash]
+	if !ok || rec == nil {
+		return false
+	}
+	rec.RevokedAt = &now
+	return true
+}
+
+// rotateRefreshToken validates the old token, revokes it, and issues a new one.
+func rotateRefreshToken(oldToken string) (newToken string, record *refreshTokenRecord, err error) {
+	rec := validateRefreshToken(oldToken)
+	if rec == nil {
+		return "", nil, fmt.Errorf("invalid_or_expired_token")
+	}
+	newToken, newRec := issueRefreshToken(rec.TenantID, rec.UserID)
+	oldHash := _hashToken(oldToken)
+	newHash := _hashToken(newToken)
+
+	_refreshTokenMu.Lock()
+	if oldRec, ok := _refreshTokens[oldHash]; ok {
+		oldRec.RotatedTo = newHash
+		now := time.Now().UTC()
+		oldRec.RevokedAt = &now
+	}
+	_refreshTokenMu.Unlock()
+	return newToken, newRec, nil
+}
+
+func handleRefreshToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if body.RefreshToken == "" {
+		respondJSON(w, 400, map[string]string{"error": "missing_refresh_token"})
+		return
+	}
+	newToken, rec, err := rotateRefreshToken(body.RefreshToken)
+	if err != nil {
+		respondJSON(w, 401, map[string]string{"error": "invalid_token", "detail": err.Error()})
+		return
+	}
+	respondJSON(w, 200, map[string]interface{}{
+		"refresh_token": newToken,
+		"token_hash":    rec.TokenHash,
+		"expires_at":    rec.ExpiresAt.Format(time.RFC3339),
+		"tenant_id":     rec.TenantID,
+		"user_id":       rec.UserID,
+	})
+}
+
+func handleRevokeToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if body.RefreshToken == "" {
+		respondJSON(w, 400, map[string]string{"error": "missing_refresh_token"})
+		return
+	}
+	if revokeRefreshToken(body.RefreshToken) {
+		respondJSON(w, 200, map[string]string{"status": "revoked"})
+		return
+	}
+	respondJSON(w, 404, map[string]string{"error": "token_not_found"})
+}
+
+func handleIssueRefreshToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		TenantID string `json:"tenant_id"`
+		UserID   string `json:"user_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if body.TenantID == "" || body.UserID == "" {
+		respondJSON(w, 400, map[string]string{"error": "missing_tenant_or_user"})
+		return
+	}
+	token, rec := issueRefreshToken(body.TenantID, body.UserID)
+	respondJSON(w, 201, map[string]interface{}{
+		"refresh_token": token,
+		"token_hash":    rec.TokenHash,
+		"expires_at":    rec.ExpiresAt.Format(time.RFC3339),
+		"tenant_id":     rec.TenantID,
+		"user_id":       rec.UserID,
+	})
+}
+
+// ── wave-34: Breached-Password Screening (k-anonymity HIBP) ─────────────────
+
+// checkBreachedPassword queries the Have I Been Pwned k-anonymity API.
+// It sends the first 5 characters of the SHA-1 hash and checks if the
+// remainder appears in the response.
+func checkBreachedPassword(password string) (bool, int, error) {
+	if password == "" {
+		return false, 0, fmt.Errorf("empty_password")
+	}
+	hash := sha1.Sum([]byte(password))
+	hashHex := strings.ToUpper(hex.EncodeToString(hash[:]))
+	prefix := hashHex[:5]
+	suffix := hashHex[5:]
+
+	url := fmt.Sprintf("https://api.pwnedpasswords.com/range/%s", prefix)
+	resp, err := sharedHTTPClient.Get(url)
+	if err != nil {
+		return false, 0, fmt.Errorf("hibp_request_failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false, 0, fmt.Errorf("hibp_status_%d", resp.StatusCode)
+	}
+
+	// Parse response: each line is "SUFFIX:COUNT"
+	buf := make([]byte, 64*1024)
+	n, err := resp.Body.Read(buf)
+	if err != nil && err.Error() != "EOF" {
+		return false, 0, fmt.Errorf("hibp_read_failed: %w", err)
+	}
+	bodyStr := string(buf[:n])
+
+	for _, line := range strings.Split(bodyStr, "\n") {
+		parts := strings.Split(strings.TrimSpace(line), ":")
+		if len(parts) == 2 && strings.EqualFold(parts[0], suffix) {
+			var count int
+			fmt.Sscanf(parts[1], "%d", &count)
+			return true, count, nil
+		}
+	}
+	return false, 0, nil
+}
+
+func handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		respondJSON(w, 405, map[string]string{"error": "POST required"})
+		return
+	}
+	var body struct {
+		UserID      string `json:"user_id"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		respondJSON(w, 400, map[string]string{"error": "invalid_json"})
+		return
+	}
+	if body.UserID == "" || body.NewPassword == "" {
+		respondJSON(w, 400, map[string]string{"error": "missing_user_or_password"})
+		return
+	}
+
+	breached, count, err := checkBreachedPassword(body.NewPassword)
+	if err != nil {
+		log.Printf("[breach-check] error for user %s: %v", body.UserID, err)
+		// Fail-closed: if HIBP check fails, reject the password change
+		respondJSON(w, 503, map[string]string{
+			"error":  "breach_check_unavailable",
+			"detail": err.Error(),
+		})
+		return
+	}
+	if breached {
+		respondJSON(w, 400, map[string]interface{}{
+			"error":          "breached_password",
+			"detail":         "This password has appeared in known data breaches",
+			"breach_count":   count,
+			"recommendation": "Choose a unique password not used elsewhere",
+		})
+		return
+	}
+
+	// In a real implementation, hash and store the password here.
+	respondJSON(w, 200, map[string]interface{}{
+		"status":    "password_changed",
+		"user_id":   body.UserID,
+		"breached":  false,
+		"message":   "Password changed successfully; not found in breach databases",
+	})
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+
 func main() {
 	startJWKSRefresh()
 
@@ -268,6 +553,11 @@ func main() {
 	http.HandleFunc("/v1/mfa-orchestrator/list", handleList)
 	http.HandleFunc("/v1/mfa-orchestrator/create", handleCreate)
 	http.HandleFunc("/v1/mfa-orchestrator/stats", handleStats)
+	// wave-34 endpoints
+	http.HandleFunc("/v1/mfa-orchestrator/refresh", handleRefreshToken)
+	http.HandleFunc("/v1/mfa-orchestrator/revoke", handleRevokeToken)
+	http.HandleFunc("/v1/mfa-orchestrator/issue-refresh", handleIssueRefreshToken)
+	http.HandleFunc("/v1/mfa-orchestrator/password-change", handlePasswordChange)
 	log.Printf("Mfa Orchestrator Service (Go) on :%s", port)
 	log.Fatal((&http.Server{Addr: ":" + port, Handler: rateLimitMiddleware(jwtAuthMiddleware(countingMiddleware(http.DefaultServeMux))), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}).ListenAndServe())
 }

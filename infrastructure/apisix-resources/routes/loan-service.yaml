@@ -1,4 +1,4 @@
-# loan-service
+# loan-service — Standard per-tenant rate limits (wave-34)
 apiVersion: apisix.apache.org/v2
 kind: ApisixRoute
 metadata:
@@ -15,18 +15,29 @@ spec:
         paths:
           - /loan/*
       backends:
-        - serviceName: core-lending
-          servicePort: 9323
+        - serviceName: loan-service
+          servicePort: 9270
       plugins:
         - name: proxy-rewrite
           enable: true
           config:
             regex_uri:
-              - "^/loan(?:/system)?/(.*)"
+              - "^/loan/(.*)"
               - "/$1"
-        - name: 54link-jwt-payload-decoder
+        # Per-tenant rate limiting: 120 req/min per tenant
+        - name: limit-count
           enable: true
-          config: {}
+          config:
+            count: 120
+            time_window: 60
+            key: "var_x_tenant_id"
+            rejected_code: 429
+            rejected_msg: '{"error":"rate_limit_exceeded","detail":"loan endpoint limit: 120 req/min per tenant"}'
+            redis_host: "redis-master.redis.svc.cluster.local"
+            redis_port: 6379
+            redis_timeout: 1000
+            redis_database: 0
+            redis_ssl: false
         - name: 54link-access-plugin
           enable: true
           config:

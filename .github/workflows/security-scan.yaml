@@ -108,3 +108,89 @@ jobs:
             echo "::error::${FAILED} Node service(s) have high/critical vulnerabilities"
             exit 1
           fi
+
+  # ── wave-34: Filesystem vulnerability scan (Trivy) ─────────────────────────
+  trivy-fs-scan:
+    name: Trivy Filesystem Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+      - name: Trivy filesystem scan (all services)
+        run: |
+          FAILED=0
+          for svc in services/*/; do
+            svc_name=$(basename "$svc")
+            echo "::group::trivy fs $svc_name"
+            if ! trivy fs --severity HIGH,CRITICAL --exit-code 1 "$svc"; then
+              FAILED=$((FAILED + 1))
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::error::${FAILED} service(s) have HIGH/CRITICAL filesystem vulnerabilities"
+            exit 1
+          fi
+
+  # ── wave-34: SBOM generation (syft) ────────────────────────────────────────
+  sbom-generation:
+    name: SBOM Generation (syft)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install syft
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+      - name: Generate SBOMs per service stack
+        run: |
+          mkdir -p sboms
+          # Go services
+          for gomod in $(find services -maxdepth 2 -name "go.mod"); do
+            svc=$(basename "$(dirname "$gomod")")
+            echo "::group::syft sbom $svc (go)"
+            syft "$gomod" -o spdx-json="sboms/${svc}-sbom.spdx.json" || true
+            echo "::endgroup::"
+          done
+          # Rust services
+          for cargotoml in $(find services -maxdepth 2 -name "Cargo.toml"); do
+            svc=$(basename "$(dirname "$cargotoml")")
+            echo "::group::syft sbom $svc (rust)"
+            syft "$cargotoml" -o spdx-json="sboms/${svc}-sbom.spdx.json" || true
+            echo "::endgroup::"
+          done
+          # Python services
+          for req in $(find services -maxdepth 2 -name "requirements.txt"); do
+            svc=$(basename "$(dirname "$req")")
+            echo "::group::syft sbom $svc (python)"
+            syft "$req" -o spdx-json="sboms/${svc}-sbom.spdx.json" || true
+            echo "::endgroup::"
+          done
+          # Node / TypeScript services
+          for pkg in $(find services uis -maxdepth 2 -name "package.json"); do
+            svc=$(basename "$(dirname "$pkg")")
+            echo "::group::syft sbom $svc (node)"
+            syft "$pkg" -o spdx-json="sboms/${svc}-sbom.spdx.json" || true
+            echo "::endgroup::"
+          done
+          echo "Generated $(ls sboms/*.json 2>/dev/null | wc -l) SBOM files"
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sboms
+          path: sboms/*.json
+
+  # ── wave-34: Secrets scan (gitleaks) ───────────────────────────────────────
+  gitleaks-scan:
+    name: Secrets Scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}

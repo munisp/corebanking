@@ -1,4 +1,4 @@
-# ai-copilot-py — AI Copilot Service
+# ai-copilot-py — AI Copilot Service with per-tenant rate limits (wave-34)
 apiVersion: apisix.apache.org/v2
 kind: ApisixRoute
 metadata:
@@ -24,6 +24,20 @@ spec:
             regex_uri:
               - "^/ai-copilot/(.*)"
               - "/$1"
+        # AI copilot per-tenant rate limiting: 30 req/min per tenant
+        - name: limit-count
+          enable: true
+          config:
+            count: 30
+            time_window: 60
+            key: "var_x_tenant_id"
+            rejected_code: 429
+            rejected_msg: '{"error":"rate_limit_exceeded","detail":"ai-copilot endpoint limit: 30 req/min per tenant"}'
+            redis_host: "redis-master.redis.svc.cluster.local"
+            redis_port: 6379
+            redis_timeout: 1000
+            redis_database: 0
+            redis_ssl: false
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}
