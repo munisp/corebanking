@@ -1651,3 +1651,28 @@ def post_param_file(body: dict, x_tenant_id: str = Header(..., alias="x-tenant-i
         raise HTTPException(status_code=503, detail=str(e))
     finally:
         cur.close()
+
+
+# W35: manual NFIU filing confirmation from the teller dashboard
+# (frontend: POST /ctr-reports/{id}/file -> /api/ctrs/{id}/file).
+@app.post("/api/ctrs/{ctr_id}/file")
+async def file_ctr_manually(
+    ctr_id: str,
+    tenant_id: str = Depends(require_tenant),
+):
+    """Mark a CTR as filed with the NFIU and stamp the filing time.
+
+    Returns 404 when the CTR does not exist for this tenant. Pool errors
+    propagate as fail-closed 503 via the global exception handler.
+    """
+    pool = await get_pool()
+    row = await pool.fetchrow(
+        """UPDATE nfiu_ctrs
+              SET status = 'filed', filed_at = NOW()
+            WHERE id = $1 AND tenant_id = $2
+        RETURNING id, status, filed_at""",
+        ctr_id, tenant_id,
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="CTR not found")
+    return dict(row)

@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /eod/*
+          - /eod-reports*
       backends:
         - serviceName: eod-processor-go
           servicePort: 8080
@@ -24,6 +25,10 @@ spec:
             regex_uri:
               - "^/eod/(.*)"
               - "/$1"
+              - "^/eod-reports/(.*)"
+              - "/v1/eod/runs/$1"
+              - "^/eod-reports$"
+              - "/v1/eod/runs"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /ctr/*
+          - /ctr-reports*
       backends:
         - serviceName: compliance-regulatory
           servicePort: 9262
@@ -24,6 +25,10 @@ spec:
             regex_uri:
               - "^/ctr/(.*)"
               - "/$1"
+              - "^/ctr-reports/(.*)"
+              - "/api/ctrs/$1"
+              - "^/ctr-reports$"
+              - "/api/ctrs"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

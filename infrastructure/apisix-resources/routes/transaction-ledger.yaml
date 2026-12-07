@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /ledger/*
+          - /transactions*
       backends:
         - serviceName: ledger-gl
           servicePort: 9477
@@ -24,6 +25,10 @@ spec:
             regex_uri:
               - "^/ledger(?:/system)?/(.*)"
               - "/$1"
+              - "^/transactions(/.*)$"
+              - "$1"
+              - "^/transactions$"
+              - "/"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

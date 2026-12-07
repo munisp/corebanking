@@ -15,6 +15,10 @@ spec:
         paths:
           - /agricultural/*
           - /agriculture/*
+          - /partners*
+          - /farms*
+          - /sensors*
+          - /commodity-listings*
       backends:
         - serviceName: agricultural-service
           servicePort: 8015
@@ -27,6 +31,14 @@ spec:
               - "/$1"
               - "^/agriculture/(.*)"
               - "/$1"
+              - "^/partners(.*)"
+              - "/api/v1/agriculture/partners$1"
+              - "^/farms(.*)"
+              - "/api/v1/agriculture/farms$1"
+              - "^/sensors(.*)"
+              - "/api/v1/agtech/sensors$1"
+              - "^/commodity-listings(.*)"
+              - "/api/v1/agriculture/commodity-listings$1"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

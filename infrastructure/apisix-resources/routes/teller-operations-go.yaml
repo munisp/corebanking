@@ -17,6 +17,7 @@ spec:
           - /tellers*
           - /tills*
           - /vaults*
+          - /transfers
       backends:
         - serviceName: workflow-operations
           servicePort: 9705
@@ -33,6 +34,8 @@ spec:
               - "/v1/tills$1"
               - "^/vaults(.*)"
               - "/v1/vaults$1"
+              - "^/transfers$"
+              - "/v1/transfers"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

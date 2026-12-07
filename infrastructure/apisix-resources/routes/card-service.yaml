@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /card/*
+          - /api/v1/cards/*
       backends:
         - serviceName: core-cards
           servicePort: 9293

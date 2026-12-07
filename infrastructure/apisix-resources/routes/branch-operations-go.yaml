@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /branch-operations/*
+          - /queue*
       backends:
         - serviceName: workflow-operations
           servicePort: 9675
@@ -24,6 +25,8 @@ spec:
             regex_uri:
               - "^/branch-operations/(.*)"
               - "/$1"
+              - "^/queue/(.*)"
+              - "/v1/queue/$1"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

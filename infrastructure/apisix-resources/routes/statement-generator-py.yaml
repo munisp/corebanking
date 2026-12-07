@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /statement-generator/*
+          - /statement-gen*
       backends:
         - serviceName: workflow-reporting
           servicePort: 9737
@@ -23,6 +24,8 @@ spec:
           config:
             regex_uri:
               - "^/statement-generator/(.*)"
+              - "/$1"
+              - "^/statement-gen/(.*)"
               - "/$1"
         - name: 54link-jwt-payload-decoder
           enable: true

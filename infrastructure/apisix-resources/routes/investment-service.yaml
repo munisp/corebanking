@@ -14,6 +14,7 @@ spec:
           - 54link-dev.upi.dev
         paths:
           - /investment/*
+          - /investments*
       backends:
         - serviceName: treasury-investments
           servicePort: 9654
@@ -24,6 +25,8 @@ spec:
             regex_uri:
               - "^/investment/v1/portfolios(.*)"
               - "/api/v1/portfolios$1"
+              - "^/investments(.*)"
+              - "/api/v1/investments$1"
         - name: 54link-jwt-payload-decoder
           enable: true
           config: {}

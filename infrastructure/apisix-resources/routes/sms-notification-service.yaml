@@ -16,7 +16,7 @@ spec:
           - /sms-notification/*
       backends:
         - serviceName: channels-messaging
-          servicePort: 9155
+          servicePort: 9151
       plugins:
         - name: proxy-rewrite
           enable: true
