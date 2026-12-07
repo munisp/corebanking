@@ -669,6 +669,55 @@ mod tests {
         let (suspend, _) = check_suspension_eligibility(45, 30, 200_000, 50_000);
         assert!(suspend);
     }
+
+    #[test]
+    fn test_validate_invoice_ok() {
+        let inv = BillingInvoice {
+            invoice_id: "INV-001".into(), tenant_id: "T1".into(), tenant_name: "Test".into(),
+            period: "2026-05".into(), tier_name: "starter".into(), base_fee_ngn: 500_000,
+            addon_fees_ngn: 100_000, overage_fees_ngn: 50_000, total_ngn: 650_000,
+            status: "draft".into(), due_date: "2026-06-01".into(), items: vec![],
+        };
+        let errs = validate_invoice(&inv);
+        assert!(errs.is_empty());
+    }
+
+    #[test]
+    fn test_validate_invoice_total_mismatch() {
+        let inv = BillingInvoice {
+            invoice_id: "INV-002".into(), tenant_id: "T1".into(), tenant_name: "Test".into(),
+            period: "2026-05".into(), tier_name: "starter".into(), base_fee_ngn: 500_000,
+            addon_fees_ngn: 100_000, overage_fees_ngn: 50_000, total_ngn: 600_000,
+            status: "draft".into(), due_date: "2026-06-01".into(), items: vec![],
+        };
+        let errs = validate_invoice(&inv);
+        assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn test_compute_tier_pricing_starter() {
+        assert_eq!(compute_tier_pricing("starter", 50, 10_000), 500_000);
+    }
+
+    #[test]
+    fn test_compute_tier_pricing_professional() {
+        assert_eq!(compute_tier_pricing("professional", 150, 10_000), 5_000_000 + 50 * 5_000);
+    }
+
+    #[test]
+    fn test_compute_tier_pricing_enterprise() {
+        assert_eq!(compute_tier_pricing("enterprise", 50, 1_500_000), 25_000_000 + 500_000);
+    }
+
+    #[test]
+    fn test_compute_tier_pricing_default() {
+        assert_eq!(compute_tier_pricing("unknown", 50, 10_000), 1_000_000);
+    }
+
+    #[test]
+    fn test_overage_charge_hard_cap() {
+        assert_eq!(compute_overage_charge(200_000, 50_000, 5, Some(100_000)), (100_000 - 50_000) as i64 * 5);
+    }
 }
 
 fn start_watchdog() { std::thread::spawn(|| { loop { std::thread::sleep(std::time::Duration::from_secs(30)); } }); }

@@ -958,6 +958,7 @@ func getKafkaProducer(brokers string) (sarama.SyncProducer, error) {
 }
 
 func initSchema() {
+	initIdempotencySchema()
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS service_configs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     config_key VARCHAR(128) NOT NULL,
@@ -1646,7 +1647,7 @@ func main() {
 	_ = tlsEnabled
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux))))),
+		Handler:           idempotencyMiddleware(rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux)))))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

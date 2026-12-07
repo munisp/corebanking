@@ -559,6 +559,7 @@ var db *sql.DB
 // (W12-C3P2B1). Idempotent; no-op when the service runs without a database
 // (documented degraded-memory mode).
 func ensureRecordsSchemaW12() {
+initIdempotencySchema()
 	if db == nil {
 		return
 	}
@@ -1061,6 +1062,7 @@ func getKafkaProducer(brokers string) (sarama.SyncProducer, error) {
 }
 
 func initSchema() {
+initIdempotencySchema()
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS service_configs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     config_key VARCHAR(128) NOT NULL,
@@ -1588,6 +1590,7 @@ func main() {
 	}
 	initDB()
 	ensureRecordsSchemaW12()
+	initIdempotencySchema()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/readyz", readyzHandler)
 
@@ -1614,7 +1617,7 @@ func main() {
 	_ = tlsEnabled
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux))))),
+		Handler:           idempotencyMiddleware(rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux)))))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

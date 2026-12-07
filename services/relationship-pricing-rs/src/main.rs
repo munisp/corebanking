@@ -237,7 +237,11 @@ async fn prom_metrics() -> HttpResponse {
     let r = _REQ_COUNT.load(AtomicOrdering::Relaxed);
     let e = _ERR_COUNT.load(AtomicOrdering::Relaxed);
     let body = format!(
-        "# TYPE requests_total counter\nrequests_total{{service=\"relationship-pricing-rs\"}} {}\n         # TYPE errors_total counter\nerrors_total{{service=\"relationship-pricing-rs\"}} {}\n", r, e);
+        "# TYPE requests_total counter
+requests_total{{service=\"relationship-pricing-rs\"}} {}
+         # TYPE errors_total counter
+errors_total{{service=\"relationship-pricing-rs\"}} {}
+", r, e);
     HttpResponse::Ok().content_type("text/plain").body(body)
 }
 
@@ -603,7 +607,13 @@ fn call_service_sync(url: &str, body: &str) -> Result<String, String> {
             stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).map_err(|e| format!("{}", e))?;
             stream.set_write_timeout(Some(std::time::Duration::from_secs(3))).map_err(|e| format!("{}", e))?;
             let host = host_port.split(':').next().unwrap_or("localhost");
-            let req = format!("POST /{} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", path, host, body.len(), body);
+            let req = format!("POST /{} HTTP/1.1
+Host: {}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}", path, host, body.len(), body);
             stream.write_all(req.as_bytes()).map_err(|e| format!("{}", e))?;
             let mut resp = String::new();
             stream.read_to_string(&mut resp).map_err(|e| format!("{}", e))?;
@@ -632,7 +642,9 @@ static RL_SCRIPT: std::sync::OnceLock<deadpool_redis::redis::Script> = std::sync
 
 const RL_WINDOW_MS: u64 = 1000;
 const RL_LIMIT: i64 = 100;
-const RL_LUA: &str = "local c = redis.call('INCR', KEYS[1])\nif c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end\nreturn c";
+const RL_LUA: &str = "local c = redis.call('INCR', KEYS[1])
+if c == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return c";
 
 fn rl_pool() -> Option<&'static deadpool_redis::Pool> {
     RL_POOL
@@ -988,11 +1000,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_relationship_value() { let r = relationship_value(100, 80); assert!(r >= 0.0); }
+    fn test_relationship_value_basic() {
+        let r = relationship_value(1_000_000.0, 500_000.0, 3, 24);
+        assert!(r > 0.0);
+    }
+
+    #[test]
+    fn test_tier_from_value_standard() {
+        assert_eq!(tier_from_value(50_000.0), "standard");
+    }
+
+    #[test]
+    fn test_tier_from_value_silver() {
+        assert_eq!(tier_from_value(1_500_000.0), "silver");
+    }
+
+    #[test]
+    fn test_tier_from_value_gold() {
+        assert_eq!(tier_from_value(5_000_000.0), "gold");
+    }
+
+    #[test]
+    fn test_tier_from_value_platinum() {
+        assert_eq!(tier_from_value(50_000_000.0), "platinum");
+    }
+
+    #[test]
+    fn test_discount_rate_standard() {
+        let r = discount_rate("standard");
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn test_discount_rate_silver() {
+        let r = discount_rate("silver");
+        assert_eq!(r, 15.0);
+    }
+
+    #[test]
+    fn test_discount_rate_gold() {
+        let r = discount_rate("gold");
+        assert_eq!(r, 30.0);
+    }
+
+    #[test]
+    fn test_discount_rate_platinum() {
+        let r = discount_rate("platinum");
+        assert_eq!(r, 50.0);
+    }
+
+    #[test]
+    fn test_discount_rate_unknown() {
+        let r = discount_rate("unknown");
+        assert_eq!(r, 0.0);
+    }
+
     #[test]
     fn test_circuit_breaker_opens() {
         for _ in 0..5 { cb_record_failure(); }
         assert!(!cb_allow());
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        assert!(cb_allow());
     }
 
     #[test]
@@ -1003,7 +1075,6 @@ mod tests {
         assert_eq!(degradation_mode(), "degraded");
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
@@ -1014,7 +1085,7 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
         .bind(&status)
@@ -1030,14 +1101,14 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -1047,13 +1118,13 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: 
     if let Err(resp) = permify_check(&req, "service_config", &id, "delete").await { return resp; }
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
         .bind(&id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id});
@@ -1062,11 +1133,11 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>, req: 
         .bind(&id)
         .bind(&payload)
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
 }
@@ -1093,7 +1164,7 @@ async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>
     let id = Uuid::new_v4().to_string();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     let result = sqlx::query("INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)")
         .bind(&id)
@@ -1111,14 +1182,14 @@ async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Created().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -1136,6 +1207,6 @@ async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: act
             "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
         })),
         Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "not found"})),
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }

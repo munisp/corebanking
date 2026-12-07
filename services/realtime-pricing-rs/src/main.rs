@@ -222,6 +222,38 @@ fn claims_tenant(req: &actix_web::HttpRequest) -> Option<String> {
         .map(String::from)
 }
 
+
+// Pure pricing functions for unit testing
+fn compute_spread(bid: f64, ask: f64) -> f64 {
+    if bid <= 0.0 || ask <= 0.0 { return 0.0; }
+    ask - bid
+}
+
+fn apply_slippage(price: f64, slippage_pct: f64) -> f64 {
+    if price <= 0.0 { return 0.0; }
+    let adjustment = price * slippage_pct.abs() / 100.0;
+    if slippage_pct >= 0.0 {
+        price + adjustment
+    } else {
+        price - adjustment
+    }
+}
+
+fn realtime_rate(base_rate: f64, volatility: f64, direction: &str) -> f64 {
+    if base_rate <= 0.0 { return 0.0; }
+    let adj = base_rate * volatility / 100.0;
+    match direction {
+        "buy" => base_rate + adj,
+        "sell" => base_rate - adj,
+        _ => base_rate,
+    }
+}
+
+fn commission_amount(notional: f64, commission_bps: f64) -> i64 {
+    if notional <= 0.0 || commission_bps <= 0.0 { return 0; }
+    ((notional * commission_bps / 10_000.0) * 100.0).round() as i64
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port:u16=env::var("PORT").unwrap_or_else(|_|"8343".into()).parse().unwrap_or(8343);
@@ -256,7 +288,7 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
         .bind(&status)
@@ -272,14 +304,14 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -287,13 +319,13 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
     let id = path.into_inner();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
         .bind(&id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id});
@@ -302,11 +334,68 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
         .bind(&id)
         .bind(&payload)
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_spread() {
+        assert_eq!(compute_spread(100.0, 102.0), 2.0);
+    }
+
+    #[test]
+    fn test_compute_spread_invalid() {
+        assert_eq!(compute_spread(0.0, 100.0), 0.0);
+        assert_eq!(compute_spread(100.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn test_apply_slippage_positive() {
+        let r = apply_slippage(100.0, 0.5);
+        assert_eq!(r, 100.5);
+    }
+
+    #[test]
+    fn test_apply_slippage_negative() {
+        let r = apply_slippage(100.0, -0.5);
+        assert_eq!(r, 99.5);
+    }
+
+    #[test]
+    fn test_realtime_rate_buy() {
+        let r = realtime_rate(500.0, 2.0, "buy");
+        assert_eq!(r, 510.0);
+    }
+
+    #[test]
+    fn test_realtime_rate_sell() {
+        let r = realtime_rate(500.0, 2.0, "sell");
+        assert_eq!(r, 490.0);
+    }
+
+    #[test]
+    fn test_realtime_rate_unknown_direction() {
+        let r = realtime_rate(500.0, 2.0, "hold");
+        assert_eq!(r, 500.0);
+    }
+
+    #[test]
+    fn test_commission_amount() {
+        assert_eq!(commission_amount(1_000_000.0, 10.0), 100_000);
+    }
+
+    #[test]
+    fn test_commission_amount_zero() {
+        assert_eq!(commission_amount(0.0, 10.0), 0);
+        assert_eq!(commission_amount(1_000_000.0, 0.0), 0);
+    }
 }

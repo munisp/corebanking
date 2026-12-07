@@ -1026,11 +1026,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compute_fee() { let r = compute_fee(10000.0); assert!(r >= 0.0); }
+    fn test_compute_fee_transfer_tier1_small() {
+        let r = compute_fee(1000.0, "transfer_fee", "tier1");
+        assert_eq!(r, 10.0);
+    }
+
+    #[test]
+    fn test_compute_fee_transfer_tier1_medium() {
+        let r = compute_fee(25000.0, "transfer_fee", "tier1");
+        assert_eq!(r, 25.0);
+    }
+
+    #[test]
+    fn test_compute_fee_transfer_tier1_large() {
+        let r = compute_fee(100000.0, "transfer_fee", "tier1");
+        assert_eq!(r, 50.0);
+    }
+
+    #[test]
+    fn test_compute_fee_premium_free() {
+        let r = compute_fee(500000.0, "transfer_fee", "premium");
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn test_compute_fee_maintenance_flat() {
+        let r = compute_fee(0.0, "maintenance_fee", "tier1");
+        assert_eq!(r, 100.0);
+    }
+
+    #[test]
+    fn test_compute_fee_sms_alert() {
+        let r = compute_fee(0.0, "sms_alert", "any");
+        assert_eq!(r, 4.0);
+    }
+
+    #[test]
+    fn test_compute_fee_card_annual_tier1() {
+        let r = compute_fee(0.0, "card_annual", "tier1");
+        assert_eq!(r, 1000.0);
+    }
+
+    #[test]
+    fn test_compute_fee_card_annual_premium() {
+        let r = compute_fee(0.0, "card_annual", "premium");
+        assert_eq!(r, 5000.0);
+    }
+
+    #[test]
+    fn test_compute_fee_unknown_zero() {
+        let r = compute_fee(1000.0, "unknown_fee", "unknown_tier");
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn test_total_charges_with_vat() {
+        let fees = vec![100.0, 50.0, 25.0];
+        let (subtotal, vat, total) = total_charges(&fees, 7.5);
+        assert_eq!(subtotal, 175.0);
+        assert_eq!(vat, 13.125);
+        assert_eq!(total, 188.125);
+    }
+
+    #[test]
+    fn test_total_charges_zero_fees() {
+        let fees: Vec<f64> = vec![];
+        let (subtotal, vat, total) = total_charges(&fees, 7.5);
+        assert_eq!(subtotal, 0.0);
+        assert_eq!(vat, 0.0);
+        assert_eq!(total, 0.0);
+    }
+
     #[test]
     fn test_circuit_breaker_opens() {
         for _ in 0..5 { cb_record_failure(); }
         assert!(!cb_allow());
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        cb_record_success();
+        assert!(cb_allow());
     }
 
     #[test]
@@ -1041,7 +1117,6 @@ mod tests {
         assert_eq!(degradation_mode(), "degraded");
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>) -> HttpResponse {
@@ -1050,7 +1125,7 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
 
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
         .bind(&status)
@@ -1066,14 +1141,14 @@ async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body:
                 .bind(&id)
                 .bind(&payload)
                 .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
                 }
             if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
             }
             HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
+        Err(e) => HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}))
     }
 }
 
@@ -1081,13 +1156,13 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
     let id = path.into_inner();
     let mut tx = match data.db.begin().await {
         Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+        Err(e) => { return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()})); }
     };
     if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
         .bind(&id)
         .execute(&mut *tx)
         .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
 
     let payload = serde_json::json!({"id": &id});
@@ -1096,11 +1171,11 @@ async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> Ht
         .bind(&id)
         .bind(&payload)
         .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
         }
 
     if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error": e.to_string()}));
     }
     HttpResponse::NoContent().finish()
 }
