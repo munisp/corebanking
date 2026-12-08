@@ -67,7 +67,28 @@ var (
 
 // permifyAuthzCheck performs a real Permify permissions/check call with a 30s
 // decision cache in front of it.
+
+// permifySanitizeID maps characters outside Permify's entity-id alphabet
+// ([a-zA-Z0-9_-@.:+]) to ":". Unsanitized ids — the "scope:<path>" fallback
+// contains "/" — make Permify answer 400, which the fail-closed path turns
+// into a 502 for every legitimate caller (W37).
+func permifySanitizeID(s string) string {
+	m := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '_', r == '-', r == '@', r == '.', r == ':', r == '+':
+			return r
+		}
+		return ':'
+	}, s)
+	if len(m) > 128 {
+		m = m[:128]
+	}
+	return m
+}
+
 func permifyAuthzCheck(tenantID, userID, entityType, entityID, permission string) (bool, error) {
+	entityID = permifySanitizeID(entityID) // W37
 	key := tenantID + "|" + userID + "|" + entityType + "|" + entityID + "|" + permission
 	now := time.Now()
 	permifyAuthzDecisionCacheMu.RLock()
@@ -164,33 +185,26 @@ func permifyAuthzEntityID(r *http.Request) string {
 // in the "jwt_claims" request context. The tenant falls back to the fleet
 // default tenant only when neither source carries one.
 func permifyAuthzSubject(r *http.Request) (tenantID, userID string, ok bool) {
-	userID = r.Header.Get("X-User-Id")
-	tenantID = r.Header.Get("X-Tenant-ID")
+	// W37: identity and tenant come ONLY from the verified JWT claims the
+	// wave-11 middleware stores in the request context. The X-User-Id header
+	// was never stamped by middleware — trusting it let any caller impersonate
+	// any user — and the PERMIFY_DEFAULT_TENANT/"bpmgd" fallback authorized
+	// claim-less tokens against the wrong tenant. Both are removed.
 	if claims, cok := r.Context().Value("jwt_claims").(map[string]interface{}); cok {
-		if userID == "" {
-			for _, k := range []string{"sub", "user_id", "userId", "preferred_username", "email"} {
-				if v, sok := claims[k].(string); sok && v != "" {
-					userID = v
-					break
-				}
+		for _, k := range []string{"sub", "user_id", "userId", "preferred_username", "email"} {
+			if v, sok := claims[k].(string); sok && v != "" {
+				userID = v
+				break
 			}
 		}
-		if tenantID == "" {
-			for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
-				if v, sok := claims[k].(string); sok && v != "" {
-					tenantID = v
-					break
-				}
+		for _, k := range []string{"tenant_id", "tenantId", "tenant"} {
+			if v, sok := claims[k].(string); sok && v != "" {
+				tenantID = v
+				break
 			}
 		}
 	}
-	if tenantID == "" {
-		tenantID = os.Getenv("PERMIFY_DEFAULT_TENANT")
-	}
-	if tenantID == "" {
-		tenantID = "bpmgd"
-	}
-	if userID == "" {
+	if tenantID == "" || userID == "" {
 		return "", "", false
 	}
 	return tenantID, userID, true

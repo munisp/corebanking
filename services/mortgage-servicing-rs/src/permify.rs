@@ -36,6 +36,17 @@ fn client() -> &'static reqwest::Client {
 
 /// Real Permify permissions/check call with a 30s decision cache in front of
 /// it. Errors are never cached, keeping callers fail-closed.
+
+/// W37: map characters outside Permify's entity-id alphabet to ':'. The
+/// "scope:<path>" fallback contains '/', which Permify rejects with 400 and
+/// the fail-closed path turns into a 503 for every legitimate caller.
+fn sanitize_entity_id(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "_-@.:+".contains(c) { c } else { ':' })
+        .take(128)
+        .collect()
+}
+
 pub async fn permify_check(
     tenant_id: &str,
     user_id: &str,
@@ -43,6 +54,7 @@ pub async fn permify_check(
     entity_id: &str,
     permission: &str,
 ) -> Result<bool, String> {
+    let entity_id = &sanitize_entity_id(entity_id); // W37
     let key = format!("{}|{}|{}|{}|{}", tenant_id, user_id, entity_type, entity_id, permission);
     {
         let cache = DECISION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));

@@ -16,6 +16,16 @@ import threading
 import time
 import urllib.request
 
+import re as _re
+
+# W37: Permify rejects entity ids outside [a-zA-Z0-9_-@.:+] with HTTP 400,
+# which the fail-closed path turns into a 502 for every legitimate caller.
+_PERMIFY_ID_SAFE_RE = _re.compile(r"[^a-zA-Z0-9_\-@.:+]")
+
+
+def _sanitize_entity_id(value):
+    return _PERMIFY_ID_SAFE_RE.sub(":", str(value))[:128]
+
 logger = logging.getLogger(__name__)
 
 PERMIFY_URL = (os.getenv("PERMIFY_URL") or os.getenv("PERMIFY_ENDPOINT")
@@ -41,6 +51,7 @@ def check_permission(tenant_id, entity_type, entity_id, permission, subject_id):
     Returns True/False for completed decisions; raises
     PermifyUnavailableError on transport/HTTP failure (never cached).
     """
+    entity_id = _sanitize_entity_id(entity_id)  # W37
     tenant_id = tenant_id or DEFAULT_TENANT
     entity_id = str(entity_id or "")
     key = (tenant_id, entity_type, entity_id, permission, subject_id)
@@ -89,16 +100,15 @@ def require_permify(entity_type, permission):
         user_id = (
             claims.get("sub")
             or claims.get("keycloak_id")
-            or request.headers.get("x-keycloak-id")
         )
         tenant_id = (
             claims.get("tenant_id")
             or claims.get("tenant")
-            or request.headers.get("x-tenant-id")
-            or DEFAULT_TENANT
         )
         if not user_id:
             raise HTTPException(status_code=403, detail="missing authenticated subject")
+        if not tenant_id:
+            raise HTTPException(status_code=403, detail="missing tenant claim")  # W37
         entity_id = ""
         for value in request.path_params.values():
             entity_id = str(value)
