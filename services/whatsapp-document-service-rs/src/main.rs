@@ -443,7 +443,7 @@ async fn check_jwt(req: &actix_web::HttpRequest) -> Result<(), HttpResponse> {
 // --- Route-layer JWT guard (R3-NEW-1): wraps routes whose handlers are registered but not defined in this file ---
 async fn jwt_route_guard(
     req: actix_web::dev::ServiceRequest,
-    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody + 'static>,
 ) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
     if let Err(resp) = check_jwt(req.request()).await {
         return Ok(req.into_response(resp));
@@ -837,7 +837,7 @@ async fn main() -> std::io::Result<()> {
             .route("/healthz", web::get().to(health))
             .route("/readyz", web::get().to(readyz))
             .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
-            .route("/metrics", web::get().to(metrics))
+            .route("/metrics", web::get().to(prom_metrics))
             .route("/api/v1/service_configs", web::get().to(list_records))
             .service(web::resource("/api/v1/service_configs").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::post().to(create_record)))
             .service(web::resource("/api/v1/service_configs/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
@@ -891,6 +891,63 @@ mod tests {
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+}
+
+async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "notification", "create").await { return resp; } // W12-B5P1DF
+    // W37d: tenant scoping is mandatory on write paths; reject tenant-less
+    // requests instead of inserting an unscoped config row.
+    let tenant_id = match body.tenant_id.clone() {
+        Some(t) if !t.is_empty() => t,
+        _ => return HttpResponse::BadRequest().json(serde_json::json!({"error":"tenant_id required"})),
+    };
+    let extra = serde_json::to_value(&body.extra).unwrap_or_else(|_| serde_json::json!({}));
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+    };
+    let row = sqlx::query("INSERT INTO service_configs (config_key, config_value, tenant_id) VALUES ($1, $2, $3::uuid) RETURNING id")
+        .bind(extra.get("config_key").and_then(|v| v.as_str()).unwrap_or("default"))
+        .bind(&extra)
+        .bind(&tenant_id)
+        .fetch_one(&mut *tx)
+        .await;
+    let id = match row {
+        Ok(r) => r.get::<String, _>(0),
+        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+    };
+    let payload = serde_json::json!({"id": &id, "action": "created"});
+    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+        .bind("service_configs.created")
+        .bind(&id)
+        .bind(&payload)
+        .execute(&mut *tx).await {
+            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        }
+    if let Err(e) = tx.commit().await {
+        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+    }
+    HttpResponse::Created().json(serde_json::json!({"id": &id, "status": "created"}))
+}
+
+async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "notification", "view").await { return resp; } // W12-B5P1DF
+    let id = path.into_inner();
+    match sqlx::query("SELECT id::text, config_key, config_value, is_active FROM service_configs WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_optional(&data.db)
+        .await {
+        Ok(Some(r)) => HttpResponse::Ok().json(serde_json::json!({
+            "id": r.get::<String, _>(0),
+            "config_key": r.get::<String, _>(1),
+            "config_value": r.get::<serde_json::Value, _>(2),
+            "is_active": r.get::<bool, _>(3),
+        })),
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "not found"})),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    }
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {

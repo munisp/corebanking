@@ -158,43 +158,49 @@ async fn list_records(req: actix_web::HttpRequest, state: web::Data<AppState>, q
     let page: usize = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
     let limit: usize = query.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
     let offset = (page - 1) * limit;
-    if let Some(ref client) = state.db_client {
-        match client.query(
-            "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-            &[&"ussd_transaction_engine_rs", &(limit as i64), &(offset as i64)]
-        ).await {
-            Ok(rows) => {
-                let items: Vec<serde_json::Value> = rows.iter().map(|r| {
-                    json!({
-                        "id": r.get::<_, String>(0),
-                        "service": r.get::<_, String>(1),
-                        "type": r.get::<_, String>(2),
-                        "status": r.get::<_, String>(3),
-                        "data": r.get::<_, String>(4),
-                    })
-                }).collect();
-                let total: i64 = client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"ussd_transaction_engine_rs"]).await.map(|r| r.get(0)).unwrap_or(0);
-                return HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}));
-            }
-            Err(e) => { eprintln!("DB query failed: {} — fallback to in-memory", e); }
+    match sqlx::query(
+        "SELECT id, service, type, status, data, created_at FROM service_records WHERE service = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+    )
+    .bind("ussd_transaction_engine_rs")
+    .bind(limit as i64)
+    .bind(offset as i64)
+    .fetch_all(&state.db)
+    .await {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows.iter().map(|r| {
+                json!({
+                    "id": r.get::<String, _>(0),
+                    "service": r.get::<String, _>(1),
+                    "type": r.get::<String, _>(2),
+                    "status": r.get::<String, _>(3),
+                    "data": r.get::<serde_json::Value, _>(4),
+                })
+            }).collect();
+            let total: i64 = sqlx::query("SELECT COUNT(*) FROM service_records WHERE service = $1")
+                .bind("ussd_transaction_engine_rs")
+                .fetch_one(&state.db).await.map(|r| r.get::<i64, _>(0)).unwrap_or(0);
+            HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "database"}))
+        }
+        Err(e) => {
+            eprintln!("DB query failed: {}", e);
+            HttpResponse::ServiceUnavailable().json(json!({"error": "database unavailable"}))
         }
     }
-    let records = state.records.lock().unwrap();
-    let total = records.len();
-    let items: Vec<&serde_json::Value> = records.iter().skip(offset).take(limit).collect();
-    HttpResponse::Ok().json(json!({"items": items, "total": total, "page": page, "limit": limit, "source": "in-memory"}))
 }
 
+
 async fn stats(state: web::Data<AppState>) -> HttpResponse {
-    if let Some(ref client) = state.db_client {
-        if let Ok(row) = client.query_one("SELECT COUNT(*) FROM service_records WHERE service = $1", &[&"ussd_transaction_engine_rs"]).await {
+    match sqlx::query("SELECT COUNT(*) FROM service_records WHERE service = $1")
+        .bind("ussd_transaction_engine_rs")
+        .fetch_one(&state.db).await {
+        Ok(row) => {
             let total: i64 = row.get(0);
-            return HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}));
+            HttpResponse::Ok().json(json!({"total": total, "service": env!("CARGO_PKG_NAME"), "source": "database"}))
         }
+        Err(_) => HttpResponse::Ok().json(json!({"total": 0, "service": env!("CARGO_PKG_NAME"), "source": "unavailable"})),
     }
-    let records = state.records.lock().unwrap();
-    HttpResponse::Ok().json(json!({"total": records.len(), "service": env!("CARGO_PKG_NAME"), "source": "in-memory"}))
 }
+
 
 
 // --- Production Hardening: readyz / livez / metrics ---
@@ -442,7 +448,7 @@ async fn check_jwt(req: &actix_web::HttpRequest) -> Result<(), HttpResponse> {
 // --- Route-layer JWT guard (R3-NEW-1): wraps routes whose handlers are registered but not defined in this file ---
 async fn jwt_route_guard(
     req: actix_web::dev::ServiceRequest,
-    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody + 'static>,
 ) -> Result<actix_web::dev::ServiceResponse<actix_web::body::BoxBody>, actix_web::Error> {
     if let Err(resp) = check_jwt(req.request()).await {
         return Ok(req.into_response(resp));
@@ -491,50 +497,47 @@ static W11_AUDIT_BUF: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<(S
 static W11_FLUSH_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 async fn db_persist(state: &web::Data<AppState>, endpoint: &str, data: &serde_json::Value) {
-    if let Some(ref client) = state.db_client {
-        let buf = W11_AUDIT_BUF.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
-        let id = format!("{}_{}_{}", "ussd_transaction_engine_rs", endpoint, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        let svc_name = String::from("ussd-transaction-engine-rs");
-        let status = String::from("active");
-        let data_str = serde_json::to_string(data).unwrap_or_default();
-        if !W11_FLUSH_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let client = client.clone();
-            let buf = buf.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-                loop {
-                    tick.tick().await;
-                    let rows: Vec<(String, String, String, String, String)> = {
-                        let mut b = buf.lock().unwrap();
-                        if b.is_empty() { continue; }
-                        std::mem::take(&mut *b)
-                    };
-                    for (id, svc, ep, st, d) in rows {
-                        let _ = client.execute(
-                            "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                            &[&id, &svc, &ep, &st, &d],
-                        ).await;
-                    }
-                }
-            });
-        }
-        let mut b = buf.lock().unwrap();
-        b.push((id, svc_name, endpoint.to_string(), status, data_str));
-        if b.len() >= 100 {
-            let rows = std::mem::take(&mut *b);
-            drop(b);
-            let client = client.clone();
-            tokio::spawn(async move {
+    let buf = W11_AUDIT_BUF.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let id = format!("{}_{}_{}", "ussd_transaction_engine_rs", endpoint, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let svc_name = String::from("ussd-transaction-engine-rs");
+    let status = String::from("active");
+    let data_str = serde_json::to_string(data).unwrap_or_default();
+    if !W11_FLUSH_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let pool = state.db.clone();
+        let buf = buf.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                let rows: Vec<(String, String, String, String, String)> = {
+                    let mut b = buf.lock().unwrap();
+                    if b.is_empty() { continue; }
+                    std::mem::take(&mut *b)
+                };
                 for (id, svc, ep, st, d) in rows {
-                    let _ = client.execute(
-                        "INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)",
-                        &[&id, &svc, &ep, &st, &d],
-                    ).await;
+                    let _ = sqlx::query("INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)")
+                        .bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d)
+                        .execute(&pool).await;
                 }
-            });
-        }
+            }
+        });
+    }
+    let mut b = buf.lock().unwrap();
+    b.push((id, svc_name, endpoint.to_string(), status, data_str));
+    if b.len() >= 100 {
+        let rows = std::mem::take(&mut *b);
+        drop(b);
+        let pool = state.db.clone();
+        tokio::spawn(async move {
+            for (id, svc, ep, st, d) in rows {
+                let _ = sqlx::query("INSERT INTO service_records (id, service, type, status, data) VALUES ($1, $2, $3, $4, $5)")
+                    .bind(&id).bind(&svc).bind(&ep).bind(&st).bind(&d)
+                    .execute(&pool).await;
+            }
+        });
     }
 }
+
 
 
 
@@ -807,6 +810,33 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
+    let port: u16 = env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8141);
+    // Wave-11: shared sqlx pool (max 25) replaces the single tokio_postgres::Client.
+    let db: sqlx::PgPool = match std::env::var("DATABASE_URL") {
+        Ok(url) => match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(25)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_lazy(&url)
+        {
+            Ok(p) => { println!("ussd-transaction-engine-rs: Postgres pool configured (max 25)"); p }
+            Err(e) => {
+                eprintln!("[ussd-transaction-engine-rs] invalid DATABASE_URL: {} — DB endpoints will fail", e);
+                sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                    .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
+            }
+        },
+        Err(_) => {
+            eprintln!("[ussd-transaction-engine-rs] DATABASE_URL not set — DB endpoints will fail");
+            sqlx::postgres::PgPoolOptions::new().max_connections(1)
+                .connect_lazy("postgres://127.0.0.1:5432/postgres").expect("static fallback URL parses")
+        }
+    };
+    {
+        let schema_pool = db.clone();
+        tokio::spawn(async move { init_schema(&schema_pool).await; });
+    }
+    let state = web::Data::new(AppState { db: db.clone() });
+
 HttpServer::new(move || {
         App::new()
                 .wrap(
@@ -854,7 +884,7 @@ HttpServer::new(move || {
             .route("/healthz", web::get().to(health))
             .route("/readyz", web::get().to(readyz))
             .route("/livez", web::get().to(|| async { HttpResponse::Ok().json(serde_json::json!({"status": "alive"})) }))
-            .route("/metrics", web::get().to(metrics))
+            .route("/metrics", web::get().to(prom_metrics))
             .route("/api/v1/transactions", web::get().to(list_records))
             .service(web::resource("/api/v1/transactions").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::post().to(create_record)))
             .service(web::resource("/api/v1/transactions/{id}").wrap(actix_web::middleware::from_fn(jwt_route_guard)).route(web::get().to(get_record)))
@@ -909,6 +939,63 @@ mod tests {
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+}
+
+async fn create_record(data: web::Data<AppState>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "notification", "create").await { return resp; } // W12-B5P1DF
+    // W37d: tenant scoping is mandatory on write paths; reject tenant-less
+    // requests instead of inserting an unscoped config row.
+    let tenant_id = match body.tenant_id.clone() {
+        Some(t) if !t.is_empty() => t,
+        _ => return HttpResponse::BadRequest().json(serde_json::json!({"error":"tenant_id required"})),
+    };
+    let extra = serde_json::to_value(&body.extra).unwrap_or_else(|_| serde_json::json!({}));
+    let mut tx = match data.db.begin().await {
+        Ok(t) => t,
+        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+    };
+    let row = sqlx::query("INSERT INTO service_configs (config_key, config_value, tenant_id) VALUES ($1, $2, $3::uuid) RETURNING id")
+        .bind(extra.get("config_key").and_then(|v| v.as_str()).unwrap_or("default"))
+        .bind(&extra)
+        .bind(&tenant_id)
+        .fetch_one(&mut *tx)
+        .await;
+    let id = match row {
+        Ok(r) => r.get::<String, _>(0),
+        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
+    };
+    let payload = serde_json::json!({"id": &id, "action": "created"});
+    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
+        .bind("service_configs.created")
+        .bind(&id)
+        .bind(&payload)
+        .execute(&mut *tx).await {
+            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+        }
+    if let Err(e) = tx.commit().await {
+        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
+    }
+    HttpResponse::Created().json(serde_json::json!({"id": &id, "status": "created"}))
+}
+
+async fn get_record(data: web::Data<AppState>, path: web::Path<String>, req: actix_web::HttpRequest) -> HttpResponse {
+    if let Err(resp) = check_jwt(&req).await { return resp; }
+    if let Err(resp) = permify::require_permify(&req, "notification", "view").await { return resp; } // W12-B5P1DF
+    let id = path.into_inner();
+    match sqlx::query("SELECT id::text, config_key, config_value, is_active FROM service_configs WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_optional(&data.db)
+        .await {
+        Ok(Some(r)) => HttpResponse::Ok().json(serde_json::json!({
+            "id": r.get::<String, _>(0),
+            "config_key": r.get::<String, _>(1),
+            "config_value": r.get::<serde_json::Value, _>(2),
+            "is_active": r.get::<bool, _>(3),
+        })),
+        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({"error": "not found"})),
+        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    }
 }
 
 async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>, req: actix_web::HttpRequest) -> HttpResponse {

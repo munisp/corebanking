@@ -3,14 +3,13 @@ use tokio_postgres;
 use actix_web::dev::Service;
 use actix_web::{web, App, HttpServer, HttpResponse, middleware};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgPoolOptions, Row};
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 // tigerbeetle-multicurrency-rs — TigerBeetle multi-currency support
 
 struct AppState {
-    records: Mutex<Vec<serde_json::Value>>,
+    records: std::sync::Mutex<Vec<serde_json::Value>>,
     db_url: Option<String>,
     db_client: Option<std::sync::Arc<tokio_postgres::Client>>,
 }
@@ -666,7 +665,7 @@ async fn main() -> std::io::Result<()> {
         }
     } else { None };
     let state = web::Data::new(AppState {
-        records: Mutex::new(Vec::new()),
+        records: std::sync::Mutex::new(Vec::new()),
         db_url: std::env::var("DATABASE_URL").ok(),
         db_client,
     });
@@ -763,67 +762,6 @@ mod tests {
         DB_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-}
-
-async fn update_record(data: web::Data<AppState>, path: web::Path<String>, body: web::Json<CreateRequest>) -> HttpResponse {
-    let id = path.into_inner();
-    let status = body.status.clone().unwrap_or_else(|| "updated".to_string());
-
-    let mut tx = match data.db.begin().await {
-        Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
-    };
-    let result = sqlx::query("UPDATE service_configs SET status = $1, updated_at = NOW() WHERE id = $2::uuid")
-        .bind(&status)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await;
-
-    match result {
-        Ok(_) => {
-            let payload = serde_json::json!({"id": &id, "status": &status});
-            if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-                .bind("service_configs.updated")
-                .bind(&id)
-                .bind(&payload)
-                .execute(&mut *tx).await {
-                    return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-                }
-            if let Err(e) = tx.commit().await {
-                return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-            }
-            HttpResponse::Ok().json(serde_json::json!({"id": &id, "status": &status}))
-        }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
-    }
-}
-
-async fn delete_record(data: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
-    let id = path.into_inner();
-    let mut tx = match data.db.begin().await {
-        Ok(t) => t,
-        Err(e) => { return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})); }
-    };
-    if let Err(e) = sqlx::query("UPDATE service_configs SET status = 'deleted', updated_at = NOW() WHERE id = $1::uuid")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-    }
-
-    let payload = serde_json::json!({"id": &id});
-    if let Err(e) = sqlx::query("INSERT INTO outbox (event_type, aggregate_id, payload) VALUES ($1, $2, $3)")
-        .bind("service_configs.deleted")
-        .bind(&id)
-        .bind(&payload)
-        .execute(&mut *tx).await {
-            return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-        }
-
-    if let Err(e) = tx.commit().await {
-        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
-    }
-    HttpResponse::NoContent().finish()
 }
 
 // Wave-12 B5-P1-D-F: Permify authorization guard module.
