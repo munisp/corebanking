@@ -369,7 +369,7 @@ import inspect as _jwt_inspect
 from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddleware
 from starlette.responses import JSONResponse as _JWTJSONResponse
 
-_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
+_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez"})  # W37c: /metrics removed — see JWTAuthMiddleware.dispatch
 
 
 def _jwt_set_scope_header(scope, name, value):
@@ -384,6 +384,13 @@ class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.method == "OPTIONS" or request.url.path in _JWT_EXEMPT_PATHS:
             return await call_next(request)
+        # W37c (V10): /metrics is no longer anonymous. A dedicated METRICS_TOKEN
+        # scraper credential is accepted; anything else falls through to full
+        # JWT verification below.
+        if request.url.path == "/metrics":
+            _mtok = os.environ.get("METRICS_TOKEN", "")
+            if _mtok and request.headers.get("authorization", "") == f"Bearer {_mtok}":
+                return await call_next(request)
         try:
             if _jwt_inspect.iscoroutinefunction(validate_jwt):
                 claims, err = await validate_jwt(request.headers)

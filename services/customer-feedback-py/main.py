@@ -216,7 +216,7 @@ from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddlewa
 from starlette.responses import JSONResponse as _JWTJSONResponse
 
 # Probe endpoints are exempt; everything else requires a verifiable Bearer JWT.
-_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
+_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez"})  # W37c: /metrics removed — see JWTAuthMiddleware.dispatch
 
 
 def _jwt_set_scope_header(scope, name, value):
@@ -245,6 +245,13 @@ class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.method == "OPTIONS" or request.url.path in _JWT_EXEMPT_PATHS:
             return await call_next(request)
+        # W37c (V10): /metrics is no longer anonymous. A dedicated METRICS_TOKEN
+        # scraper credential is accepted; anything else falls through to full
+        # JWT verification below.
+        if request.url.path == "/metrics":
+            _mtok = os.environ.get("METRICS_TOKEN", "")
+            if _mtok and request.headers.get("authorization", "") == f"Bearer {_mtok}":
+                return await call_next(request)
         try:
             if _jwt_inspect.iscoroutinefunction(validate_jwt):
                 claims, err = await validate_jwt(request.headers)
@@ -322,15 +329,17 @@ def metrics():
 
 @app.get("/api/v1/customers", dependencies=[Depends(require_permify("customer_profile", "view"))])
 def list_records(x_tenant_id: Optional[str] = Header(None)):
+    # W37c: tenant is mandatory (JWT-verified header) — never an
+    # unfiltered cross-tenant read.
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        if x_tenant_id:
-            cur.execute(
-                "SELECT id, status, created_at FROM customers WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
-                (x_tenant_id,)
-            )
-        else:
-            cur.execute("SELECT id, status, created_at FROM customers ORDER BY created_at DESC LIMIT 50")
+        cur.execute(
+            "SELECT id, status, created_at FROM customers WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
+
+            (x_tenant_id,)
+        )
         rows = cur.fetchall()
 
     records = [
@@ -342,7 +351,9 @@ def list_records(x_tenant_id: Optional[str] = Header(None)):
 
 @app.post("/api/v1/customers", status_code=201, dependencies=[Depends(require_permify("customer_profile", "create"))])
 def create_record(body: CreateRequest, x_tenant_id: Optional[str] = Header(None)):
-    tenant_id = body.tenant_id or x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: body.tenant_id must never override the verified tenant; no default tenant
     status = body.status or "active"
     record_id = str(uuid.uuid4())
 

@@ -378,7 +378,7 @@ def _log_guardrail_block(
                 (tenant_id, user_id, endpoint, block_type, block_reason, input_preview)
                 VALUES (%s::uuid, %s, %s, %s, %s, %s)
             """, (
-                tenant_id or "00000000-0000-0000-0000-000000000000",
+                tenant_id,  # W37c: handlers 400 on missing tenant, so this is always set
                 user_id,
                 endpoint,
                 block_type,
@@ -609,7 +609,7 @@ def _audit_log(
                  guardrail_triggered, guardrail_reason, conversation_id)
                 VALUES (%s::uuid, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::uuid)
             """, (
-                tenant_id or "00000000-0000-0000-0000-000000000000",
+                tenant_id,  # W37c: handlers 400 on missing tenant, so this is always set
                 user_id,
                 endpoint,
                 json.dumps(request_payload or {}),
@@ -774,7 +774,7 @@ import inspect as _jwt_inspect
 from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddleware
 from starlette.responses import JSONResponse as _JWTJSONResponse
 
-_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
+_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez"})  # W37c: /metrics removed — see JWTAuthMiddleware.dispatch
 
 
 def _jwt_set_scope_header(scope, name, value):
@@ -789,6 +789,13 @@ class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.method == "OPTIONS" or request.url.path in _JWT_EXEMPT_PATHS:
             return await call_next(request)
+        # W37c (V10): /metrics is no longer anonymous. A dedicated METRICS_TOKEN
+        # scraper credential is accepted; anything else falls through to full
+        # JWT verification below.
+        if request.url.path == "/metrics":
+            _mtok = os.environ.get("METRICS_TOKEN", "")
+            if _mtok and request.headers.get("authorization", "") == f"Bearer {_mtok}":
+                return await call_next(request)
         try:
             if _jwt_inspect.iscoroutinefunction(validate_jwt):
                 claims, err = await validate_jwt(request.headers)
@@ -928,7 +935,9 @@ def copilot_chat(
     Conversation history persisted in PG. Tenant-scoped via x-tenant-id.
     Guardrails: input filtering, output filtering, rate limits."""
     start_time = time.time()
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: no default tenant
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
 
@@ -1132,7 +1141,9 @@ def analyze_document(
     """Analyze banking documents from multiple expert perspectives.
     Structured JSON output persisted in PG."""
     start_time = time.time()
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: no default tenant
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
 
@@ -1301,7 +1312,9 @@ def generate_narrative(
     """Generate draft narrative for regulatory/board reports from real numeric data pulled from PG.
     Output must cite the data points used; never invent figures."""
     start_time = time.time()
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: no default tenant
     claims = getattr(request.state, "jwt_claims", {}) or {}
     user_id = claims.get("sub") or claims.get("keycloak_id") or "anonymous"
 
@@ -1476,7 +1489,9 @@ def list_conversations(
     limit: int = 50,
 ):
     """List copilot conversations for the tenant."""
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: no default tenant
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
@@ -1500,7 +1515,9 @@ def get_conversation_messages(
     x_tenant_id: Optional[str] = Header(None),
 ):
     """Get messages for a conversation."""
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: no default tenant
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(

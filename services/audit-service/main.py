@@ -184,7 +184,7 @@ from starlette.middleware.base import BaseHTTPMiddleware as _JWTBaseHTTPMiddlewa
 from starlette.responses import JSONResponse as _JWTJSONResponse
 
 # Probe endpoints are exempt; everything else requires a verifiable Bearer JWT.
-_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez", "/metrics"})
+_JWT_EXEMPT_PATHS = frozenset({"/health", "/healthz", "/ready", "/readyz", "/livez"})  # W37c: /metrics removed — see JWTAuthMiddleware.dispatch
 
 # AU-01 (F15-1): service-to-service audit ingestion credential. Senders present
 # the shared secret as the X-Audit-Ingest-Token header; the value is injected
@@ -234,6 +234,13 @@ class JWTAuthMiddleware(_JWTBaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.method == "OPTIONS" or request.url.path in _JWT_EXEMPT_PATHS:
             return await call_next(request)
+        # W37c (V10): /metrics is no longer anonymous. A dedicated METRICS_TOKEN
+        # scraper credential is accepted; anything else falls through to full
+        # JWT verification below.
+        if request.url.path == "/metrics":
+            _mtok = os.environ.get("METRICS_TOKEN", "")
+            if _mtok and request.headers.get("authorization", "") == f"Bearer {_mtok}":
+                return await call_next(request)
         is_ingest = (
             request.method == "POST"
             and request.url.path.rstrip("/") == "/audits"

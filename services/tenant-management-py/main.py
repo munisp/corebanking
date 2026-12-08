@@ -428,15 +428,15 @@ def metrics():
 
 @app.get("/api/v1/service_configs", dependencies=[Depends(require_permify("service_config", "view"))])
 def list_records(x_tenant_id: Optional[str] = Header(None)):
+    # W37c: tenant is mandatory — never an unfiltered cross-tenant read.
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        if x_tenant_id:
-            cur.execute(
-                "SELECT id, status, created_at FROM service_configs WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
-                (x_tenant_id,)
-            )
-        else:
-            cur.execute("SELECT id, status, created_at FROM service_configs ORDER BY created_at DESC LIMIT 50")
+        cur.execute(
+            "SELECT id, status, created_at FROM service_configs WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
+            (x_tenant_id,)
+        )
         rows = cur.fetchall()
 
     records = [
@@ -448,7 +448,9 @@ def list_records(x_tenant_id: Optional[str] = Header(None)):
 
 @app.post("/api/v1/service_configs", status_code=201, dependencies=[Depends(require_permify("service_config", "create"))])
 def create_record(body: CreateRequest, x_tenant_id: Optional[str] = Header(None)):
-    tenant_id = body.tenant_id or x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37c: body.tenant_id must never override the verified tenant; no default tenant
     status = body.status or "active"
     record_id = str(uuid.uuid4())
 
@@ -635,7 +637,7 @@ def w35i_get_tenant_by_domain(domain: str):
 
 @app.put("/system/metering/event", status_code=201, dependencies=[Depends(require_permify("metering", "create"))])
 def w35i_record_metering_event(body: MeteringEventRequest, x_tenant_id: Optional[str] = Header(None)):
-    tenant_id = body.tenant_id or x_tenant_id
+    tenant_id = x_tenant_id  # W37c: verified header only
     if not tenant_id:
         raise HTTPException(status_code=400, detail="x-tenant-id header is required")
     if body.quantity is not None and body.quantity < 0:
