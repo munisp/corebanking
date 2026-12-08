@@ -10,6 +10,7 @@ import os
 import json
 import uuid
 import logging
+import threading  # W37: moved to top (was imported at ~line 461, after first use at line 63)
 from contextlib import asynccontextmanager
 import psycopg2
 import psycopg2.extras
@@ -165,9 +166,20 @@ def init_schema():
         )""")
 
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_tenant ON service_configs(tenant_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(status)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_status ON service_configs(is_active)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_service_configs_created ON service_configs(created_at DESC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox(published, created_at) WHERE NOT published")
+        cur.execute("""CREATE TABLE IF NOT EXISTS document_files (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id VARCHAR(64) NOT NULL,
+            document_type VARCHAR(64) NOT NULL,
+            filename VARCHAR(255),
+            content_type VARCHAR(128),
+            content BYTEA,
+            storage_key VARCHAR(512),
+            sha256 VARCHAR(64),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")  # W37: DDL moved here from the upload handler so reads never 503 on a fresh DB
     conn.commit()
     logger.info("Schema initialized")
 
@@ -298,15 +310,17 @@ def metrics():
 
 @app.get("/api/v1/service_configs", dependencies=[Depends(require_permify("service_config", "view"))])
 def list_records(x_tenant_id: Optional[str] = Header(None)):
+    # W37: tenant is mandatory — the JWT middleware overwrites x-tenant-id with
+    # the verified claim; no header means no verified tenant, so 400 (never an
+    # unfiltered cross-tenant read).
+    if not x_tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        if x_tenant_id:
-            cur.execute(
-                "SELECT id, status, created_at FROM service_configs WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
-                (x_tenant_id,)
-            )
-        else:
-            cur.execute("SELECT id, status, created_at FROM service_configs ORDER BY created_at DESC LIMIT 50")
+        cur.execute(
+            "SELECT id, status, created_at FROM service_configs WHERE tenant_id = %s::uuid ORDER BY created_at DESC LIMIT 50",
+            (x_tenant_id,)
+        )
         rows = cur.fetchall()
 
     records = [
@@ -318,7 +332,11 @@ def list_records(x_tenant_id: Optional[str] = Header(None)):
 
 @app.post("/api/v1/service_configs", status_code=201, dependencies=[Depends(require_permify("service_config", "create"))])
 def create_record(body: CreateRequest, x_tenant_id: Optional[str] = Header(None)):
-    tenant_id = body.tenant_id or x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    # W37: tenant comes ONLY from the JWT-verified header; a caller-supplied
+    # body.tenant_id must never redirect the write into another tenant.
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")
     status = body.status or "active"
     record_id = str(uuid.uuid4())
 
@@ -458,7 +476,6 @@ import socket as _grpc_socket
 import struct as _grpc_struct
 import threading as _grpc_threading
 import time
-import threading
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 import sys
@@ -888,7 +905,9 @@ def upload_document(
     x_tenant_id: Optional[str] = Header(None),
 ):
     """Upload a document (metadata-only; file content stored externally)."""
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37: no default tenant
     document_id = str(uuid.uuid4())
     conn = get_db()
     with conn.cursor() as cur:
@@ -919,7 +938,9 @@ def upload_document(
 @app.get("/api/v1/documents/{document_id}/download", dependencies=[Depends(require_permify("document", "view"))])
 def download_document(document_id: str, x_tenant_id: Optional[str] = Header(None)):
     """Get document download metadata."""
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37
     conn = get_db()
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
@@ -941,7 +962,9 @@ def download_document(document_id: str, x_tenant_id: Optional[str] = Header(None
 @app.post("/api/v1/documents/{document_id}/archive", dependencies=[Depends(require_permify("document", "update"))])
 def archive_document(document_id: str, x_tenant_id: Optional[str] = Header(None)):
     """Archive a document."""
-    tenant_id = x_tenant_id or "00000000-0000-0000-0000-000000000000"
+    tenant_id = x_tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="x-tenant-id header required")  # W37
     conn = get_db()
     with conn.cursor() as cur:
         cur.execute(

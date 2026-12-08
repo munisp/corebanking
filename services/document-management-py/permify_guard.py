@@ -15,6 +15,9 @@ import os
 import threading
 import time
 import urllib.request
+import re as _re
+
+_PERMIFY_ID_SAFE_RE = _re.compile(r"[^a-zA-Z0-9_\-@.:+]")
 
 logger = logging.getLogger(__name__)
 
@@ -86,25 +89,28 @@ def require_permify(entity_type, permission):
 
     def dependency(request: Request):
         claims = getattr(request.state, "jwt_claims", None) or {}
-        user_id = (
-            claims.get("sub")
-            or claims.get("keycloak_id")
-            or request.headers.get("x-keycloak-id")
-        )
-        tenant_id = (
-            claims.get("tenant_id")
-            or claims.get("tenant")
-            or request.headers.get("x-tenant-id")
-            or DEFAULT_TENANT
-        )
+        # W37: identity and tenant come ONLY from the JWT-verified claims. The
+        # JWT middleware strips identity headers when the corresponding claim is
+        # absent, so any header fallback here would trust caller-supplied input
+        # (identity spoofing) — and a default tenant would authorize against the
+        # wrong Permify tenant.
+        user_id = claims.get("sub") or claims.get("keycloak_id")
+        tenant_id = claims.get("tenant_id") or claims.get("tenant")
         if not user_id:
             raise HTTPException(status_code=403, detail="missing authenticated subject")
+        if not tenant_id:
+            raise HTTPException(status_code=403, detail="missing tenant claim")
         entity_id = ""
         for value in request.path_params.values():
             entity_id = str(value)
             break
         if not entity_id:
             entity_id = "scope:" + request.url.path.lstrip("/")
+        # W37: Permify rejects ids outside [a-zA-Z0-9_\-@.:+] (400), which the
+        # fail-closed path would turn into a 502 — denying every legitimate user
+        # of collection routes (whose "scope:<path>" id contains "/") and letting
+        # exotic path-param ids DoS themselves. Map disallowed chars to ":".
+        entity_id = _PERMIFY_ID_SAFE_RE.sub(":", entity_id)[:128]
         try:
             allowed = check_permission(
                 tenant_id, entity_type, entity_id, permission, user_id
