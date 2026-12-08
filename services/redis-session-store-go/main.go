@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"bytes"
 	"context"
 	_ "github.com/lib/pq"
@@ -17,9 +18,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"crypto"
@@ -750,16 +749,7 @@ func initDB() {
 		return
 	}
 
-	switch r.Method {
-	case "GET":
-		getRecord(w, r, id)
-	case "PUT", "PATCH":
-		updateRecord(w, r, id)
-	case "DELETE":
-		deleteRecord(w, r, id)
-	default:
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-	}
+	ensureRecordsSchemaW12()
 }
 
 func listRecords(w http.ResponseWriter, r *http.Request) {

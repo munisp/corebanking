@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"sync"
+	"database/sql"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -275,7 +278,7 @@ func handleCreate(w http.ResponseWriter, r *http.Request) {
 	if _upstreamURL == "" {
 		_upstreamURL = "http://localhost:8202"
 	}
-	_result, _err := callService("POST", _upstreamURL+"/v1/score", nil)
+	_result, _err := callServiceWithRetry("POST", _upstreamURL+"/v1/score", nil)
 	if _err != nil {
 		log.Printf("credit-facility-go: credit_check failed: %v", _err)
 	} else {
@@ -610,23 +613,7 @@ func initDB() {
 		db = nil
 		return
 	}
-	jwtCache.mu.Lock()
-	defer jwtCache.mu.Unlock()
-	for _, k := range jwks.Keys {
-		nBytes, _ := base64.RawURLEncoding.DecodeString(k.N)
-		eBytes, _ := base64.RawURLEncoding.DecodeString(k.E)
-		if len(eBytes) == 0 {
-			continue
-		}
-		var eInt int
-		for _, b := range eBytes {
-			eInt = eInt<<8 | int(b)
-		}
-		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: eInt}
-		jwtCache.keys[k.Kid] = pub
-	}
-	jwtCache.updated = time.Now()
-	log.Printf("[middleware] JWKS refreshed: %d keys", len(jwtCache.keys))
+	ensureRecordsSchemaW12()
 }
 
 // ── MIDDLEWARE: JWT Validation (JWKS / RS256) — fail-closed ────────────────
@@ -868,44 +855,11 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 				break
 			}
 		}
-		// Verify signature (RS256)
-		signingInput := parts[0] + "." + parts[1]
-		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-		if err != nil {
-			http.Error(w, `{"error":"invalid signature encoding"}`, http.StatusUnauthorized)
+				if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		hash := sha256.Sum256([]byte(signingInput))
-		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, hash[:], sigBytes); err != nil {
-			http.Error(w, `{"error":"invalid signature"}`, http.StatusUnauthorized)
-			return
-		}
-		// Decode claims
-		claimsBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
-		var claims map[string]interface{}
-		json.Unmarshal(claimsBytes, &claims)
-		// Check expiry
-		exp, ok := claims["exp"].(float64)
-		if !ok {
-			http.Error(w, `{"error":"token missing exp claim"}`, http.StatusUnauthorized)
-			return
-		}
-		if time.Now().Unix() >= int64(exp) {
-			http.Error(w, `{"error":"token expired"}`, http.StatusUnauthorized)
-			return
-		}
-		// Pass claims in context
-		// Tenant identity comes ONLY from verified JWT claims (fail-closed):
-		// overwrite any caller-supplied tenant header and reject tokens that
-		// carry no tenant claim before any query runs.
-		tenant := tenantFromClaims(claims)
-		if tenant == "" {
-			http.Error(w, `{"error":"forbidden: token has no tenant claim"}`, http.StatusForbidden)
-			return
-		}
-		r.Header.Set("X-Tenant-ID", tenant)
-		ctx := context.WithValue(r.Context(), "jwt_claims", claims)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -1627,7 +1581,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           rateLimitMiddleware(securityHeadersMiddleware(jwtAuthMiddleware(traceMiddleware(countingMiddleware(mux))))),
+		Handler:           rateLimitMiddleware(securityHeadersMiddleware(jwtMiddleware(jwtRealmURL(), countingMiddleware(mux)))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

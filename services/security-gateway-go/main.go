@@ -5,6 +5,11 @@
 package main
 
 import (
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"math/big"
 	"context"
 	"database/sql"
 	"github.com/IBM/sarama"

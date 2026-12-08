@@ -15,14 +15,7 @@ import (
 
 // sharedHTTPClient is a process-wide pooled HTTP client for outbound calls
 // (replaces per-call &http.Client{} construction).
-var sharedHTTPClient = &http.Client{
-	Timeout: 10 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 25,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
+// sharedHTTPClient is defined in main.go (W37d: duplicate declaration removed).
 
 var (
 	auditSvcURL      = os.Getenv("AUDIT_SVC_URL")

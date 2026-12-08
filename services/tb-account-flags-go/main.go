@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"context"
 	"crypto"
 	"crypto/rsa"
@@ -58,6 +59,21 @@ const (
 	FlagImported                   = 1 << 4
 	FlagClosed                     = 1 << 5
 )
+
+const (
+	tbLedgerNGN uint32 = 1 // matches account-service TB provisioning (ledger=1, code=1)
+	tbCode      uint16 = 1
+)
+
+// parseTBAccountID converts a decimal account-id string to a TigerBeetle Uint128
+// (W37d: replaces the nonexistent tbclient.NewUint128/LedgerNGN/CodeAsset API).
+func parseTBAccountID(s string) (tbclient.Uint128, error) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return tbclient.Uint128{}, err
+	}
+	return tbclient.ToUint128(n), nil
+}
 
 var (
 	db         *sql.DB
@@ -171,12 +187,21 @@ func setFlagHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Apply flag to TigerBeetle account
 	if tbClient != nil {
-		acctID := tbclient.NewUint128()
+		acctID, idErr := parseTBAccountID(req.AccountID)
+		if idErr != nil {
+			http.Error(w, `{"error":"invalid account_id"}`, 400)
+			return
+		}
 		acct := tbclient.Account{
 			ID:     acctID,
-			Ledger: tbclient.LedgerNGN,
-			Code:   tbclient.CodeAsset,
-			Flags:  tbclient.AccountFlags(flagValue),
+			Ledger: tbLedgerNGN,
+			Code:   tbCode,
+			Flags: tbclient.AccountFlags{
+				DebitsMustNotExceedCredits:  flagValue&FlagDebitsMustNotExceedCredits != 0,
+				CreditsMustNotExceedDebits:  flagValue&FlagCreditsMustNotExceedDebits != 0,
+				History:                     flagValue&FlagHistory != 0,
+				Closed:                      flagValue&FlagClosed != 0,
+			}.ToUint16(),
 		}
 		results, err := tbClient.CreateAccounts(context.Background(), []tbclient.Account{acct})
 		if err != nil {

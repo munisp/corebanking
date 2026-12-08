@@ -5,6 +5,11 @@
 package main
 
 import (
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"math/big"
 	"context"
 	"github.com/IBM/sarama"
 	_ "github.com/lib/pq"
