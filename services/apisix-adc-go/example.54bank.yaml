@@ -1,0 +1,41 @@
+version: "1"
+# 54Bank gateway route plane — GitOps source of truth for low-cardinality
+# APISIX config. Apply with: apisix-adc sync -f this-file.yaml --prune
+# Consumers/API keys are NOT here — they flow through gateway-sync-go (W38).
+services:
+  - id: account-opening-svc
+    desc: Account opening core API
+    upstream:
+      type: roundrobin
+      nodes:
+        "account-opening-go:8080": 1
+      timeout: {connect: 2, send: 5, read: 30}
+    plugins:
+      prometheus: {}
+  - id: payments-svc
+    desc: Payments initiation core API
+    upstream:
+      type: roundrobin
+      nodes:
+        "payments-go:8080": 1
+      timeout: {connect: 2, send: 5, read: 30}
+    plugins:
+      prometheus: {}
+routes:
+  - id: account-opening
+    desc: Account opening endpoints (tenant-scoped, JWT required)
+    uri: /v1/accounts/*
+    methods: [GET, POST]
+    service_id: account-opening-svc
+    plugins:
+      jwt-auth: {}
+      limit-count: {count: 600, time_window: 60, rejected_code: 429, key: consumer_name}
+  - id: payments-initiate
+    desc: Payment initiation (idempotent money path)
+    uri: /v1/payments/*
+    methods: [GET, POST]
+    service_id: payments-svc
+    plugins:
+      jwt-auth: {}
+      limit-count: {count: 300, time_window: 60, rejected_code: 429, key: consumer_name}
+      request-id: {include_in_response: true}
