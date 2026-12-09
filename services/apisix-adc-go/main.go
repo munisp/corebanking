@@ -106,6 +106,9 @@ var allowedPlugins = map[string]bool{
 	"cors": true, "proxy-rewrite": true, "response-rewrite": true,
 	"prometheus": true, "gzip": true, "request-id": true,
 	"fault-injection": true, "grpc-transcode": false, // not used by 54Bank
+	// W40 open banking plane (per API7 open-banking guide): consent-bound
+	// OAuth at the edge, OBIE-style schema validation, compliance audit logs.
+	"openid-connect": true, "request-validation": true, "http-logger": true,
 }
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_\-@.:+]{1,128}$`)

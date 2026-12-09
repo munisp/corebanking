@@ -61,6 +61,10 @@ func TestLintPluginAllowlist(t *testing.T) {
 	c := validCfg()
 	c.Routes[0].Plugins["grpc-transcode"] = map[string]interface{}{}
 	c.Routes[0].Plugins["evil-plugin"] = map[string]interface{}{}
+	// W40 plugins must be allowed
+	c.Routes[0].Plugins["openid-connect"] = map[string]interface{}{}
+	c.Routes[0].Plugins["request-validation"] = map[string]interface{}{}
+	c.Routes[0].Plugins["http-logger"] = map[string]interface{}{}
 	errs := lint(c)
 	joined := ""
 	for _, e := range errs {

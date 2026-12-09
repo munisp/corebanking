@@ -1,0 +1,120 @@
+version: "1"
+# 54Bank open banking (TPP-facing) route plane — W40.
+# Patterns applied from API7's open banking integration guide, adapted for
+# Nigeria: NGN currency, NUBAN account identifiers (NIBSS), Keycloak as the
+# OIDC provider. Secrets are env: references (resolved at sync time, never in
+# git — the ADC equivalent of the article's $secret://vault pattern).
+#
+# Apply: apisix-adc sync -f this-file.yaml
+# (no --prune: the consumer plane belongs to gateway-sync-go, W38)
+services:
+  - id: open-banking-gateway-svc
+    desc: TPP-facing open banking facade (open-banking-gateway-go)
+    upstream:
+      type: roundrobin
+      scheme: https
+      nodes:
+        "open-banking-gateway-go:8443": 1
+      timeout: {connect: 2, send: 10, read: 30}
+    plugins:
+      prometheus: {prefer_name: true}
+routes:
+  - id: ob-accounts
+    desc: Account information (AIS) — consent-bound OAuth at the edge
+    uri: /open-banking/accounts/*
+    methods: [GET]
+    service_id: open-banking-gateway-svc
+    plugins:
+      openid-connect:
+        client_id: tpp-account-info
+        client_secret: "env:OB_TPP_AIS_CLIENT_SECRET"
+        discovery: "https://auth.54bank.ng/realms/open-banking/.well-known/openid-configuration"
+        scope: "openid accounts"
+        bearer_only: true
+      limit-req: {rate: 10, burst: 5, key: http_x_client_id, rejected_code: 429}
+      http-logger:
+        uri: "https://logs.54bank.ng/open-banking/audit"
+        batch_max_size: 100
+        max_retry_count: 3
+        include_req_body: true
+        include_resp_body: true
+        concat_method: json
+  - id: ob-payment-initiation
+    desc: Payment initiation (PIS) — OBIE-style schema validation, NGN + NUBAN
+    uri: /open-banking/payments/initiate
+    methods: [POST]
+    service_id: open-banking-gateway-svc
+    plugins:
+      openid-connect:
+        client_id: tpp-payment-initiation
+        client_secret: "env:OB_TPP_PIS_CLIENT_SECRET"
+        discovery: "https://auth.54bank.ng/realms/open-banking/.well-known/openid-configuration"
+        scope: "openid payments"
+        bearer_only: true
+      request-validation:
+        header_schema:
+          type: object
+          required: [x-idempotency-key, x-request-id]
+          properties:
+            x-idempotency-key: {type: string, minLength: 1, maxLength: 40}
+            x-request-id:
+              type: string
+              pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+        body_schema:
+          type: object
+          required: [Data]
+          properties:
+            Data:
+              type: object
+              required: [Initiation]
+              properties:
+                Initiation:
+                  type: object
+                  required: [InstructedAmount, CreditorAccount]
+                  properties:
+                    InstructedAmount:
+                      type: object
+                      required: [Amount, Currency]
+                      properties:
+                        Amount: {type: string, pattern: "^\\d+\\.\\d{2}$"}
+                        Currency: {type: string, enum: [NGN, USD, GBP, EUR]}
+                    CreditorAccount:
+                      type: object
+                      required: [SchemeName, Identification]
+                      properties:
+                        SchemeName: {type: string, enum: [NG.NUBAN, IBAN]}
+                        Identification: {type: string, minLength: 10, maxLength: 34}
+                        Name: {type: string, maxLength: 350}
+      limit-count: {count: 120, time_window: 60, rejected_code: 429, key: consumer_name}
+      http-logger:
+        uri: "https://logs.54bank.ng/open-banking/audit"
+        batch_max_size: 100
+        max_retry_count: 3
+        include_req_body: true
+        include_resp_body: true
+        concat_method: json
+  - id: ob-account-detail
+    desc: Data minimization — strip internal identifiers from TPP responses
+    uri: /open-banking/accounts/detail/*
+    methods: [GET]
+    service_id: open-banking-gateway-svc
+    plugins:
+      openid-connect:
+        client_id: tpp-account-info
+        client_secret: "env:OB_TPP_AIS_CLIENT_SECRET"
+        discovery: "https://auth.54bank.ng/realms/open-banking/.well-known/openid-configuration"
+        scope: "openid accounts"
+        bearer_only: true
+      response-rewrite:
+        filters:
+          - regex: '"internalAccountId":"[^"]+"'
+            scope: body
+            replace: ""
+          - regex: '"customerId":"[^"]+"'
+            scope: body
+            replace: ""
+# mTLS NOTE (PSD2-style transport security): client-certificate enforcement is
+# configured on the APISIX SSL object (client.ca + skip_mtls_uri_regex for
+# /healthz /metrics), NOT in route config — it is deliberately out of ADC scope
+# here because cert material rotates on a different cadence than routes. Track
+# cert expiry via the gateway metrics (compliance checklist item 6).
